@@ -1,6 +1,14 @@
 // Set USE_BLOB_SURVIVORS = false & add high-res .glb files to models/ to swap jelly blobs for 3D characters!
 const USE_BLOB_SURVIVORS = true;
 
+// Per-survivor AI model map (used in Batch 2; keys are NEVER stored here — always read from localStorage!)
+const SURVIVOR_AI_MODELS = {
+  Rex:  'gemini-2.5-flash-lite',
+  Maya: 'gemini-2.5-flash-lite',
+  Cole: 'gemini-2.5-flash-lite'
+};
+const FALLBACK_AI_MODELS = ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.0-flash'];
+
 const MODELS = {
   // Optional high-res survivor models (used when USE_BLOB_SURVIVORS = false)
   survivor1:    '',
@@ -43,16 +51,19 @@ const params = new URLSearchParams(window.location.search);
 const SEED = Math.max(1, parseInt(params.get('seed') || '1', 10) || 1);
 const HIGH_QUALITY = (params.get('q') || '').toLowerCase() === 'high';
 const OUTLINES_ON = (params.get('outlines') || '1') !== '0';
+const DEBUG_MODE = (params.get('debug') || '') === '1';
 // === FIX_11_START_HOUR_PARAM ===
 const _hourParam = params.has('hour') ? parseFloat(params.get('hour')) : NaN;
 const START_HOUR = Number.isFinite(_hourParam) ? Math.max(0, Math.min(23.99, _hourParam)) : 8;
+const _dayParam = params.has('day') ? parseInt(params.get('day'), 10) : NaN;
+const START_DAY = Number.isFinite(_dayParam) && _dayParam >= 1 ? Math.min(365, _dayParam) : 1;
 
-const MAP_SIZE = 80;
+const MAP_SIZE = 160;
 const HALF_MAP = MAP_SIZE / 2;
 const FIXED_DT = 1 / 30;
 // 1 game day = 240 real seconds (4 minutes) -> 360 game seconds per real second
 const GAME_SECONDS_PER_REAL_SEC = 360;
-const MAX_ZOMBIES = HIGH_QUALITY ? 50 : 38;
+const MAX_ZOMBIES = HIGH_QUALITY ? 74 : 56;
 
 function createRng(seedValue) {
   let a = seedValue >>> 0;
@@ -79,4 +90,9 @@ function worldToTile(x, z) {
   };
 }
 
-export { FIXED_DT, GAME_SECONDS_PER_REAL_SEC, HALF_MAP, HIGH_QUALITY, MAP_SIZE, MAX_ZOMBIES, MODELS, OUTLINES_ON, SEED, START_HOUR, USE_BLOB_SURVIVORS, clamp, pick, randInt, rng, tileToWorld, worldToTile };
+export {
+  DEBUG_MODE, FALLBACK_AI_MODELS, FIXED_DT, GAME_SECONDS_PER_REAL_SEC,
+  HALF_MAP, HIGH_QUALITY, MAP_SIZE, MAX_ZOMBIES, MODELS, OUTLINES_ON,
+  SEED, START_DAY, START_HOUR, SURVIVOR_AI_MODELS, USE_BLOB_SURVIVORS,
+  clamp, pick, randInt, rng, tileToWorld, worldToTile
+};

@@ -1,15 +1,20 @@
-import { FIXED_DT, SEED } from './config.js';
+import { DEBUG_MODE, FIXED_DT, SEED, START_DAY } from './config.js';
 import { camera, ensureAudio, playSound, renderer, scene } from './engine.js';
-import { buildings, doors, updateBuildingRoofs, updateGasCanopyFade } from './world.js';
+import { STARTER_BASE_NAME, buildings, doors, updateBuildingRoofs, updateDistrictChunks, updateGasCanopyFade } from './world.js';
 import { supplies } from './supplies.js';
 import { activeFlares, barricades, baseStash, claimHomeBase, homeBase, safeRoadGrid, structures, updateArmorDebris, updateFlares, updateSparks, updateStructures } from './base.js';
 import { survivors, updateProjectiles, updateSurvivors } from './survivors.js';
-import { tickAIBrain } from './ai.js';
-import { spawnZombieAtEdge, updateZombies, zombies } from './zombies.js';
-import { camState, currentLampPower, dayCount, timeOfDaySec, updateCamera, updateDayNight } from './environment.js';
+import { clearSurvivorAction, summarizeNightAllSurvivors, tickAIBrain, updateAIStatusHUD } from './ai.js';
+import { getTotalZombieKills, spawnDistrictGarrisons, spawnZombieAtEdge, spawnZombieAtWorld, updateZombies, zombies } from './zombies.js';
+import { camState, currentLampPower, dayCount, setOnDawnCallback, timeOfDaySec, updateCamera, updateDayNight } from './environment.js';
 import { logEvent } from './ui.js';
 import { preloadAllModels, updateModelMixers } from './modelLoader.js';
-import { directorState, simTimeScale, slowMoTimer, storyMode, updateStoryDirector } from './cinematics.js';
+import { directorState, showDayTitleCard, simTimeScale, slowMoTimer, storyMode, updateStoryDirector } from './cinematics.js';
+import { updateSpeechBubbles } from './bubbles.js';
+import { initDiariesDrawerUI, updateOpinionIcons } from './memory.js';
+import { updateInfections } from './infection.js';
+import { checkEpisodeEnd, isEpisodeEnded, showEpisodeDawnCard } from './overlay.js';
+import { checkRandomDayEvent, getActiveEventSummary, updateEvents } from './events.js';
 
 // === FIX_7_SPEED_CONTROL === (1x / 2x / 4x simulation speed toggle)
 const SPEED_STEPS = [1, 2, 4];
@@ -30,13 +35,34 @@ function cycleSimSpeed() {
 if (speedBtnEl) speedBtnEl.addEventListener('click', cycleSimSpeed);
 if (storySpeedBtnEl) storySpeedBtnEl.addEventListener('click', cycleSimSpeed);
 
+// === DEBUG PANEL TOGGLE (?debug=1) ===
+if (DEBUG_MODE) {
+  const dbgPanel = document.getElementById('ai-debug-panel');
+  if (dbgPanel) dbgPanel.classList.add('open');
+}
+
+// === DAWN HOOK (Nightly diaries/memory summary, Episode Dawn Card, Random World Events!) ===
+setOnDawnCallback(async (newDay) => {
+  await summarizeNightAllSurvivors(newDay - 1);
+  const aliveCount = survivors.filter((s) => !s.dead).length;
+  if (!checkEpisodeEnd(newDay, survivors, getTotalZombieKills())) {
+    showEpisodeDawnCard(newDay, aliveCount, showDayTitleCard);
+    checkRandomDayEvent(newDay);
+  }
+});
+
 // === SIMULATION & RENDER LOOP ===
 let accumulator = 0;
 let lastFrameMs = performance.now();
 
 function stepSim(dt) {
+  if (isEpisodeEnded()) return;
   const hour = updateDayNight(dt);
-  const worldState = { buildings, doors, supplies, barricades, structures, baseStash, safeRoadGrid, homeBase, zombies, activeFlares, hour, dayCount };
+  const worldState = {
+    buildings, doors, supplies, barricades, structures, baseStash,
+    safeRoadGrid, homeBase, zombies, activeFlares, hour, dayCount,
+    activeEventSummary: getActiveEventSummary()
+  };
   tickAIBrain(dt, worldState);
   updateSurvivors(dt, worldState);
   updateZombies(dt, worldState);
@@ -45,6 +71,13 @@ function stepSim(dt) {
   updateFlares(dt);
   updateSparks(dt);
   updateArmorDebris(dt);
+  updateInfections(dt, survivors, spawnZombieAtWorld, (s) => clearSurvivorAction(s));
+  updateEvents(dt);
+
+  // Check if all survivors died mid-day
+  if (survivors.every((s) => s.dead)) {
+    checkEpisodeEnd(dayCount, survivors, getTotalZombieKills());
+  }
 }
 
 function animate(nowMs) {
@@ -64,12 +97,19 @@ function animate(nowMs) {
   updateModelMixers(simDt);
   updateCamera(frameDt);
   updateStoryDirector(frameDt, timeOfDaySec / 3600);
+  updateSpeechBubbles(frameDt);
+
+  const activeFollow = storyMode ? directorState.subject : (camState.followIndex >= 0 ? survivors[camState.followIndex] : null);
+  const focusX = storyMode ? directorState.curLook.x : camState.target.x;
+  const focusZ = storyMode ? directorState.curLook.z : camState.target.z;
   const viewState = {
-    activeFollow: storyMode ? directorState.subject : (camState.followIndex >= 0 ? survivors[camState.followIndex] : null),
-    focusX: storyMode ? directorState.curLook.x : camState.target.x,
-    focusZ: storyMode ? directorState.curLook.z : camState.target.z,
+    activeFollow,
+    focusX,
+    focusZ,
     camDist: storyMode ? camera.position.distanceTo(directorState.curLook) : camState.distance
   };
+  updateOpinionIcons(survivors, activeFollow);
+  updateDistrictChunks(focusX, focusZ);
   updateBuildingRoofs(frameDt, viewState);
   updateGasCanopyFade(frameDt, viewState);
   renderer.render(scene, camera);
@@ -77,15 +117,20 @@ function animate(nowMs) {
 
 async function startSimulation() {
   document.body.classList.add('story-mode');
-  logEvent(`Zombie Survival Sim v0.8 Modular App (seed ${SEED}).`);
-  logEvent('Team split: Rex [GUN] weapons, Maya [MED] food & meds, Cole [BLD] base fortifications.', 'build');
+  initDiariesDrawerUI();
+  updateAIStatusHUD();
+  logEvent(`Zombie Survival Sim v0.9 — 160x160 Map + AI Brain (seed ${SEED}, Day ${START_DAY}).`);
+  logEvent('Starter Base: Maple House (Suburb). Police Station ~31m NE · Hospital NW · Army Base far NE.', 'build');
+
   // Await model preloading ONCE at startup before spawning entities!
   await preloadAllModels();
 
-  const startHotel = buildings.find((b) => b.type === 'hotel') || buildings[0];
-  claimHomeBase(startHotel, 'Team', true);
+  const starterBase = buildings.find((b) => b.name === STARTER_BASE_NAME) || buildings[0];
+  claimHomeBase(starterBase, 'Team', true);
 
-  for (let i = 0; i < 3; i++) spawnZombieAtEdge();
+  // Garrison Army Base (Soldier Zombies +50% HP), Hospital, Police Station + edge roamers!
+  spawnDistrictGarrisons();
+  for (let i = 0; i < 4; i++) spawnZombieAtEdge();
 
   lastFrameMs = performance.now();
   requestAnimationFrame(animate);

@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { HIGH_QUALITY, MAP_SIZE, clamp, rng, tileToWorld, worldToTile } from './config.js';
 import { playSound, scene } from './engine.js';
-import { TILE_DOOR, TILE_FLOOR, TILE_GRASS, TILE_PARK_PATH, TILE_ROAD, TILE_SIDEWALK, TILE_WALL, WALL_H, addEdgeOutline, buildingGrid, buildings, dummy, extWallSegments, makeContactShadow, mapGrid, worldGroup } from './world.js';
+import { TILE_DOOR, TILE_FLOOR, TILE_GRASS, TILE_PARK_PATH, TILE_ROAD, TILE_SIDEWALK, TILE_WALL, WALL_H, addEdgeOutline, buildingGrid, buildings, dummy, extWallSegments, lockedDoors, makeContactShadow, mapGrid, worldGroup } from './world.js';
 import { damp, survivors } from './survivors.js';
 import { alertZombiesToNoise, damageZombie, zombies } from './zombies.js';
 import { logEvent } from './ui.js';
@@ -10,6 +10,37 @@ import { reportDirectorEvent, triggerSlowMo } from './cinematics.js';
 // === BARRICADES & BASE ===
 const barricades = [];
 const barricadeGrid = Array.from({ length: MAP_SIZE }, () => new Array(MAP_SIZE).fill(null));
+const lockedDoorGrid = Array.from({ length: MAP_SIZE }, () => new Array(MAP_SIZE).fill(null));
+for (const ldr of lockedDoors) {
+  lockedDoorGrid[ldr.tz][ldr.tx] = ldr;
+}
+
+function breakInDoor(doorObj, actorName, dt) {
+  if (!doorObj || !doorObj.locked) return true;
+  const prevSec = Math.floor(doorObj.breakProgress);
+  doorObj.breakProgress += dt;
+  const curSec = Math.floor(doorObj.breakProgress);
+  if (curSec !== prevSec) {
+    const { x, z } = tileToWorld(doorObj.tx, doorObj.tz);
+    playSound('hammer');
+    // Breaking in is loud (noise radius 20) — draws nearby zombies!
+    alertZombiesToNoise(x, z, 20, false);
+  }
+  if (doorObj.breakProgress >= (doorObj.breakTime || 4.8)) {
+    doorObj.locked = false;
+    lockedDoorGrid[doorObj.tz][doorObj.tx] = null;
+    if (doorObj.lockMesh) {
+      doorObj.lockMesh.visible = false;
+    }
+    const { x, z } = tileToWorld(doorObj.tx, doorObj.tz);
+    spawnArmorDebris(x, z, 0x4b5563, 4);
+    logEvent(`${actorName} broke into the ${doorObj.lockLabel || 'locked room'}! (Loud noise!)`, 'build');
+    reportDirectorEvent('build_done', 70, { targetPos: { x, z }, captionTitle: actorName, captionSub: `breached ${doorObj.lockLabel || 'locked door'}!` });
+    playSound('upgrade');
+    return true;
+  }
+  return false;
+}
 let homeBase = null;
 const baseVisualsGroup = new THREE.Group();
 worldGroup.add(baseVisualsGroup);
@@ -150,19 +181,29 @@ let baseSignUI = null;
 
 // Shared team stockpile stored inside the Home Base crate
 const baseStash = {
-  food: 3,
-  water: 3,
+  food: 4,
+  water: 4,
   medkit: 2,
-  wood: 3,
-  scrap: 1,
-  nails: 2,
+  antibiotics: 0,
+  bandage: 2,
+  wood: 4,
+  scrap: 2,
+  nails: 3,
   concrete: 0,
   cloth: 2,
   tyres: 0,
   ammo: 18,
+  ammo_pistol: 18,
+  ammo_shotgun: 0,
+  ammo_rifle: 0,
   flare: 1,
+  flashlight: 0,
+  radio: 0,
   tools: 0,
   armor: 0,
+  vest: 0,
+  mil_armor: 0,
+  grenade: 0,
   fuel: 0
 };
 let baseCrateTile = null;
@@ -180,7 +221,7 @@ function claimHomeBase(building, claimerName, silent = false) {
 
   // Place visible wooden Team Supply Crate in lobby of Home Base
   const crateTile = building.interiorTiles.find(
-    (t) => t.tx >= building.x + 6 && t.tx <= building.x + 8 && t.tz >= building.z + 11 && t.tz <= building.z + 12
+    (t) => t.tx >= building.x + Math.floor(building.w * 0.5) && t.tz >= building.z + Math.floor(building.d * 0.5)
   ) || building.interiorTiles[0];
   baseCrateTile = crateTile;
   const crPos = tileToWorld(crateTile.tx, crateTile.tz);
@@ -891,35 +932,42 @@ function damageStructure(st, amount) {
 
 function initBaseBlueprints(b) {
   baseBlueprints.length = 0;
-  // 1. Workbench inside lobby next to Base Crate
-  const wbTile = b.interiorTiles.find((t) => t.tx === b.x + 8 && t.tz === b.z + 12) || b.interiorTiles[1];
+  // 1. Workbench inside starter base next to Base Crate
+  const wbTile = b.interiorTiles.find((t) => (!baseCrateTile || t.tx !== baseCrateTile.tx || t.tz !== baseCrateTile.tz) && t.tx >= b.x + Math.floor(b.w * 0.5)) || b.interiorTiles[1];
   if (wbTile) {
     baseBlueprints.push({ structureType: 'workbench', tx: wbTile.tx, tz: wbTile.tz, rotY: 0, buildingId: b.id, label: 'Base Workbench', cost: { wood: 2, nails: 1 } });
   }
-  // 2. Gates right outside Home Base doors (South & West entrances)
+  // 2. Gates right outside Home Base doors (automatically detects door facing side!)
+  const gateCoords = new Set();
   for (const dr of b.doors) {
-    const gx = dr.axis === 'z' ? dr.tx - 1 : dr.tx;
-    const gz = dr.axis === 'x' ? dr.tz + 1 : dr.tz;
-    const rotY = dr.axis === 'z' ? Math.PI / 2 : 0;
-    const gLabel = dr.axis === 'x' ? 'South Gate' : 'West Gate';
+    let gx = dr.tx, gz = dr.tz, rotY = 0, gLabel = 'Compound Gate';
+    if (dr.tz === b.z) { gz = dr.tz - 1; rotY = 0; gLabel = 'North Gate'; }
+    else if (dr.tz === b.z + b.d - 1) { gz = dr.tz + 1; rotY = 0; gLabel = 'South Gate'; }
+    else if (dr.tx === b.x) { gx = dr.tx - 1; rotY = Math.PI / 2; gLabel = 'West Gate'; }
+    else { gx = dr.tx + 1; rotY = Math.PI / 2; gLabel = 'East Gate'; }
+    gateCoords.add(`${gx},${gz}`);
     baseBlueprints.push({ structureType: 'gate', tx: gx, tz: gz, rotY, buildingId: b.id, label: gLabel, cost: { wood: 2, nails: 1 } });
   }
-  // 3. Compound perimeter walls along south & west yard edge of Pineview Hotel
-  for (const wx of [b.x + 4, b.x + 5, b.x + 6, b.x + 8, b.x + 9, b.x + 10]) {
-    baseBlueprints.push({ structureType: 'wall', tx: wx, tz: b.z + b.d, rotY: 0, buildingId: b.id, label: 'South Compound Wall', cost: { wood: 1, nails: 1 } });
+  // 3. Compound perimeter walls along North & East yard edges (skipping gate tiles!)
+  for (let wx = b.x + 1; wx <= b.x + b.w - 2; wx++) {
+    if (!gateCoords.has(`${wx},${b.z - 1}`)) {
+      baseBlueprints.push({ structureType: 'wall', tx: wx, tz: b.z - 1, rotY: 0, buildingId: b.id, label: 'North Compound Wall', cost: { wood: 1, nails: 1 } });
+    }
   }
-  for (const wz of [b.z + 7, b.z + 8, b.z + 9, b.z + 11, b.z + 12]) {
-    baseBlueprints.push({ structureType: 'wall', tx: b.x - 1, tz: wz, rotY: Math.PI / 2, buildingId: b.id, label: 'West Compound Wall', cost: { wood: 1, nails: 1 } });
+  for (let wz = b.z + 1; wz <= b.z + b.d - 2; wz++) {
+    if (!gateCoords.has(`${b.x + b.w},${wz}`)) {
+      baseBlueprints.push({ structureType: 'wall', tx: b.x + b.w, tz: wz, rotY: Math.PI / 2, buildingId: b.id, label: 'East Compound Wall', cost: { wood: 1, nails: 1 } });
+    }
   }
-  // 4. Tyre wall & Spike traps on main street approaches
-  baseBlueprints.push({ structureType: 'spiketrap', tx: b.x + 7, tz: b.z + b.d + 1, rotY: 0, buildingId: b.id, label: 'South Spike Trap', cost: { wood: 1, scrap: 1 } });
-  baseBlueprints.push({ structureType: 'spiketrap', tx: b.x - 2, tz: b.z + 10, rotY: 0, buildingId: b.id, label: 'West Spike Trap', cost: { wood: 1, scrap: 1 } });
-  baseBlueprints.push({ structureType: 'tyrewall', tx: b.x + 3, tz: b.z + b.d + 1, rotY: 0, buildingId: b.id, label: 'Road Tyre Wall', cost: { tyres: 1, wood: 1 } });
-  baseBlueprints.push({ structureType: 'tyrewall', tx: b.x + 11, tz: b.z + b.d + 1, rotY: 0, buildingId: b.id, label: 'East Tyre Wall', cost: { tyres: 1, wood: 1 } });
-  // 5. Watchtower at SW corner of base yard
-  baseBlueprints.push({ structureType: 'watchtower', tx: b.x - 1, tz: b.z + b.d, rotY: 0, buildingId: b.id, label: 'Base Watchtower', cost: { wood: 2, scrap: 1, nails: 1 } });
-  // 6. Late-game Farm & Water collector in yard
-  baseBlueprints.push({ structureType: 'farm', tx: b.x + 1, tz: b.z + b.d, rotY: 0, buildingId: b.id, label: 'Farm & Water Collector', cost: { wood: 2, cloth: 1 } });
+  // 4. Spike traps & Tyre walls on street approaches
+  baseBlueprints.push({ structureType: 'spiketrap', tx: b.x + Math.floor(b.w / 2), tz: b.z - 2, rotY: 0, buildingId: b.id, label: 'North Spike Trap', cost: { wood: 1, scrap: 1 } });
+  baseBlueprints.push({ structureType: 'spiketrap', tx: b.x + b.w + 1, tz: b.z + Math.floor(b.d / 2), rotY: 0, buildingId: b.id, label: 'East Spike Trap', cost: { wood: 1, scrap: 1 } });
+  baseBlueprints.push({ structureType: 'tyrewall', tx: b.x + 2, tz: b.z - 2, rotY: 0, buildingId: b.id, label: 'Road Tyre Wall', cost: { tyres: 1, wood: 1 } });
+  baseBlueprints.push({ structureType: 'tyrewall', tx: b.x + b.w - 2, tz: b.z - 2, rotY: 0, buildingId: b.id, label: 'East Tyre Wall', cost: { tyres: 1, wood: 1 } });
+  // 5. Watchtower at NE yard corner
+  baseBlueprints.push({ structureType: 'watchtower', tx: b.x + b.w, tz: b.z - 1, rotY: 0, buildingId: b.id, label: 'Base Watchtower', cost: { wood: 2, scrap: 1, nails: 1 } });
+  // 6. Late-game Farm & Water collector in south yard
+  baseBlueprints.push({ structureType: 'farm', tx: b.x + 2, tz: b.z + b.d, rotY: 0, buildingId: b.id, label: 'Farm & Water Collector', cost: { wood: 2, cloth: 1 } });
 }
 
 function getWatchtowerVisionBonus() {
@@ -1011,12 +1059,24 @@ function updateStructures(dt, lampPower) {
   }
 }
 
-// === PATHFINDING ===
+// === PATHFINDING (Zero-GC typed arrays scaled for 160x160!) ===
+const _gridCells = MAP_SIZE * MAP_SIZE;
+const _gScore = new Float32Array(_gridCells);
+const _cameFrom = new Int32Array(_gridCells);
+const _seenStamp = new Uint32Array(_gridCells);
+const _closedStamp = new Uint32Array(_gridCells);
+let _pathStamp = 1;
+
 function isWalkable(tx, tz, respectBarricades = false) {
   if (tx < 0 || tz < 0 || tx >= MAP_SIZE || tz >= MAP_SIZE) return false;
   const t = mapGrid[tz][tx];
-  if (t === TILE_DOOR && respectBarricades && barricadeGrid[tz][tx] && barricadeGrid[tz][tx].hp > 0) {
-    return false;
+  if (t === TILE_DOOR) {
+    // Locked Armoury doors block EVERYONE until broken into!
+    const ldr = lockedDoorGrid[tz][tx];
+    if (ldr && ldr.locked) return false;
+    if (respectBarricades && barricadeGrid[tz][tx] && barricadeGrid[tz][tx].hp > 0) {
+      return false;
+    }
   }
   const st = structureGrid[tz][tx];
   if (st && st.hp > 0) {
@@ -1048,15 +1108,18 @@ const DIRS = [
   [1, 1, 1.414], [1, -1, 1.414], [-1, 1, 1.414], [-1, -1, 1.414]
 ];
 
-function findPath(startTx, startTz, goalTx, goalTz, respectBarricades = false, maxNodes = 2200) {
+function findPath(startTx, startTz, goalTx, goalTz, respectBarricades = false, maxNodes = 4200) {
   if (!isWalkable(goalTx, goalTz, respectBarricades)) return null;
   const startKey = startTz * MAP_SIZE + startTx;
   const goalKey = goalTz * MAP_SIZE + goalTx;
   if (startKey === goalKey) return [{ tx: goalTx, tz: goalTz }];
 
-  const gScore = new Float32Array(MAP_SIZE * MAP_SIZE).fill(Infinity);
-  const cameFrom = new Int32Array(MAP_SIZE * MAP_SIZE).fill(-1);
-  const closed = new Uint8Array(MAP_SIZE * MAP_SIZE);
+  const stamp = ++_pathStamp;
+  if (stamp >= 0xFFFFFFFE) {
+    _seenStamp.fill(0);
+    _closedStamp.fill(0);
+    _pathStamp = 1;
+  }
 
   const heapKey = [];
   const heapF = [];
@@ -1096,29 +1159,31 @@ function findPath(startTx, startTz, goalTx, goalTz, respectBarricades = false, m
     return top;
   }
 
-  gScore[startKey] = 0;
+  _seenStamp[startKey] = stamp;
+  _gScore[startKey] = 0;
+  _cameFrom[startKey] = -1;
   push(startKey, Math.hypot(goalTx - startTx, goalTz - startTz));
 
   let expanded = 0;
   while (heapKey.length > 0 && expanded < maxNodes) {
     const cur = pop();
-    if (closed[cur]) continue;
+    if (_closedStamp[cur] === stamp) continue;
     if (cur === goalKey) {
       const path = [];
       let k = cur;
       while (k !== -1 && k !== startKey) {
         path.push({ tx: k % MAP_SIZE, tz: (k / MAP_SIZE) | 0 });
-        k = cameFrom[k];
+        k = _cameFrom[k];
       }
       path.reverse();
       return path;
     }
-    closed[cur] = 1;
+    _closedStamp[cur] = stamp;
     expanded++;
 
     const cx = cur % MAP_SIZE;
     const cz = (cur / MAP_SIZE) | 0;
-    const curG = gScore[cur];
+    const curG = _gScore[cur];
 
     for (let d = 0; d < 8; d++) {
       const dx = DIRS[d][0];
@@ -1130,12 +1195,13 @@ function findPath(startTx, startTz, goalTx, goalTz, respectBarricades = false, m
         if (!isWalkable(cx + dx, cz, respectBarricades) || !isWalkable(cx, cz + dz, respectBarricades)) continue;
       }
       const nk = nz * MAP_SIZE + nx;
-      if (closed[nk]) continue;
+      if (_closedStamp[nk] === stamp) continue;
       const extraCost = ((barricadeGrid[nz][nx] && barricadeGrid[nz][nx].hp > 0) ? 1.4 : 0) + (respectBarricades && safeRoadGrid[nz][nx] ? 3.5 : 0);
       const tentativeG = curG + DIRS[d][2] + extraCost;
-      if (tentativeG < gScore[nk]) {
-        gScore[nk] = tentativeG;
-        cameFrom[nk] = cur;
+      if (_seenStamp[nk] !== stamp || tentativeG < _gScore[nk]) {
+        _seenStamp[nk] = stamp;
+        _gScore[nk] = tentativeG;
+        _cameFrom[nk] = cur;
         push(nk, tentativeG + Math.hypot(goalTx - nx, goalTz - nz));
       }
     }
@@ -1310,4 +1376,4 @@ function updateFlares(dt) {
   }
 }
 
-export { ARMOR_TIERS, activeFlares, barricades, baseBlueprints, baseCrateTile, baseStash, baseWorkbench, buildBarricade, buildFarmAndWater, buildGate, buildSafeRoad, buildSpikeTrap, buildTyreWall, buildWatchtower, buildWorkbench, claimHomeBase, consumeResources, createOrRepairBarricade, damageBarricade, damageStructure, findPath, getAdjacentWalkableTile, getMissingMaterial, getWatchtowerVisionBonus, hasLineOfSight, hasResources, homeBase, isWalkable, raycastWalls, repairStructure, safeRoadGrid, securedRoutes, spawnArmorDebris, spawnImpactSpark, structures, syncSurvivorArmorVisual, throwFlare, updateArmorDebris, updateFlares, updateSparks, updateStructures, upgradeHomeBase, upgradeStructure };
+export { ARMOR_TIERS, breakInDoor, lockedDoorGrid, activeFlares, barricades, baseBlueprints, baseCrateTile, baseStash, baseWorkbench, buildBarricade, buildFarmAndWater, buildGate, buildSafeRoad, buildSpikeTrap, buildTyreWall, buildWatchtower, buildWorkbench, claimHomeBase, consumeResources, createOrRepairBarricade, damageBarricade, damageStructure, findPath, getAdjacentWalkableTile, getMissingMaterial, getWatchtowerVisionBonus, hasLineOfSight, hasResources, homeBase, isWalkable, raycastWalls, repairStructure, safeRoadGrid, securedRoutes, spawnArmorDebris, spawnImpactSpark, structures, syncSurvivorArmorVisual, throwFlare, updateArmorDebris, updateFlares, updateSparks, updateStructures, upgradeHomeBase, upgradeStructure };

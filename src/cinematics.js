@@ -25,6 +25,7 @@ const ltSubEl = document.getElementById('lt-sub');
 const dayTitleCardEl = document.getElementById('day-title-card');
 const dayTitleMainEl = document.getElementById('day-title-main');
 const dayTitleSubEl = document.getElementById('day-title-sub');
+const dayTitleQuoteEl = document.getElementById('day-title-quote');
 const recToastEl = document.getElementById('rec-toast');
 
 let dayTitleHideTimer = 0;
@@ -36,12 +37,16 @@ function showToast(msg, dur = 3.2) {
   toastHideTimer = dur;
 }
 
-function showDayTitleCard(mainText, subText) {
+function showDayTitleCard(mainText, subText, quoteText = '') {
   if (!storyMode) return;
   dayTitleMainEl.textContent = mainText;
   dayTitleSubEl.textContent = subText;
+  if (dayTitleQuoteEl) {
+    dayTitleQuoteEl.textContent = quoteText || '';
+    dayTitleQuoteEl.style.display = quoteText ? 'block' : 'none';
+  }
   dayTitleCardEl.classList.add('show');
-  dayTitleHideTimer = 3.6;
+  dayTitleHideTimer = quoteText ? 5.0 : 3.6;
 }
 
 function triggerSlowMo(durationSec = 1.4) {
@@ -293,6 +298,7 @@ function pickShotForEvent(eventType, lastShot) {
     kill:        ['overTheShoulder', 'lowAngleHero', 'closeUpFace'],
     build_done:  ['dollyBuild', 'lowAngleHero', 'establishingWide'],
     armor_equip: ['lowAngleHero', 'closeUpFace', 'dollyBuild'],
+    conversation:['twoShot', 'closeUpFace'],
     social_chat: ['twoShot', 'lowAngleHero'],
     night_sneak: ['nightTorch', 'trackingSide', 'overTheShoulder'],
     dawn_dusk:   ['establishingWide', 'lowAngleHero'],
@@ -444,7 +450,7 @@ function updateStoryDirector(dt, hour) {
   const desired = shotFn(ds, tNow, dt);
   const safe = resolveCameraObstruction(
     desired.look.x, desired.look.y, desired.look.z,
-    clamp(desired.pos.x, -42, 42), Math.max(0.55, desired.pos.y), clamp(desired.pos.z, -42, 42)
+    clamp(desired.pos.x, -84, 84), Math.max(0.55, desired.pos.y), clamp(desired.pos.z, -84, 84)
   );
 
   if (ds.hardCut) {

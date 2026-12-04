@@ -8,6 +8,8 @@ import { dayCount } from './environment.js';
 import { logEvent } from './ui.js';
 import { playEntityClip, tryAttachZombieModel } from './modelLoader.js';
 import { reportDirectorEvent, triggerSlowMo } from './cinematics.js';
+import { tryInfectFromBite } from './infection.js';
+import { recordMemoryEvent } from './memory.js';
 
 // === ZOMBIES ===
 const zombies = [];
@@ -29,13 +31,13 @@ const zTatterGeo = new THREE.ConeGeometry(0.065, 0.14, 4);
 const zDarkMat = new THREE.MeshLambertMaterial({ color: 0x161d17 });
 const zNightEyeMat = new THREE.MeshBasicMaterial({ color: 0xb8ff70 });
 
-function createDetailedZombieRig() {
+function createDetailedZombieRig(isSoldier = false) {
   const root = new THREE.Group();
   const body = new THREE.Group();
   root.add(body);
 
   const skinHex = pick([0x6d9159, 0x5d8251, 0x7b9c65, 0x577548]);
-  const clothHex = pick([0x5a5543, 0x4b4e52, 0x5c473e, 0x455046, 0x5c3e3e]);
+  const clothHex = isSoldier ? 0x4a593d : pick([0x5a5543, 0x4b4e52, 0x5c473e, 0x455046, 0x5c3e3e]);
   const pantsHex = pick([0x31363b, 0x38322c, 0x2d3830]);
 
   const skinMat = new THREE.MeshStandardMaterial({ color: skinHex, roughness: 0.78 });
@@ -93,6 +95,14 @@ function createDetailedZombieRig() {
   const jaw = new THREE.Mesh(zJawGeo, zDarkMat);
   jaw.position.set(0, -0.075, 0.125);
   headGroup.add(eyeL, eyeR, jaw);
+  if (isSoldier) {
+    const milHelm = new THREE.Mesh(
+      new THREE.SphereGeometry(0.185, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.58),
+      new THREE.MeshStandardMaterial({ color: 0x3b4732, roughness: 0.65 })
+    );
+    milHelm.position.y = 0.04;
+    headGroup.add(milHelm);
+  }
   torsoPivot.add(headGroup);
 
   // Articulated outstretched zombie arms (Shoulder -> Elbow)
@@ -222,6 +232,99 @@ function animateZombieRig(z, mode, isNight, dt) {
   }
 }
 
+function createZombieEntityAt(wx, wz, typeOverride = null, customLabel = '') {
+  const aliveCount = zombies.filter((z) => !z.dead).length;
+  if (aliveCount >= MAX_ZOMBIES && typeOverride !== 'soldier' && !customLabel) return null;
+
+  let zType = typeOverride;
+  if (!zType) {
+    const roll = rng();
+    zType = roll < 0.48 ? 'shambler' : roll < 0.68 ? 'fast' : roll < 0.85 ? 'crawler' : 'brute';
+  }
+  const isSoldier = zType === 'soldier';
+  const rig = createDetailedZombieRig(isSoldier);
+  rig.root.position.set(wx, 0.06, wz);
+  scene.add(rig.root);
+
+  const zModelKey = zType === 'shambler' ? 'zombie1' : zType === 'crawler' ? 'zombie2' : (zType === 'brute' || isSoldier) ? 'zombie3' : 'zombie4';
+  // Standard zombie = ~100 HP; Army Base Soldier zombie = +50% HP (~150 HP)!
+  const hpMul = isSoldier ? 1.50 : zType === 'brute' ? 1.60 : zType === 'crawler' ? 0.78 : 1.0;
+  const speedMul = zType === 'fast' ? 1.22 : isSoldier ? 1.06 : zType === 'crawler' ? 0.72 : zType === 'brute' ? 0.86 : 1.0;
+  if (zType === 'brute') rig.body.scale.set(1.22, 1.18, 1.22);
+  else if (isSoldier) rig.body.scale.set(1.10, 1.08, 1.10);
+  else if (zType === 'crawler') rig.body.scale.set(0.95, 0.72, 0.95);
+
+  const zObj = {
+    rig,
+    zType,
+    customLabel,
+    isSoldier,
+    homeGuardPos: isSoldier ? { x: wx, z: wz } : null,
+    modelKey: zModelKey,
+    speedMul,
+    mixer: null,
+    animClips: null,
+    activeClipName: '',
+    activeClipAction: null,
+    x: wx,
+    z: wz,
+    facing: rng() * Math.PI * 2,
+    hp: Math.round((96 + (dayCount - 1) * 6) * hpMul),
+    dead: false,
+    corpseTimer: 16,
+    hitFlash: 0,
+    state: 'wander',
+    targetSurvivor: null,
+    targetBarricade: null,
+    investigatePos: null,
+    path: [],
+    pathIndex: 0,
+    repathTimer: rng() * 0.8,
+    attackCooldown: 0,
+    attackAnim: 0,
+    shamblePhase: rng() * Math.PI * 2,
+    limpOffset: 0.45 + rng() * 0.45,
+    farSkipAccum: 0
+  };
+  tryAttachZombieModel(zObj);
+  zombies.push(zObj);
+  return zObj;
+}
+
+function spawnZombieAtWorld(wx, wz, typeOverride = null, customLabel = '') {
+  return createZombieEntityAt(wx, wz, typeOverride, customLabel);
+}
+
+// Garrison Fort Echo Army Base with a big pack of Soldier Zombies (+50% HP), Hospital with infected wards, and Police Precinct!
+function spawnDistrictGarrisons() {
+  // 1. Fort Echo Army Base (12 Soldier Zombies guarding the compound — a real raid!)
+  const armyGuardTiles = [
+    [126, 21], [131, 21], [136, 18], [136, 25], [140, 26], [146, 25],
+    [136, 32], [120, 19], [144, 15], [128, 14], [138, 14], [150, 18]
+  ];
+  for (const [tx, tz] of armyGuardTiles) {
+    if (isWalkable(tx, tz, false)) {
+      const p = tileToWorld(tx, tz);
+      createZombieEntityAt(p.x, p.z, 'soldier');
+    }
+  }
+  // 2. St. Jude Hospital (6 zombies inside wards & hallway — risky antibiotics run!)
+  const hospTiles = [[20, 54], [26, 54], [30, 54], [24, 49], [28, 59], [20, 60]];
+  for (const [tx, tz] of hospTiles) {
+    if (isWalkable(tx, tz, false)) {
+      const p = tileToWorld(tx, tz);
+      createZombieEntityAt(p.x, p.z, rng() < 0.4 ? 'fast' : 'shambler');
+    }
+  }
+  // 3. Police Station (3 zombies patrolling outside/lobby)
+  for (const [tx, tz] of [[52, 106], [58, 108], [47, 103]]) {
+    if (isWalkable(tx, tz, false)) {
+      const p = tileToWorld(tx, tz);
+      createZombieEntityAt(p.x, p.z, 'shambler');
+    }
+  }
+}
+
 function spawnZombieAtEdge() {
   const aliveCount = zombies.filter((z) => !z.dead).length;
   if (aliveCount >= MAX_ZOMBIES) return null;
@@ -238,50 +341,8 @@ function spawnZombieAtEdge() {
     if (isWalkable(tx, tz, false)) break;
   }
 
-  const rig = createDetailedZombieRig();
   const pos = tileToWorld(tx, tz);
-  rig.root.position.set(pos.x, 0.06, pos.z);
-  scene.add(rig.root);
-
-  const roll = rng();
-  const zType = roll < 0.50 ? 'shambler' : roll < 0.70 ? 'fast' : roll < 0.86 ? 'crawler' : 'brute';
-  const zModelKey = zType === 'shambler' ? 'zombie1' : zType === 'crawler' ? 'zombie2' : zType === 'brute' ? 'zombie3' : 'zombie4';
-  const hpMul = zType === 'brute' ? 1.65 : zType === 'crawler' ? 0.78 : 1.0;
-  const speedMul = zType === 'fast' ? 1.22 : zType === 'crawler' ? 0.72 : zType === 'brute' ? 0.86 : 1.0;
-  if (zType === 'brute') rig.body.scale.set(1.22, 1.18, 1.22);
-  else if (zType === 'crawler') rig.body.scale.set(0.95, 0.72, 0.95);
-
-  const zObj = {
-    rig,
-    zType,
-    modelKey: zModelKey,
-    speedMul,
-    mixer: null,
-    animClips: null,
-    activeClipName: '',
-    activeClipAction: null,
-    x: pos.x,
-    z: pos.z,
-    facing: rng() * Math.PI * 2,
-    hp: Math.round((90 + (dayCount - 1) * 10) * hpMul),
-    dead: false,
-    corpseTimer: 16,
-    hitFlash: 0,
-    state: 'wander', // 'wander' | 'chase' | 'investigate' | 'attack_barricade'
-    targetSurvivor: null,
-    targetBarricade: null,
-    investigatePos: null,
-    path: [],
-    pathIndex: 0,
-    repathTimer: rng() * 0.8,
-    attackCooldown: 0,
-    attackAnim: 0,
-    shamblePhase: rng() * Math.PI * 2,
-    limpOffset: 0.45 + rng() * 0.45
-  };
-  tryAttachZombieModel(zObj);
-  zombies.push(zObj);
-  return zObj;
+  return createZombieEntityAt(pos.x, pos.z, null);
 }
 
 function alertZombiesToNoise(wx, wz, radius, isFlare = false) {
@@ -321,7 +382,8 @@ function damageZombie(z, amount, shooter) {
     z.rig.body.position.y = 0.2;
     if (z.mixer) playEntityClip(z, 'dead', true);
     if (shooter) {
-      logEvent(`${shooter.name} killed a zombie (Total kills: ${totalZombieKills}).`);
+      recordMemoryEvent(shooter, `Killed a ${z.zType} zombie.`);
+      logEvent(`${shooter.name} killed a ${z.zType} zombie (Total kills: ${totalZombieKills}).`);
       reportDirectorEvent('kill', 76, { subject: shooter, targetPos: { x: z.x, z: z.z }, captionTitle: shooter.name, captionSub: `eliminated a zombie (${totalZombieKills} kills)` });
       triggerSlowMo(1.25);
     }
@@ -404,6 +466,20 @@ function updateZombies(dt, worldState) {
       continue;
     }
 
+    // Scalable mobile perf: zombies > 65 tiles from every alive survivor tick at 1/4 rate!
+    let minSurvDist = Infinity;
+    for (const s of survivors) {
+      if (!s.dead) {
+        const sd = Math.hypot(s.x - z.x, s.z - z.z);
+        if (sd < minSurvDist) minSurvDist = sd;
+      }
+    }
+    if (minSurvDist > 68 && z.state === 'wander') {
+      z.farSkipAccum = (z.farSkipAccum || 0) + dt;
+      if (z.farSkipAccum < 0.25) continue;
+      z.farSkipAccum = 0;
+    }
+
     z.rig.eyeL.material = eyeMat;
     z.rig.eyeR.material = eyeMat;
 
@@ -458,7 +534,9 @@ function updateZombies(dt, worldState) {
         if (z.attackCooldown <= 0) {
           z.attackCooldown = isNight ? 1.15 : 1.35;
           z.attackAnim = 0.35;
-          hurtSurvivor(z.targetSurvivor, isNight ? 10 : 7, 'a zombie attack');
+          const biteDmg = z.isSoldier ? (isNight ? 14 : 10) : (isNight ? 10 : 7);
+          hurtSurvivor(z.targetSurvivor, biteDmg, z.isSoldier ? 'a soldier zombie' : 'a zombie bite');
+          tryInfectFromBite(z.targetSurvivor, survivors);
           playSound('groan');
         }
         animateZombieRig(z, 'attack', isNight, dt);
@@ -544,7 +622,7 @@ function updateZombies(dt, worldState) {
       } else {
         // === FIX_8_ZOMBIE_DRIFT_AND_BASE_RUSH ===
         // Day: slowly drift inward toward town center; Night: actively rush Home Base & test walls/gates!
-        if (isNight && homeBase) {
+        if (isNight && homeBase && !z.isSoldier) {
           const goalTile = homeBase.centerTile;
           const rushPath = findPath(cur.tx, cur.tz, goalTile.tx, goalTile.tz, true, 1200);
           if (rushPath) {
@@ -568,9 +646,16 @@ function updateZombies(dt, worldState) {
           }
           z.repathTimer = 1.6 + rng() * 1.4;
         } else {
-          // Daytime slow inward drift toward town center (39, 39) so fights happen across town
-          const driftX = cur.tx < 34 ? randInt(2, 11) : cur.tx > 46 ? randInt(-11, -2) : randInt(-9, 9);
-          const driftZ = cur.tz < 34 ? randInt(2, 11) : cur.tz > 46 ? randInt(-11, -2) : randInt(-9, 9);
+          // Soldier zombies patrol their Army Base post; town zombies drift slowly inward toward town center (78, 78)
+          let driftX, driftZ;
+          if (z.isSoldier && z.homeGuardPos) {
+            const ht = worldToTile(z.homeGuardPos.x, z.homeGuardPos.z);
+            driftX = clamp(ht.tx - cur.tx + randInt(-6, 6), -8, 8);
+            driftZ = clamp(ht.tz - cur.tz + randInt(-6, 6), -8, 8);
+          } else {
+            driftX = cur.tx < 66 ? randInt(2, 14) : cur.tx > 92 ? randInt(-14, -2) : randInt(-10, 10);
+            driftZ = cur.tz < 66 ? randInt(2, 14) : cur.tz > 92 ? randInt(-14, -2) : randInt(-10, 10);
+          }
           const wx = clamp(cur.tx + driftX, 2, MAP_SIZE - 3);
           const wz = clamp(cur.tz + driftZ, 2, MAP_SIZE - 3);
           if (isWalkable(wx, wz, true)) {
@@ -618,4 +703,6 @@ function updateZombies(dt, worldState) {
   }
 }
 
-export { alertZombiesToNoise, damageZombie, spawnZombieAtEdge, updateZombies, zombies };
+function getTotalZombieKills() { return totalZombieKills; }
+
+export { alertZombiesToNoise, damageZombie, getTotalZombieKills, spawnDistrictGarrisons, spawnZombieAtEdge, spawnZombieAtWorld, updateZombies, zombies };

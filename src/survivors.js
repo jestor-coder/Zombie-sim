@@ -3,8 +3,12 @@ import { HIGH_QUALITY, clamp, rng, tileToWorld, worldToTile } from './config.js'
 import { playSound, scene } from './engine.js';
 import { bedSpots, buildingGrid, buildings, makeContactShadow } from './world.js';
 import { ITEM_META, supplies, takeSupplyItem } from './supplies.js';
-import { ARMOR_TIERS, baseStash, buildBarricade, buildFarmAndWater, buildGate, buildSafeRoad, buildSpikeTrap, buildTyreWall, buildWatchtower, buildWorkbench, claimHomeBase, consumeResources, createOrRepairBarricade, hasLineOfSight, hasResources, homeBase, raycastWalls, repairStructure, spawnArmorDebris, spawnImpactSpark, structures, syncSurvivorArmorVisual, upgradeHomeBase, upgradeStructure } from './base.js';
-import { assignActionPath, chooseAction, clearSurvivorAction } from './ai.js';
+import { WEAPONS, computeWeaponShot, consumeWeaponAmmo, getAmmoForWeapon, getBestAvailableWeapon, getCombatRange, getEquippedWeapon, getTotalAmmo, isGunWeapon, syncSurvivorWeaponVisual } from './weapons.js';
+import { ARMOR_TIERS, baseStash, breakInDoor, buildBarricade, buildFarmAndWater, buildGate, buildSafeRoad, buildSpikeTrap, buildTyreWall, buildWatchtower, buildWorkbench, claimHomeBase, consumeResources, createOrRepairBarricade, hasLineOfSight, hasResources, homeBase, raycastWalls, repairStructure, spawnArmorDebris, spawnImpactSpark, structures, syncSurvivorArmorVisual, upgradeHomeBase, upgradeStructure } from './base.js';
+import { assignActionPath, chooseAction, clearSurvivorAction, interruptSurvivorAI } from './ai.js';
+import { initSurvivorMemory, recordMemoryEvent } from './memory.js';
+import { cureInfectionWithAntibiotics, getInfectionSpeedMultiplier, initInfectionState } from './infection.js';
+import { emitNoise } from './noise.js';
 import { alertZombiesToNoise, damageZombie, zombies } from './zombies.js';
 import { camState } from './environment.js';
 import { logEvent } from './ui.js';
@@ -395,6 +399,20 @@ function createJellyBlobRig(def) {
   hammerGroup.visible = false;
   rightHandAttach.add(hammerGroup);
 
+  // Scaled-up Melee Weapon visual (bat / pipe / axe)
+  const meleeGroup = new THREE.Group();
+  meleeGroup.scale.setScalar(1.36);
+  const meleeShaftMat = new THREE.MeshStandardMaterial({ color: 0xb8844c, roughness: 0.65 });
+  const mShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.020, 0.56, 7), meleeShaftMat);
+  mShaft.rotation.x = Math.PI / 2;
+  mShaft.position.z = 0.24;
+  const axeBlade = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.03, 0.14), metalMat);
+  axeBlade.position.set(0.08, 0, 0.45);
+  axeBlade.visible = false;
+  meleeGroup.add(mShaft, axeBlade);
+  meleeGroup.visible = false;
+  rightHandAttach.add(meleeGroup);
+
   // --- TWO TINY STUB FEET ---
   const footGeo = new THREE.SphereGeometry(0.125, 10, 8);
   const leftFoot = new THREE.Mesh(footGeo, limbMat);
@@ -539,7 +557,7 @@ function createJellyBlobRig(def) {
     eyesNormal, eyesAngry, eyesScared, eyesSleep, eyesDead,
     mouthHappy, mouthAngry, mouthScared, mouthSleep, mouthDead,
     leftArmPivot, rightArmPivot, rightHandAttach, leftFoot, rightFoot,
-    armorGroup, armorTier1, armorTier2, armorTier3, backpackGroup, gunGroup, gunBarrel, muzzleFlash, hammerGroup,
+    armorGroup, armorTier1, armorTier2, armorTier3, backpackGroup, gunGroup, gunBarrel, muzzleFlash, hammerGroup, meleeGroup, meleeShaftMat, axeBlade,
     lampLensMat, headlampCone, headlampPool, headlampLight,
     shadowDisc, statsUI, zzzSprite
   };
@@ -563,12 +581,12 @@ function setBlobExpression(s, expr) {
 }
 
 const survivorDefs = [
-  { name: 'Rex',  role: 'defender', roleLabel: 'GUN', pastel: 0xff7a8a, hex: '#ff7a8a', tx: 51, tz: 32 },
-  { name: 'Maya', role: 'medic',    roleLabel: 'MED', pastel: 0x68e8b8, hex: '#68e8b8', tx: 52, tz: 31 },
-  { name: 'Cole', role: 'builder',  roleLabel: 'BLD', pastel: 0xffd966, hex: '#ffd966', tx: 53, tz: 32 }
+  { name: 'Rex',  role: 'defender', roleLabel: 'GUN', pastel: 0xff7a8a, hex: '#ff7a8a', tx: 33, tz: 124, startWeapons: ['pistol', 'pipe'], startAmmo: { pistol: 16, shotgun: 0, rifle: 0 } },
+  { name: 'Maya', role: 'medic',    roleLabel: 'MED', pastel: 0x68e8b8, hex: '#68e8b8', tx: 34, tz: 125, startWeapons: ['bat'],            startAmmo: { pistol: 6, shotgun: 0, rifle: 0 } },
+  { name: 'Cole', role: 'builder',  roleLabel: 'BLD', pastel: 0xffd966, hex: '#ffd966', tx: 35, tz: 124, startWeapons: ['pipe'],           startAmmo: { pistol: 6, shotgun: 0, rifle: 0 } }
 ];
 
-const survivors = survivorDefs.map((def, idx) => {
+function createSurvivorFromDef(def, idx) {
   const rig = createJellyBlobRig(def);
   const pos = tileToWorld(def.tx, def.tz);
   rig.root.position.set(pos.x, 0.06, pos.z);
@@ -618,11 +636,18 @@ const survivors = survivorDefs.map((def, idx) => {
       food: 1,
       water: 1,
       medkit: def.role === 'medic' ? 1 : 0,
+      antibiotics: 0,
+      bandage: def.role === 'medic' ? 2 : 1,
       flare: def.role === 'defender' ? 1 : 0,
+      flashlight: 0,
+      radio: 0,
+      grenade: 0,
       fuel: 0,
       tools: 0,
       armor: 0,
-      // === FIX_OPEN_BALANCE === (Balanced starter supplies & ammo so team survives past Day 3-4 while base grows!)
+      vest: 0,
+      mil_armor: 0,
+      // === FIX_OPEN_BALANCE === (Balanced starter supplies so team survives & raids Police Station -> Army Base!)
       wood: def.role === 'builder' ? 3 : 1,
       scrap: def.role === 'defender' ? 2 : 1,
       nails: def.role === 'builder' ? 2 : 1,
@@ -630,8 +655,12 @@ const survivors = survivorDefs.map((def, idx) => {
       cloth: def.role === 'medic' ? 2 : 1,
       tyres: 0
     },
-    ammo: def.role === 'defender' ? 32 : 22,
+    weapons: [...(def.startWeapons || ['bat'])],
+    equippedWeapon: (def.startWeapons && def.startWeapons[0]) || 'bat',
+    ammoByType: { ...(def.startAmmo || { pistol: 8, shotgun: 0, rifle: 0 }) },
+    ammo: ((def.startAmmo?.pistol || 0) + (def.startAmmo?.shotgun || 0) + (def.startAmmo?.rifle || 0)),
     weaponLevel: 1,
+    jamTimer: 0,
     shootCooldown: 0,
     shootAnim: 0,
     flinchAnim: 0,
@@ -642,14 +671,46 @@ const survivors = survivorDefs.map((def, idx) => {
     targetBuildingId: -1,
     statsRedrawTimer: 0
   };
+  s.actionQueue = [];
+  s.aiNeedsThink = false;
+  s.aiInterruptedReason = '';
+  s.lastAICallMs = 0;
+  s.sawCloseZombie = false;
+  s.lowHpInterrupted = false;
+  s.stepNoiseTimer = 0;
+  initSurvivorMemory(s);
+  initInfectionState(s);
+  syncSurvivorWeaponVisual(s);
   redrawStatsSprite(s);
   return s;
-});
+}
+
+const survivors = survivorDefs.map((def, idx) => createSurvivorFromDef(def, idx));
+
+const STRANGER_POOL = [
+  { name: 'Elena',  role: 'medic',    roleLabel: 'MED', pastel: 0xc59cff, hex: '#c59cff', startWeapons: ['pistol'], startAmmo: { pistol: 10, shotgun: 0, rifle: 0 } },
+  { name: 'Marcus', role: 'defender', roleLabel: 'GUN', pastel: 0x7ec8ff, hex: '#7ec8ff', startWeapons: ['bat'],    startAmmo: { pistol: 8, shotgun: 0, rifle: 0 } },
+  { name: 'Nadia',  role: 'builder',  roleLabel: 'BLD', pastel: 0xffb380, hex: '#ffb380', startWeapons: ['pipe'],   startAmmo: { pistol: 6, shotgun: 0, rifle: 0 } },
+  { name: 'Sam',    role: 'defender', roleLabel: 'GUN', pastel: 0xf79ad3, hex: '#f79ad3', startWeapons: ['axe'],    startAmmo: { pistol: 6, shotgun: 0, rifle: 0 } }
+];
+let strangerCursor = 0;
+
+function spawnStrangerSurvivor() {
+  if (survivors.length >= 6 || strangerCursor >= STRANGER_POOL.length) return null;
+  const tpl = STRANGER_POOL[strangerCursor++];
+  const def = { ...tpl, tx: 44, tz: 116 }; // arrives on Suburb collector road!
+  const s = createSurvivorFromDef(def, survivors.length);
+  survivors.push(s);
+  recordMemoryEvent(s, 'Arrived at Maple Suburb looking for other survivors to join.');
+  return s;
+}
 
 function getInventoryCount(s) {
   const inv = s.inventory;
-  return inv.food + inv.water + inv.medkit + inv.flare + inv.fuel + inv.tools + inv.armor +
-         inv.wood + inv.scrap + inv.nails + inv.concrete + inv.cloth + inv.tyres;
+  return (inv.food || 0) + (inv.water || 0) + (inv.medkit || 0) + (inv.antibiotics || 0) + (inv.bandage || 0) +
+         (inv.flare || 0) + (inv.flashlight || 0) + (inv.radio || 0) + (inv.grenade || 0) +
+         (inv.fuel || 0) + (inv.tools || 0) + (inv.armor || 0) + (inv.vest || 0) + (inv.mil_armor || 0) +
+         (inv.wood || 0) + (inv.scrap || 0) + (inv.nails || 0) + (inv.concrete || 0) + (inv.cloth || 0) + (inv.tyres || 0);
 }
 
 function hurtSurvivor(s, rawDamage, sourceLabel = 'damage') {
@@ -675,6 +736,8 @@ function hurtSurvivor(s, rawDamage, sourceLabel = 'damage') {
   s.flinchAnim = 0.45;
   s.hitJiggle = 0.55;
   s.fear = clamp(s.fear + 14, 0, 100);
+  recordMemoryEvent(s, `Took ${Math.round(dmg)} damage from ${sourceLabel} (HP ${Math.round(s.health)}).`);
+  interruptSurvivorAI(s, `took damage from ${sourceLabel} (HP ${Math.round(s.health)})`);
   if (s.health > 0 && s.health < 32) {
     reportDirectorEvent('near_death', 88, { subject: s, captionTitle: s.name, captionSub: `critically wounded (${Math.round(s.health)} HP)!` });
   }
@@ -982,8 +1045,10 @@ function animateSurvivorRig(s, mode, dt) {
 
   // === FIX_4_SLEEP_POSE_AND_WEAPONS === (Hide all held weapons while sleeping/melted; restore cleanly on wake!)
   const hideWeapons = mode === 'dead' || mode === 'sleep' || s.sleepingBed !== null;
+  const eqIsGun = isGunWeapon(s.equippedWeapon);
   r.hammerGroup.visible = showHammer && !hideWeapons;
-  r.gunGroup.visible = !showHammer && !hideWeapons;
+  r.gunGroup.visible = !showHammer && !hideWeapons && eqIsGun;
+  if (r.meleeGroup) r.meleeGroup.visible = !showHammer && !hideWeapons && !eqIsGun && s.equippedWeapon !== 'fists';
   r.zzzSprite.visible = showZzz;
 
   const scaleRate = mode === 'dead' ? 5.5 : 15;
@@ -1094,6 +1159,7 @@ function updateSurvivors(dt, worldState) {
     }
 
     if (s.shootCooldown > 0) s.shootCooldown -= dt;
+    if (s.jamTimer > 0) s.jamTimer = Math.max(0, s.jamTimer - dt);
     if (s.flareCooldown > 0) s.flareCooldown -= dt;
     if (s.sleepCooldown > 0) s.sleepCooldown -= dt;
     if (s.shootAnim > 0) {
@@ -1115,16 +1181,16 @@ function updateSurvivors(dt, worldState) {
     }
 
     // Opportunistic self-defense interrupt while walking or working
-    if (s.action && s.action.type !== 'shoot' && !sleeping) {
-      const gunRange = 9.5 + s.weaponLevel * 2.5;
-      const nearby = findNearestZombie(s.x, s.z, gunRange);
-      if (nearby && s.ammo > 0 && s.shootCooldown <= 0) {
+    if (s.action && s.action.type !== 'shoot' && s.action.type !== 'break_in' && !sleeping) {
+      const combatRange = getCombatRange(s, 0);
+      const nearby = findNearestZombie(s.x, s.z, Math.max(combatRange, 5.5));
+      if (nearby && nearby.dist <= combatRange && s.shootCooldown <= 0 && s.jamTimer <= 0) {
         clearSurvivorAction(s);
         s.action = { type: 'shoot', target: nearby.zombie };
-      } else if (nearby && nearby.dist < 5.5 && s.ammo === 0 && s.action.type !== 'hide') {
+      } else if (nearby && nearby.dist < 4.5 && !isGunWeapon(getBestAvailableWeapon(s, nearby.dist)) && s.action.type !== 'hide') {
+        // Melee fighter engages close zombie!
         clearSurvivorAction(s);
-        const fleeAct = chooseAction(s, worldState);
-        assignActionPath(s, fleeAct);
+        s.action = { type: 'shoot', target: nearby.zombie };
       }
     }
 
@@ -1147,7 +1213,12 @@ function updateSurvivors(dt, worldState) {
       const dist = Math.hypot(dx, dz);
       s.running = isNight || s.fear > 42 || s.action.type === 'hide';
       const tiredMul = s.energy < 15 ? 0.65 : 1.0;
-      const speed = (s.running ? 4.4 : 2.6) * tiredMul;
+      const speed = (s.running ? 4.4 : 2.6) * tiredMul * getInfectionSpeedMultiplier(s);
+      s.stepNoiseTimer = (s.stepNoiseTimer || 0) - dt;
+      if (s.stepNoiseTimer <= 0) {
+        s.stepNoiseTimer = s.running ? 0.9 : 1.8;
+        emitNoise(s.x, s.z, s.running ? 'run' : 'walk', null, s.running ? 'footsteps running' : 'footsteps');
+      }
       const step = speed * dt;
 
       if (dist <= step) {
@@ -1194,11 +1265,13 @@ function updateSurvivors(dt, worldState) {
       }
       if (act.target.takeStash) {
         const k = act.target.takeStash;
-        if (k === 'ammo' && baseStash.ammo >= 6) {
-          const takeAmt = Math.min(10, baseStash.ammo);
-          baseStash.ammo -= takeAmt;
-          s.ammo += takeAmt;
-          logEvent(`${s.name} took +${takeAmt} ammo from the Base Crate.`, 'loot');
+        if (k === 'ammo' && (baseStash.ammo_pistol || baseStash.ammo) >= 6) {
+          const takeAmt = Math.min(10, baseStash.ammo_pistol || baseStash.ammo);
+          if (baseStash.ammo_pistol >= takeAmt) baseStash.ammo_pistol -= takeAmt;
+          else baseStash.ammo = Math.max(0, baseStash.ammo - takeAmt);
+          s.ammoByType.pistol = (s.ammoByType.pistol || 0) + takeAmt;
+          s.ammo = getTotalAmmo(s);
+          logEvent(`${s.name} took +${takeAmt} pistol ammo from the Base Crate.`, 'loot');
           playSound('loot');
         } else if (baseStash[k] > 0) {
           baseStash[k]--;
@@ -1221,10 +1294,17 @@ function updateSurvivors(dt, worldState) {
     } else if (act.type === 'eat') {
       s.workTimer -= dt;
       if (s.workTimer <= 0) {
-        if (act.target.item === 'medkit' && s.inventory.medkit > 0) {
+        if (act.target.item === 'antibiotics' && (s.inventory.antibiotics || 0) > 0) {
+          cureInfectionWithAntibiotics(s);
+          recordMemoryEvent(s, 'Took antibiotics to cure infection.');
+        } else if (act.target.item === 'medkit' && s.inventory.medkit > 0) {
           s.inventory.medkit--;
           s.health = clamp(s.health + 48, 0, 100);
           logEvent(`${s.name} used a medkit (+48 HP).`, 'loot');
+        } else if (act.target.item === 'bandage' && s.inventory.bandage > 0) {
+          s.inventory.bandage--;
+          s.health = clamp(s.health + 26, 0, 100);
+          logEvent(`${s.name} wrapped a bandage (+26 HP).`, 'loot');
         } else if (s.inventory.food > 0) {
           s.inventory.food--;
           s.hunger = clamp(s.hunger + 50, 0, 100);
@@ -1262,9 +1342,47 @@ function updateSurvivors(dt, worldState) {
             s.capacity = 10;
             s.rig.backpackGroup.visible = true;
             logEvent(`${s.name} equipped a backpack at ${bName} (cap 10).`, 'loot');
-          } else if (item.type === 'ammo') {
-            s.ammo += 10;
-            logEvent(`${s.name} looted ammo (+10) at ${bName}.`, 'loot');
+          } else if (item.type === 'ammo' || item.type === 'ammo_pistol') {
+            s.ammoByType.pistol = (s.ammoByType.pistol || 0) + 12;
+            s.ammo = getTotalAmmo(s);
+            logEvent(`${s.name} looted pistol ammo (+12) at ${bName}.`, 'loot');
+          } else if (item.type === 'ammo_shotgun') {
+            s.ammoByType.shotgun = (s.ammoByType.shotgun || 0) + 8;
+            s.ammo = getTotalAmmo(s);
+            logEvent(`${s.name} looted shotgun shells (+8) at ${bName}.`, 'loot');
+          } else if (item.type === 'ammo_rifle') {
+            s.ammoByType.rifle = (s.ammoByType.rifle || 0) + 16;
+            s.ammo = getTotalAmmo(s);
+            logEvent(`${s.name} looted rifle ammo (+16) at ${bName}.`, 'loot');
+          } else if (WEAPONS[item.type] && item.type !== 'grenade') {
+            if (!s.weapons.includes(item.type)) s.weapons.push(item.type);
+            // Bonus starter rounds inside found firearms
+            if (item.type === 'pistol') s.ammoByType.pistol += 8;
+            else if (item.type === 'shotgun') s.ammoByType.shotgun += 6;
+            else if (item.type === 'rifle') s.ammoByType.rifle += 14;
+            s.ammo = getTotalAmmo(s);
+            s.equippedWeapon = getBestAvailableWeapon(s, 10);
+            syncSurvivorWeaponVisual(s);
+            logEvent(`${s.name} found ${ITEM_META[item.type].label} at ${bName}!`, 'build');
+          } else if (item.type === 'vest') {
+            if (s.armorTier < 2) {
+              s.armorTier = 2;
+              s.armor = Math.max(s.armor, 90);
+              syncSurvivorArmorVisual(s);
+              logEvent(`${s.name} put on a Police Vest at ${bName}!`, 'build');
+            } else {
+              s.inventory.vest = (s.inventory.vest || 0) + 1;
+              logEvent(`${s.name} packed a Police Vest at ${bName}.`, 'loot');
+            }
+          } else if (item.type === 'mil_armor') {
+            s.armorTier = 3;
+            s.armor = 220;
+            syncSurvivorArmorVisual(s);
+            logEvent(`${s.name} equipped Military Armour at ${bName}!`, 'build');
+          } else if (item.type === 'flashlight') {
+            s.battery = 100;
+            s.inventory.flashlight = (s.inventory.flashlight || 0) + 1;
+            logEvent(`${s.name} grabbed a flashlight at ${bName} (battery 100%).`, 'loot');
           } else {
             s.inventory[item.type] = (s.inventory[item.type] || 0) + 1;
             const verb = act.type === 'gather' ? 'gathered' : 'looted';
@@ -1449,44 +1567,114 @@ function updateSurvivors(dt, worldState) {
         s.sleepCooldown = (intruder || baseAttacked) ? 6.0 : 2.0;
         s.idleTimer = 0.25;
       }
+    } else if (act.type === 'break_in') {
+      const dr = act.target;
+      if (!dr || !dr.locked) {
+        clearSurvivorAction(s);
+        s.idleTimer = 0.25;
+      } else {
+        const dp = tileToWorld(dr.tx, dr.tz);
+        s.facing = Math.atan2(dp.x - s.x, dp.z - s.z);
+        s.rig.root.rotation.y = s.facing;
+        s.workTimer += dt;
+        animateSurvivorRig(s, 'work', dt);
+        if (breakInDoor(dr, s.name, dt)) {
+          clearSurvivorAction(s);
+          s.idleTimer = 0.3;
+        }
+      }
     } else if (act.type === 'shoot') {
       const z = act.target;
-      const gunRange = 10 + s.weaponLevel * 2.5;
       const zDist = z ? Math.hypot(z.x - s.x, z.z - s.z) : Infinity;
-      if (!z || z.dead || (s.ammo <= 0 && zDist > 2.2) || zDist > gunRange + 2 || !hasLineOfSight(s.x, s.z, z.x, z.z, false)) {
+      const bestWId = getBestAvailableWeapon(s, zDist);
+      if (bestWId !== s.equippedWeapon) {
+        s.equippedWeapon = bestWId;
+        syncSurvivorWeaponVisual(s);
+      }
+      const wDef = getEquippedWeapon(s);
+      const maxRange = getCombatRange(s, 2);
+
+      if (!z || z.dead || zDist > maxRange + 2 || !hasLineOfSight(s.x, s.z, z.x, z.z, false)) {
         clearSurvivorAction(s);
-      } else if (s.ammo <= 0 && zDist <= 2.2) {
-        // Emergency close-quarters melee bash so cornered blobs fight back when out of ammo!
+      } else if (wDef.kind === 'melee' && zDist > wDef.range + 0.35) {
+        // Close distance for melee strike
+        const step = 3.2 * dt;
+        s.x += ((z.x - s.x) / zDist) * step;
+        s.z += ((z.z - s.z) / zDist) * step;
         s.facing = Math.atan2(z.x - s.x, z.z - s.z);
+        s.rig.root.position.set(s.x, 0.06, s.z);
         s.rig.root.rotation.y = s.facing;
-        animateSurvivorRig(s, 'shoot', dt);
-        if (s.shootCooldown <= 0) {
-          s.shootCooldown = 0.85;
-          s.shootAnim = 0.22;
-          damageZombie(z, 26, s);
-          playSound('thud');
-          clearSurvivorAction(s);
-        }
+        animateSurvivorRig(s, 'run', dt);
+      } else if (s.jamTimer > 0) {
+        animateSurvivorRig(s, 'work', dt);
       } else {
         s.facing = Math.atan2(z.x - s.x, z.z - s.z);
         s.rig.root.rotation.y = s.facing;
         animateSurvivorRig(s, 'shoot', dt);
+
+        // Throw frag grenade if surrounded by 3+ clustered zombies!
+        if (s.inventory.grenade > 0 && zDist > 4.2 && zDist <= 11.5 && s.shootCooldown <= 0) {
+          const cluster = zombies.filter((zm) => !zm.dead && Math.hypot(zm.x - z.x, zm.z - z.z) <= 3.8);
+          if (cluster.length >= 3) {
+            s.inventory.grenade--;
+            s.shootCooldown = 1.5;
+            s.shootAnim = 0.25;
+            for (const cz of cluster) damageZombie(cz, WEAPONS.grenade.damage, s);
+            spawnImpactSpark(z.x, 0.9, z.z);
+            playSound('flare');
+            emitNoise(z.x, z.z, 'grenade', WEAPONS.grenade.noise, 'grenade explosion');
+            logEvent(`${s.name} threw a Frag Grenade! (${cluster.length} zombies hit!)`, 'warn');
+            reportDirectorEvent('combat', 84, { subject: s, other: z, captionTitle: s.name, captionSub: `FRAG GRENADE — ${cluster.length} zombies blasted!` });
+            clearSurvivorAction(s);
+            continue;
+          }
+        }
+
         if (s.shootCooldown <= 0) {
-          s.ammo--;
-          s.shootCooldown = Math.max(0.42, 0.92 - (s.weaponLevel - 1) * 0.2);
-          s.shootAnim = 0.22;
-          const dmg = 38 + (s.weaponLevel - 1) * 20;
-          spawnProjectile(s.x, s.z, z.x, z.z, dmg, s);
-          playSound('shot');
-          // Gunshots attract zombies from a wide radius!
-          alertZombiesToNoise(s.x, s.z, 32, false);
-          const nearZCount = zombies.filter((zm) => !zm.dead && Math.hypot(zm.x - s.x, zm.z - s.z) < 12).length;
-          reportDirectorEvent('combat', 72, { subject: s, other: z, captionTitle: s.name, captionSub: s.ammo <= 2 ? `nearly out of ammo · ${nearZCount} zombies` : `fighting ${nearZCount} zombie${nearZCount === 1 ? '' : 's'}` });
-          clearSurvivorAction(s);
+          const shot = computeWeaponShot(wDef.id, zDist, s.weaponLevel, rng);
+          if (shot.jammed) {
+            s.jamTimer = 1.55;
+            s.shootCooldown = 0.5;
+            playSound('thud');
+            logEvent(`${s.name}'s ${wDef.name} jammed! Clearing...`, 'warn');
+            continue;
+          }
+
+          if (wDef.kind === 'melee') {
+            s.shootCooldown = wDef.cooldown;
+            s.shootAnim = 0.22;
+            damageZombie(z, shot.damage, s);
+            playSound('thud');
+            emitNoise(s.x, s.z, 'melee', shot.noise, 'melee fight');
+            clearSurvivorAction(s);
+          } else if (consumeWeaponAmmo(s, wDef.id)) {
+            s.shootCooldown = Math.max(0.36, wDef.cooldown - (s.weaponLevel - 1) * 0.08);
+            s.shootAnim = 0.22;
+            const pellets = shot.pellets || 1;
+            const dmgPerPellet = shot.damage / pellets;
+            for (let p = 0; p < pellets; p++) {
+              const spread = pellets > 1 ? (p - 1) * 0.28 : 0;
+              spawnProjectile(s.x, s.z, z.x + spread, z.z - spread * 0.7, dmgPerPellet, s);
+            }
+            playSound('shot');
+            emitNoise(s.x, s.z, wDef.id, shot.noise, `${wDef.name.toLowerCase()} gunshot`);
+            const nearZCount = zombies.filter((zm) => !zm.dead && Math.hypot(zm.x - s.x, zm.z - s.z) < 12).length;
+            const hsTag = shot.isHeadshot ? ' · HEADSHOT!' : '';
+            reportDirectorEvent('combat', 72, {
+              subject: s, other: z,
+              captionTitle: `${s.name} (${wDef.name})`,
+              captionSub: `${getAmmoForWeapon(s, wDef.id)} rds left${hsTag} · ${nearZCount} Z`
+            });
+            clearSurvivorAction(s);
+          } else {
+            s.equippedWeapon = getBestAvailableWeapon(s, zDist);
+            syncSurvivorWeaponVisual(s);
+            clearSurvivorAction(s);
+          }
         }
       }
     }
   }
 }
 
-export { damp, findBestAvailableBed, findNearestSupply, findNearestZombie, findTeammateNeedingHeal, findZombieAttackingBase, findZombieInsideBuilding, getInventoryCount, hurtSurvivor, isSurvivorInSafeBase, survivorHasSurplusForBase, survivorNeedsFromBaseStash, survivors, updateProjectiles, updateSurvivors };
+export { damp, spawnStrangerSurvivor, findBestAvailableBed, findNearestSupply, findNearestZombie, findTeammateNeedingHeal, findZombieAttackingBase, findZombieInsideBuilding, getInventoryCount, hurtSurvivor, isSurvivorInSafeBase, survivorHasSurplusForBase, survivorNeedsFromBaseStash, survivors, updateProjectiles, updateSurvivors };

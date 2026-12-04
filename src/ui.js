@@ -43,19 +43,19 @@ function logEvent(msg, styleClass = '') {
 // === LOCAL_AI_KEY_UI === (Safe device-only localStorage key manager — never stored in code or GitHub)
 const AI_STORAGE_KEY = 'zombieSim_aiSettings_v1';
 const PROVIDER_DEFAULT_MODELS = {
-  gemini: 'gemini-2.5-flash',
+  gemini: 'gemini-2.5-flash-lite',
   openai: 'gpt-4o-mini',
   openrouter: 'google/gemini-2.5-flash'
 };
 
 function loadAISettings() {
-  const fallback = { enabled: false, provider: 'gemini', model: 'gemini-2.5-flash', apiKey: '', cooldownSec: 15 };
+  const fallback = { enabled: false, provider: 'gemini', model: 'gemini-2.5-flash-lite', apiKey: '', cooldownSec: 8 };
   try {
     const raw = window.localStorage.getItem(AI_STORAGE_KEY);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw);
     const provider = PROVIDER_DEFAULT_MODELS[parsed.provider] ? parsed.provider : 'gemini';
-    const cooldownSec = Math.max(5, Math.min(120, Number(parsed.cooldownSec) || 15));
+    const cooldownSec = Math.max(4, Math.min(120, Number(parsed.cooldownSec) || 8));
     return {
       enabled: Boolean(parsed.enabled),
       provider,
@@ -81,7 +81,7 @@ function saveAISettings(next) {
     provider,
     model: (next.model || '').trim() || PROVIDER_DEFAULT_MODELS[provider],
     apiKey: (next.apiKey || '').trim(),
-    cooldownSec: Math.max(5, Math.min(120, Number(next.cooldownSec) || 15))
+    cooldownSec: Math.max(4, Math.min(120, Number(next.cooldownSec) || 8))
   };
   try {
     window.localStorage.setItem(AI_STORAGE_KEY, JSON.stringify(cachedAISettings));
@@ -92,7 +92,7 @@ function saveAISettings(next) {
 }
 
 function clearAISettings() {
-  cachedAISettings = { enabled: false, provider: 'gemini', model: 'gemini-2.5-flash', apiKey: '', cooldownSec: 15 };
+  cachedAISettings = { enabled: false, provider: 'gemini', model: 'gemini-2.5-flash-lite', apiKey: '', cooldownSec: 8 };
   try {
     window.localStorage.removeItem(AI_STORAGE_KEY);
   } catch {
@@ -195,7 +195,7 @@ if (aiSaveBtnEl) {
     const wantEnabled = Boolean(aiEnabledEl && aiEnabledEl.checked);
     saveAISettings({
       provider: aiProviderEl ? aiProviderEl.value : 'gemini',
-      model: aiModelEl ? aiModelEl.value : 'gemini-2.5-flash',
+      model: aiModelEl ? aiModelEl.value : 'gemini-2.5-flash-lite',
       apiKey: rawKey,
       cooldownSec: aiCooldownEl ? Number(aiCooldownEl.value) : 15,
       enabled: rawKey.length >= 8 ? wantEnabled : false
@@ -255,7 +255,7 @@ if (aiTestBtnEl) {
   aiTestBtnEl.addEventListener('click', async () => {
     const draft = {
       provider: aiProviderEl ? aiProviderEl.value : 'gemini',
-      model: (aiModelEl ? aiModelEl.value : '').trim() || 'gemini-2.5-flash',
+      model: (aiModelEl ? aiModelEl.value : '').trim() || 'gemini-2.5-flash-lite',
       apiKey: (aiKeyInputEl ? aiKeyInputEl.value : '').trim()
     };
     if (draft.apiKey.length < 8) {

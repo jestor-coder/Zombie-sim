@@ -72,6 +72,9 @@ function playSound(kind) {
   } else if (kind === 'flare') {
     playNoise(0.28, 0.05);
     playTone(620, 0.16, 'triangle', 0.04, 980);
+  } else if (kind === 'cough') {
+    playNoise(0.11, 0.042);
+    playTone(190, 0.09, 'sawtooth', 0.025, 110);
   }
 }
 
@@ -81,7 +84,7 @@ window.addEventListener('pointerdown', ensureAudio, { once: true });
 const scene = new THREE.Scene();
 // === FIX_OPEN_SOFT_MAP_EDGE ===
 scene.background = new THREE.Color(0x8ec5e8);
-scene.fog = new THREE.FogExp2(0x8ec5e8, 0.0068);
+scene.fog = new THREE.FogExp2(0x8ec5e8, 0.0044);
 
 const renderer = new THREE.WebGLRenderer({
   antialias: HIGH_QUALITY,
@@ -97,6 +100,6 @@ renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.05;
 document.body.appendChild(renderer.domElement);
 
-const camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.2, 220);
+const camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.2, 320);
 
 export { camera, ensureAudio, playSound, renderer, scene, toggleMuted };

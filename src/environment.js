@@ -1,7 +1,8 @@
 import * as THREE from 'three';
-import { GAME_SECONDS_PER_REAL_SEC, HIGH_QUALITY, START_HOUR, clamp, rng } from './config.js';
+import { GAME_SECONDS_PER_REAL_SEC, HIGH_QUALITY, START_DAY, START_HOUR, clamp, rng, tileToWorld, worldToTile } from './config.js';
 import { camera, ensureAudio, playSound, renderer, scene } from './engine.js';
-import { bedsideLampMat, buildingRoomLights, bulbMat, intersectionLights, lightPoolMat, roomGlowMats, windowMat } from './world.js';
+import { DISTRICTS, bedsideLampMat, buildingRoomLights, bulbMat, getDistrictAtTile, intersectionLights, lightPoolMat, roomGlowMats, windowMat } from './world.js';
+import { getAmmoForWeapon, getEquippedWeapon } from './weapons.js';
 import { baseStash, homeBase } from './base.js';
 import { damp, getInventoryCount, survivors } from './survivors.js';
 import { zombies } from './zombies.js';
@@ -51,7 +52,9 @@ const SKY_DAY = new THREE.Color(0x9bd6f7);
 const SKY_SUNSET = new THREE.Color(0xe87b64);
 const curSky = new THREE.Color();
 
-let dayCount = 1;
+let dayCount = START_DAY;
+let onDawnCallback = null;
+function setOnDawnCallback(fn) { onDawnCallback = fn; }
 let timeOfDaySec = START_HOUR * 3600;
 let currentLampPower = 0;
 
@@ -60,9 +63,13 @@ function updateDayNight(dt) {
   if (timeOfDaySec >= 86400) {
     timeOfDaySec -= 86400;
     dayCount++;
-    if (baseStash.ammo < 14) baseStash.ammo += 8; // Overnight reloaded ammo reserve
+    if ((baseStash.ammo_pistol || 0) < 12) baseStash.ammo_pistol = (baseStash.ammo_pistol || 0) + 8;
     logEvent(`Day ${dayCount} has dawned.`);
-    showDayTitleCard(`DAY ${dayCount}`, 'FIRST LIGHT');
+    if (onDawnCallback) {
+      onDawnCallback(dayCount);
+    } else {
+      showDayTitleCard(`DAY ${dayCount}`, 'FIRST LIGHT');
+    }
     reportDirectorEvent('dawn_dusk', 48, { captionTitle: `DAY ${dayCount}`, captionSub: 'Dawn breaks over the town' });
   }
 
@@ -123,16 +130,16 @@ function updateDayNight(dt) {
 // Modes: -1 = Free Cam, 0 = Rex, 1 = Maya, 2 = Cole (over-the-head 3rd-person follow)
 const camState = {
   followIndex: -1,
-  target: new THREE.Vector3(0, 0, 0),
-  lookTarget: new THREE.Vector3(0, 0, 0),
+  target: new THREE.Vector3(-46.5, 0, 44.5),
+  lookTarget: new THREE.Vector3(-46.5, 0, 44.5),
   yaw: Math.PI / 4,
   pitch: 0.78,
-  distance: 30,
+  distance: 32,
   minDist: 4.0,
-  maxDist: 68,
+  maxDist: 96,
   minPitch: 0.24,
   maxPitch: 1.42,
-  bound: 39,
+  bound: 78,
   // Over-the-head 3rd-person settings
   followDist: 7.2,
   followPitch: 0.48,
@@ -160,7 +167,7 @@ function setFollowMode(index) {
     camBtnEl.textContent = 'Cam: Free';
     camBtnEl.classList.remove('locked');
     statsPanelEl.style.display = 'none';
-    camState.distance = clamp(camState.distance, 12, 68);
+    camState.distance = clamp(camState.distance, 12, 96);
     camState.pitch = clamp(camState.pitch, 0.45, 1.35);
   } else {
     const s = survivors[index];
@@ -235,7 +242,7 @@ function updateCamera(dt) {
   const desiredCamX = camState.target.x + Math.sin(camState.curFollowYaw) * horiz;
   const desiredCamZ = camState.target.z + Math.cos(camState.curFollowYaw) * horiz;
 
-  const safePos = resolveCameraObstruction(camState.target.x, headY, camState.target.z, clamp(desiredCamX, -42, 42), Math.max(1.8, camY), clamp(desiredCamZ, -42, 42));
+  const safePos = resolveCameraObstruction(camState.target.x, headY, camState.target.z, clamp(desiredCamX, -84, 84), Math.max(1.8, camY), clamp(desiredCamZ, -84, 84));
   camera.position.x = damp(camera.position.x, safePos.x, 10, dt);
   camera.position.y = damp(camera.position.y, safePos.y, 10, dt);
   camera.position.z = damp(camera.position.z, safePos.z, 10, dt);
@@ -251,7 +258,13 @@ function updateCamera(dt) {
   spThrEl.style.width = `${Math.round(clamp(s.thirst, 0, 100))}%`;
   spEngEl.style.width = `${Math.round(clamp(s.energy, 0, 100))}%`;
   spFerEl.style.width = `${Math.round(clamp(s.fear, 0, 100))}%`;
-  spGearEl.textContent = `ARM:T${s.armorTier}(${Math.round(s.armor)}) AM:${s.ammo} W${s.weaponLevel}`;
+  const eqW = getEquippedWeapon(s);
+  const eqAm = eqW.ammoType ? getAmmoForWeapon(s, eqW.id) : '∞';
+  const curT = worldToTile(s.x, s.z);
+  const dObj = DISTRICTS.find((d) => d.id === getDistrictAtTile(curT.tx, curT.tz));
+  const infFlag = s.infected ? ` · ☣${s.infectionHours.toFixed(0)}h` : '';
+  spGearEl.textContent = `${eqW.id.toUpperCase()}(${eqAm}) ARM:T${s.armorTier}${infFlag}`;
+  spActEl.textContent = `${actName} · ${dObj ? dObj.id.toUpperCase() : ''}`;
   spMatsEl.textContent = `W:${s.inventory.wood} S:${s.inventory.scrap} N:${s.inventory.nails} C:${s.inventory.concrete} CL:${s.inventory.cloth} T:${s.inventory.tyres}`;
   spBagEl.textContent = `BAG:${getInventoryCount(s)}/${s.capacity} BAT:${Math.round(s.battery)}%`;
 }
@@ -388,4 +401,4 @@ window.addEventListener('resize', () => {
   renderer.setSize(window.innerWidth, window.innerHeight);
 });
 
-export { applyFreeCamera, camState, currentLampPower, dayCount, timeOfDaySec, updateCamera, updateDayNight };
+export { applyFreeCamera, camState, currentLampPower, dayCount, setOnDawnCallback, timeOfDaySec, updateCamera, updateDayNight };

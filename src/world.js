@@ -1,391 +1,15 @@
 import * as THREE from 'three';
 import { HALF_MAP, HIGH_QUALITY, MAP_SIZE, OUTLINES_ON, pick, randInt, rng, tileToWorld, worldToTile } from './config.js';
 import { scene } from './engine.js';
-
-// === MAP ===
-const TILE_GRASS = 0;
-const TILE_ROAD = 1;
-const TILE_SIDEWALK = 2;
-const TILE_FLOOR = 3;
-const TILE_WALL = 4;
-const TILE_DOOR = 5;
-const TILE_FURNITURE = 6;
-const TILE_OBSTACLE = 7;
-const TILE_PARK_PATH = 8;
-const TILE_WATER = 9;
-
-const mapGrid = Array.from({ length: MAP_SIZE }, () => new Uint8Array(MAP_SIZE));
-const buildingGrid = Array.from({ length: MAP_SIZE }, () => new Int16Array(MAP_SIZE).fill(-1));
-
-function isRoadTile(tx, tz) {
-  const mainH = tz >= 37 && tz <= 42;
-  const mainV = tx >= 37 && tx <= 42;
-  const northH = tz >= 14 && tz <= 17 && tx >= 14 && tx <= 65;
-  const southH = tz >= 62 && tz <= 65 && tx >= 14 && tx <= 65;
-  const westV = tx >= 14 && tx <= 17 && tz >= 14 && tz <= 65;
-  const eastV = tx >= 62 && tx <= 65 && tz >= 14 && tz <= 65;
-  return mainH || mainV || northH || southH || westV || eastV;
-}
-
-for (let tz = 0; tz < MAP_SIZE; tz++) {
-  for (let tx = 0; tx < MAP_SIZE; tx++) {
-    if (isRoadTile(tx, tz)) mapGrid[tz][tx] = TILE_ROAD;
-  }
-}
-
-for (let tz = 1; tz < MAP_SIZE - 1; tz++) {
-  for (let tx = 1; tx < MAP_SIZE - 1; tx++) {
-    if (mapGrid[tz][tx] !== TILE_GRASS) continue;
-    if (
-      mapGrid[tz - 1][tx] === TILE_ROAD ||
-      mapGrid[tz + 1][tx] === TILE_ROAD ||
-      mapGrid[tz][tx - 1] === TILE_ROAD ||
-      mapGrid[tz][tx + 1] === TILE_ROAD
-    ) {
-      mapGrid[tz][tx] = TILE_SIDEWALK;
-    }
-  }
-}
-
-// Park paths & pond in Inner SW block (tx 19..35, tz 44..60)
-for (let tx = 19; tx <= 35; tx++) mapGrid[52][tx] = TILE_PARK_PATH;
-for (let tz = 44; tz <= 60; tz++) mapGrid[tz][27] = TILE_PARK_PATH;
-for (let tz = 50; tz <= 54; tz++) {
-  for (let tx = 25; tx <= 29; tx++) {
-    if (tx === 27 && (tz === 50 || tz === 54)) continue;
-    if (tz === 52 && (tx === 25 || tx === 29)) continue;
-    mapGrid[tz][tx] = (tx >= 26 && tx <= 28 && tz >= 51 && tz <= 53) ? TILE_WATER : TILE_PARK_PATH;
-  }
-}
-
-// === BUILDINGS ===
-const buildings = [];
-const doors = [];
-const shelfSpots = [];
-const bedSpots = [];
-const wallInstances = [];
-const innerWallInstances = [];
-const windowPanes = [];
-const furnitureInstances = {
-  shelf: [],
-  bed: [],
-  counter: [],
-  bench: [],
-  pump: [],
-  nightstand: []
-};
-
-function addBuilding(spec) {
-  const id = buildings.length;
-  const { name, type, x, z, w, d, wallColor, floorColor, trimColor, signLabel, signColor, doorsList, innerWalls, props } = spec;
-  const b = {
-    id,
-    name,
-    type,
-    x,
-    z,
-    w,
-    d,
-    wallColor,
-    floorColor,
-    trimColor,
-    signLabel: signLabel || '',
-    signColor: signColor || '#ffffff',
-    doors: [],
-    windows: [],
-    beds: [],
-    shelves: [],
-    interiorTiles: [],
-    centerTile: { tx: Math.floor(x + w / 2), tz: Math.floor(z + d / 2) },
-    isHomeBase: false,
-    baseLevel: 0,
-    hasWatchtower: false,
-    watchtowerLight: null
-  };
-
-  for (let dz = 0; dz < d; dz++) {
-    for (let dx = 0; dx < w; dx++) {
-      const tx = x + dx;
-      const tz = z + dz;
-      buildingGrid[tz][tx] = id;
-      const isPerimeter = dx === 0 || dx === w - 1 || dz === 0 || dz === d - 1;
-      mapGrid[tz][tx] = isPerimeter ? TILE_WALL : TILE_FLOOR;
-    }
-  }
-
-  for (const dr of doorsList) {
-    const tx = x + dr.dx;
-    const tz = z + dr.dz;
-    mapGrid[tz][tx] = TILE_DOOR;
-    const doorObj = {
-      id: doors.length,
-      tx,
-      tz,
-      buildingId: id,
-      isExterior: true,
-      axis: dr.axis || 'x',
-      barricade: null
-    };
-    b.doors.push(doorObj);
-    doors.push(doorObj);
-  }
-
-  if (innerWalls) {
-    for (const iw of innerWalls) {
-      const tx = x + iw.dx;
-      const tz = z + iw.dz;
-      if (iw.door) {
-        mapGrid[tz][tx] = TILE_DOOR;
-        doors.push({
-          id: doors.length,
-          tx,
-          tz,
-          buildingId: id,
-          isExterior: false,
-          axis: iw.axis || 'x',
-          barricade: null
-        });
-      } else {
-        mapGrid[tz][tx] = TILE_WALL;
-        innerWallInstances.push({ tx, tz, color: 0xd9d3c7 });
-      }
-    }
-  }
-
-  for (let dz = 0; dz < d; dz++) {
-    for (let dx = 0; dx < w; dx++) {
-      const tx = x + dx;
-      const tz = z + dz;
-      const isPerimeter = dx === 0 || dx === w - 1 || dz === 0 || dz === d - 1;
-      if (!isPerimeter || mapGrid[tz][tx] === TILE_DOOR) continue;
-      wallInstances.push({ tx, tz, buildingId: id, color: wallColor, trimColor });
-
-      const isCorner = (dx === 0 || dx === w - 1) && (dz === 0 || dz === d - 1);
-      if (!isCorner && ((dx + dz) % 2 === 1)) {
-        const horiz = dz === 0 || dz === d - 1;
-        const offset = dz === 0 ? -0.51 : dz === d - 1 ? 0.51 : dx === 0 ? -0.51 : 0.51;
-        const winObj = { tx, tz, horiz, offset, buildingId: id, barricade: null };
-        windowPanes.push(winObj);
-        b.windows.push(winObj);
-      }
-    }
-  }
-
-  if (props) {
-    for (const p of props) {
-      const tx = x + p.dx;
-      const tz = z + p.dz;
-      if (mapGrid[tz][tx] !== TILE_FLOOR) continue;
-      mapGrid[tz][tx] = TILE_FURNITURE;
-      const item = { tx, tz, rot: p.rot || 0, buildingId: id, buildingType: type };
-      if (furnitureInstances[p.kind]) furnitureInstances[p.kind].push(item);
-      if (p.kind === 'shelf') {
-        shelfSpots.push(item);
-        b.shelves.push(item);
-      }
-      if (p.kind === 'bed') {
-        item.quality = type === 'hotel' ? 'hotel' : 'house';
-        item.occupantId = -1;
-        item.footTz = tz + 1;
-        if (tz + 1 < MAP_SIZE && mapGrid[tz + 1][tx] === TILE_FLOOR) {
-          mapGrid[tz + 1][tx] = TILE_FURNITURE;
-        }
-        if (p.nightstandDx !== undefined) {
-          const ntx = x + p.nightstandDx;
-          const ntz = tz;
-          if (mapGrid[ntz][ntx] === TILE_FLOOR) {
-            mapGrid[ntz][ntx] = TILE_FURNITURE;
-            furnitureInstances.nightstand.push({ tx: ntx, tz: ntz, buildingId: id });
-          }
-        }
-        bedSpots.push(item);
-        b.beds.push(item);
-      }
-    }
-  }
-
-  for (let dz = 1; dz < d - 1; dz++) {
-    for (let dx = 1; dx < w - 1; dx++) {
-      const tx = x + dx;
-      const tz = z + dz;
-      if (mapGrid[tz][tx] === TILE_FLOOR) b.interiorTiles.push({ tx, tz });
-    }
-  }
-
-  buildings.push(b);
-  return b;
-}
-
-// 1. Abandoned Grocery Store (Inner NW)
-addBuilding({
-  name: 'Grocery Store',
-  type: 'grocery',
-  x: 20, z: 20, w: 14, d: 13,
-  wallColor: 0xdbe6cf, floorColor: 0xebe8dc, trimColor: 0x43a862,
-  signLabel: 'GROCERY', signColor: '#6be38c',
-  doorsList: [
-    { dx: 6, dz: 12, axis: 'x' },
-    { dx: 7, dz: 12, axis: 'x' },
-    { dx: 13, dz: 5, axis: 'z' }
-  ],
-  innerWalls: [
-    ...Array.from({ length: 12 }, (_, i) => ({ dx: i + 1, dz: 3, door: i + 1 === 6 }))
-  ],
-  props: [
-    { kind: 'shelf', dx: 2, dz: 5 }, { kind: 'shelf', dx: 2, dz: 6 }, { kind: 'shelf', dx: 2, dz: 7 }, { kind: 'shelf', dx: 2, dz: 8 },
-    { kind: 'shelf', dx: 5, dz: 5 }, { kind: 'shelf', dx: 5, dz: 6 }, { kind: 'shelf', dx: 5, dz: 7 }, { kind: 'shelf', dx: 5, dz: 8 },
-    { kind: 'shelf', dx: 8, dz: 5 }, { kind: 'shelf', dx: 8, dz: 6 }, { kind: 'shelf', dx: 8, dz: 7 }, { kind: 'shelf', dx: 8, dz: 8 },
-    { kind: 'shelf', dx: 11, dz: 5 }, { kind: 'shelf', dx: 11, dz: 6 }, { kind: 'shelf', dx: 11, dz: 7 },
-    { kind: 'shelf', dx: 2, dz: 1 }, { kind: 'shelf', dx: 4, dz: 1 }, { kind: 'shelf', dx: 9, dz: 1 }, { kind: 'shelf', dx: 11, dz: 1 },
-    { kind: 'counter', dx: 3, dz: 10 }, { kind: 'counter', dx: 4, dz: 10 },
-    { kind: 'counter', dx: 10, dz: 10 }, { kind: 'counter', dx: 11, dz: 10 }
-  ]
-});
-
-// 2. Pineview Hotel (Inner NE)
-addBuilding({
-  name: 'Pineview Hotel',
-  type: 'hotel',
-  x: 45, z: 20, w: 15, d: 15,
-  wallColor: 0xe6cbb0, floorColor: 0xd1b092, trimColor: 0xb85648,
-  signLabel: 'HOTEL', signColor: '#ffcf7a',
-  doorsList: [
-    { dx: 7, dz: 14, axis: 'x' },
-    { dx: 0, dz: 10, axis: 'z' }
-  ],
-  innerWalls: [
-    ...Array.from({ length: 13 }, (_, i) => ({ dx: i + 1, dz: 5, door: i + 1 === 3 || i + 1 === 11 })),
-    { dx: 7, dz: 1 }, { dx: 7, dz: 2 }, { dx: 7, dz: 3 }, { dx: 7, dz: 4 },
-    { dx: 5, dz: 6 }, { dx: 5, dz: 7 }, { dx: 5, dz: 8 }, { dx: 5, dz: 9, door: true }, { dx: 5, dz: 10 },
-    { dx: 1, dz: 10 }, { dx: 2, dz: 10 }, { dx: 3, dz: 10 }, { dx: 4, dz: 10 },
-    { dx: 9, dz: 6 }, { dx: 9, dz: 7 }, { dx: 9, dz: 8 }, { dx: 9, dz: 9, door: true }, { dx: 9, dz: 10 },
-    { dx: 10, dz: 10 }, { dx: 11, dz: 10 }, { dx: 12, dz: 10 }, { dx: 13, dz: 10 }
-  ],
-  props: [
-    { kind: 'bed', dx: 2, dz: 1, nightstandDx: 1 },
-    { kind: 'bed', dx: 12, dz: 1, nightstandDx: 13 },
-    { kind: 'bed', dx: 2, dz: 6, nightstandDx: 1 },
-    { kind: 'bed', dx: 12, dz: 6, nightstandDx: 13 },
-    { kind: 'shelf', dx: 5, dz: 1 },
-    { kind: 'shelf', dx: 9, dz: 1 },
-    { kind: 'counter', dx: 10, dz: 12 }, { kind: 'counter', dx: 11, dz: 12 }, { kind: 'counter', dx: 12, dz: 12 }
-  ]
-});
-
-// 3. Pharmacy (Inner SE, north)
-addBuilding({
-  name: 'Pharmacy',
-  type: 'pharmacy',
-  x: 45, z: 45, w: 9, d: 8,
-  wallColor: 0xe3f1f7, floorColor: 0xf0f6f8, trimColor: 0x329fd1,
-  signLabel: '+ PHARMACY', signColor: '#5ad8ff',
-  doorsList: [
-    { dx: 4, dz: 0, axis: 'x' },
-    { dx: 0, dz: 4, axis: 'z' }
-  ],
-  innerWalls: [
-    { dx: 1, dz: 5 }, { dx: 2, dz: 5 }, { dx: 3, dz: 5, door: true }, { dx: 4, dz: 5 }, { dx: 5, dz: 5 }, { dx: 6, dz: 5 }, { dx: 7, dz: 5 }
-  ],
-  props: [
-    { kind: 'shelf', dx: 2, dz: 2 }, { kind: 'shelf', dx: 2, dz: 3 },
-    { kind: 'shelf', dx: 6, dz: 2 }, { kind: 'shelf', dx: 6, dz: 3 },
-    { kind: 'counter', dx: 5, dz: 6 }, { kind: 'counter', dx: 6, dz: 6 },
-    { kind: 'shelf', dx: 1, dz: 6 }
-  ]
-});
-
-// 4. Hardware Store (Inner SE, south)
-addBuilding({
-  name: 'Hardware Store',
-  type: 'hardware',
-  x: 45, z: 54, w: 15, d: 7,
-  wallColor: 0xdccbb8, floorColor: 0xc2beb6, trimColor: 0xe07e34,
-  signLabel: 'HARDWARE', signColor: '#ffaa5e',
-  doorsList: [
-    { dx: 0, dz: 3, axis: 'z' },
-    { dx: 7, dz: 6, axis: 'x' }
-  ],
-  innerWalls: [
-    { dx: 10, dz: 1 }, { dx: 10, dz: 2 }, { dx: 10, dz: 3, door: true }, { dx: 10, dz: 4 }, { dx: 10, dz: 5 }
-  ],
-  props: [
-    { kind: 'shelf', dx: 2, dz: 2 }, { kind: 'shelf', dx: 3, dz: 2 }, { kind: 'shelf', dx: 4, dz: 2 },
-    { kind: 'shelf', dx: 6, dz: 4 }, { kind: 'shelf', dx: 7, dz: 4 }, { kind: 'shelf', dx: 8, dz: 4 },
-    { kind: 'counter', dx: 12, dz: 2 }, { kind: 'counter', dx: 13, dz: 2 },
-    { kind: 'shelf', dx: 12, dz: 5 }, { kind: 'shelf', dx: 13, dz: 5 }
-  ]
-});
-
-// 5. Gas Station (Outer NW)
-addBuilding({
-  name: 'Gas Station',
-  type: 'gas',
-  x: 20, z: 4, w: 10, d: 8,
-  wallColor: 0xeee6d8, floorColor: 0xd6d8dc, trimColor: 0xde4747,
-  signLabel: 'GAS & TOOLS', signColor: '#ff6b6b',
-  doorsList: [
-    { dx: 5, dz: 7, axis: 'x' },
-    { dx: 9, dz: 4, axis: 'z' }
-  ],
-  innerWalls: [
-    { dx: 1, dz: 3 }, { dx: 2, dz: 3 }, { dx: 3, dz: 3 }, { dx: 4, dz: 3, door: true }, { dx: 5, dz: 3 }
-  ],
-  props: [
-    { kind: 'shelf', dx: 2, dz: 5 }, { kind: 'shelf', dx: 3, dz: 5 },
-    { kind: 'counter', dx: 7, dz: 2 }, { kind: 'counter', dx: 8, dz: 2 },
-    { kind: 'shelf', dx: 2, dz: 1 }, { kind: 'shelf', dx: 3, dz: 1 }
-  ]
-});
-for (const pz of [6, 9]) {
-  mapGrid[pz][32] = TILE_FURNITURE;
-  furnitureInstances.pump.push({ tx: 32, tz: pz, rot: 0, buildingId: 4 });
-  mapGrid[pz][34] = TILE_FURNITURE;
-  furnitureInstances.pump.push({ tx: 34, tz: pz, rot: 0, buildingId: 4 });
-}
-
-// 6. Houses
-const houseConfigs = [
-  { name: 'North House', x: 47, z: 4, w: 9, d: 8, door: { dx: 6, dz: 7, axis: 'x' }, color: 0xc9beae, trim: 0x5c6f7e },
-  { name: 'West House A', x: 4, z: 21, w: 8, d: 9, door: { dx: 7, dz: 6, axis: 'z' }, color: 0xc8b2a6, trim: 0x6e5548 },
-  { name: 'West House B', x: 4, z: 48, w: 8, d: 9, door: { dx: 7, dz: 6, axis: 'z' }, color: 0xb8c4b8, trim: 0x4b6352 },
-  { name: 'East House A', x: 68, z: 21, w: 8, d: 9, door: { dx: 0, dz: 6, axis: 'z' }, color: 0xd0c6b2, trim: 0x73634a },
-  { name: 'East House B', x: 68, z: 48, w: 8, d: 9, door: { dx: 0, dz: 6, axis: 'z' }, color: 0xbec5d1, trim: 0x4e5c73 },
-  { name: 'South House A', x: 21, z: 68, w: 9, d: 8, door: { dx: 6, dz: 0, axis: 'x' }, color: 0xccb8a8, trim: 0x7a5043 },
-  { name: 'South House B', x: 48, z: 68, w: 9, d: 8, door: { dx: 6, dz: 0, axis: 'x' }, color: 0xc2ccb8, trim: 0x556b4d }
-];
-
-for (const hc of houseConfigs) {
-  const wide = hc.w >= hc.d;
-  const innerWalls = wide
-    ? [{ dx: 4, dz: 1 }, { dx: 4, dz: 2 }, { dx: 4, dz: 3, door: true }, { dx: 4, dz: 4 }, { dx: 4, dz: 5 }, { dx: 4, dz: 6 }]
-    : [{ dx: 1, dz: 4 }, { dx: 2, dz: 4 }, { dx: 3, dz: 4, door: true }, { dx: 4, dz: 4 }, { dx: 5, dz: 4 }, { dx: 6, dz: 4 }];
-  const props = wide
-    ? [{ kind: 'bed', dx: 2, dz: 1, nightstandDx: 1 }, { kind: 'counter', dx: 6, dz: 2 }, { kind: 'shelf', dx: 7, dz: 5 }]
-    : [{ kind: 'bed', dx: 2, dz: 1, nightstandDx: 1 }, { kind: 'counter', dx: 2, dz: 6 }, { kind: 'shelf', dx: 5, dz: 6 }];
-
-  addBuilding({
-    name: hc.name,
-    type: 'house',
-    x: hc.x, z: hc.z, w: hc.w, d: hc.d,
-    wallColor: hc.color, floorColor: 0xbca98e, trimColor: hc.trim,
-    doorsList: [hc.door],
-    innerWalls,
-    props
-  });
-}
-
-// Park benches
-for (const bp of [
-  { tx: 23, tz: 51, rot: 0 },
-  { tx: 31, tz: 51, rot: 0 },
-  { tx: 26, tz: 47, rot: Math.PI / 2 },
-  { tx: 28, tz: 57, rot: Math.PI / 2 }
-]) {
-  if (mapGrid[bp.tz][bp.tx] === TILE_GRASS) {
-    mapGrid[bp.tz][bp.tx] = TILE_FURNITURE;
-    furnitureInstances.bench.push(bp);
-  }
-}
+import {
+  DISTRICTS, DISTRICT_MAP, GAS_CANOPY_TILE, POLICE_ARMOURY_DOOR, STARTER_BASE_NAME,
+  TILE_DOOR, TILE_FLOOR, TILE_FURNITURE, TILE_GRASS, TILE_OBSTACLE,
+  TILE_PARK_PATH, TILE_ROAD, TILE_SIDEWALK, TILE_WALL, TILE_WATER,
+  armyFenceTiles, bedSpots, buildingGrid, buildings, doors,
+  farmFenceTiles, farmWaterPumpTile, forestWoodSpots, furnitureInstances,
+  getDistrictAtTile, getDistrictAtWorld, highwayPileupCars,
+  innerWallInstances, lockedDoors, mapGrid, shelfSpots, wallInstances, windowPanes
+} from './map.js';
 
 // === PROCEDURAL TEXTURES ===
 function makeCanvasTex(w, h, drawFn, repeatX = 1, repeatY = 1) {
@@ -411,7 +35,7 @@ const texGrass = makeCanvasTex(128, 128, (ctx, w, h) => {
     const y = Math.floor(rng() * h);
     ctx.fillRect(x, y, 2 + (i % 3), 2 + ((i + 1) % 3));
   }
-}, 56, 56);
+}, 96, 96);
 
 // Soft radial contact shadow texture (cheap on mobile, grounds every character, car & prop!)
 const texContactShadow = (() => {
@@ -588,6 +212,30 @@ function makeAwningTex(stripeHex) {
 const worldGroup = new THREE.Group();
 scene.add(worldGroup);
 
+// === DISTRICT CHUNKS (Detail vs Low-Detail LOD for smooth mobile FPS on 160x160!) ===
+const districtChunks = new Map();
+for (const d of DISTRICTS) {
+  const detailGroup = new THREE.Group();
+  const lodGroup = new THREE.Group();
+  lodGroup.visible = false;
+  worldGroup.add(detailGroup, lodGroup);
+  districtChunks.set(d.id, {
+    id: d.id,
+    name: d.name,
+    cx: DISTRICT_MAP[d.id].cx,
+    cz: DISTRICT_MAP[d.id].cz,
+    detailGroup,
+    lodGroup,
+    isDetailed: true
+  });
+}
+
+function getDistrictDetailGroup(x, z) {
+  const dId = getDistrictAtWorld(x, z);
+  const ch = districtChunks.get(dId);
+  return ch ? ch.detailGroup : worldGroup;
+}
+
 const swappableProps = []; // { modelKey, group, fallback, targetHeight, targetSpan, rotY }
 
 function registerPropSlot(modelKey, x, z, rotY, targetHeight, targetSpan, shadowSx, shadowSz, fallbackGroup) {
@@ -599,13 +247,26 @@ function registerPropSlot(modelKey, x, z, rotY, targetHeight, targetSpan, shadow
     const sh = makeContactShadow(shadowSx, shadowSz, 0.045);
     container.add(sh);
   }
-  worldGroup.add(container);
+  getDistrictDetailGroup(x, z).add(container);
   swappableProps.push({ modelKey, group: container, fallback: fallbackGroup, targetHeight, targetSpan, rotY });
   return container;
 }
 
+function updateDistrictChunks(focusX, focusZ) {
+  const detailRadius = HIGH_QUALITY ? 92 : 74;
+  for (const ch of districtChunks.values()) {
+    const dist = Math.hypot(focusX - ch.cx, focusZ - ch.cz);
+    const showDetail = dist <= detailRadius;
+    if (ch.isDetailed !== showDetail) {
+      ch.isDetailed = showDetail;
+      ch.detailGroup.visible = showDetail;
+      ch.lodGroup.visible = !showDetail;
+    }
+  }
+}
+
 const baseGround = new THREE.Mesh(
-  new THREE.PlaneGeometry(260, 260),
+  new THREE.PlaneGeometry(390, 390),
   new THREE.MeshLambertMaterial({ map: texGrass })
 );
 baseGround.rotation.x = -Math.PI / 2;
@@ -629,7 +290,7 @@ worldGroup.add(baseGround);
   const edgeDummy = new THREE.Object3D();
   for (let i = 0; i < hillCount; i++) {
     const a = (i / hillCount) * Math.PI * 2 + (rng() - 0.5) * 0.14;
-    const rad = 56 + rng() * 24;
+    const rad = 104 + rng() * 34;
     const sx = 1.0 + rng() * 1.1;
     const sy = 0.65 + rng() * 1.15;
     edgeDummy.position.set(Math.cos(a) * rad, sy * 2.2 - 1.2, Math.sin(a) * rad);
@@ -640,7 +301,7 @@ worldGroup.add(baseGround);
   }
   for (let i = 0; i < 72; i++) {
     const a = (i / 72) * Math.PI * 2 + (rng() - 0.5) * 0.08;
-    const rad = 43 + rng() * 14;
+    const rad = 85 + rng() * 18;
     const sc = 0.8 + rng() * 0.7;
     edgeDummy.position.set(Math.cos(a) * rad, sc * 1.85, Math.sin(a) * rad);
     edgeDummy.rotation.set(0, rng() * Math.PI, 0);
@@ -702,13 +363,13 @@ makeTileInstanced(parkPathTiles, tileGeo, new THREE.MeshLambertMaterial({ color:
 makeTileInstanced(waterTiles, tileGeo, new THREE.MeshLambertMaterial({ color: 0x3582a6 }), 0.02);
 makeTileInstanced(floorTiles, tileGeo, new THREE.MeshLambertMaterial({ color: 0xffffff, map: texWoodFloor }), 0.05, (item) => buildings[item.bId].floorColor);
 
-// Road lane dashes & central crosswalk stripes
+// Road lane dashes & central crosswalk stripes (main highways centered at tile 78.5)
 const dashCoords = [];
-for (let tx = 2; tx < MAP_SIZE - 2; tx += 3) {
-  if (tx < 36 || tx > 43) dashCoords.push({ x: tx - HALF_MAP + 0.5, z: 39.5 - HALF_MAP + 0.5, horiz: true });
+for (let tx = 6; tx < MAP_SIZE - 6; tx += 4) {
+  if (tx < 75 || tx > 82) dashCoords.push({ x: tx - HALF_MAP + 0.5, z: 78.5 - HALF_MAP + 0.5, horiz: true });
 }
-for (let tz = 2; tz < MAP_SIZE - 2; tz += 3) {
-  if (tz < 36 || tz > 43) dashCoords.push({ x: 39.5 - HALF_MAP + 0.5, z: tz - HALF_MAP + 0.5, horiz: false });
+for (let tz = 6; tz < MAP_SIZE - 6; tz += 4) {
+  if (tz < 75 || tz > 82) dashCoords.push({ x: 78.5 - HALF_MAP + 0.5, z: tz - HALF_MAP + 0.5, horiz: false });
 }
 const dashMesh = new THREE.InstancedMesh(
   new THREE.BoxGeometry(1.3, 0.02, 0.16),
@@ -1036,6 +697,39 @@ for (const b of buildings) {
   b.roofFallback = fallbackRoof;
   b.roofFadeMats = roofFadeMats;
   b.roofOpacity = 1.0;
+
+  // Low-detail LOD silhouette block for distant districts (drawn only when district detailGroup is hidden!)
+  const dChunk = districtChunks.get(b.district);
+  if (dChunk) {
+    const lodBox = new THREE.Mesh(
+      new THREE.BoxGeometry(b.w - 0.5, WALL_H + 1.1, b.d - 0.5),
+      new THREE.MeshLambertMaterial({ color: b.wallColor })
+    );
+    lodBox.position.set(cPos.x, (WALL_H + 1.1) * 0.5, cPos.z);
+    dChunk.lodGroup.add(lodBox);
+  }
+}
+
+// Visual steel security bars + red padlock on locked doors (e.g., Police Station Armoury)
+for (const ldr of lockedDoors) {
+  const { x, z } = tileToWorld(ldr.tx, ldr.tz);
+  const lg = new THREE.Group();
+  lg.position.set(x, 0.05, z);
+  lg.rotation.y = ldr.axis === 'z' ? Math.PI / 2 : 0;
+  const barMat = new THREE.MeshStandardMaterial({ color: 0x3b4452, roughness: 0.35, metalness: 0.78 });
+  for (const bx of [-0.30, -0.10, 0.10, 0.30]) {
+    const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 1.85, 6), barMat);
+    bar.position.set(bx, 0.94, 0);
+    lg.add(bar);
+  }
+  const lockBox = new THREE.Mesh(
+    new THREE.BoxGeometry(0.24, 0.24, 0.16),
+    new THREE.MeshBasicMaterial({ color: 0xff4d5e })
+  );
+  lockBox.position.set(0, 1.02, 0);
+  lg.add(lockBox);
+  worldGroup.add(lg);
+  ldr.lockMesh = lg;
 }
 
 function updateBuildingRoofs(dt, viewState) {
@@ -1091,13 +785,13 @@ function addStoreSign(building) {
   const board = new THREE.Mesh(new THREE.BoxGeometry(signW, 1.05, 0.22), mat);
   const pos = tileToWorld(building.x + building.w / 2 - 0.5, building.z + building.d - 1);
   board.position.set(pos.x, 3.05, pos.z);
-  worldGroup.add(board);
+  getDistrictDetailGroup(pos.x, pos.z).add(board);
 }
 for (const b of buildings) addStoreSign(b);
 
 // === FIX_3_CANOPY_FADE === (Gas station canopy fades to ~0.2 when camera target or followed survivor is underneath!)
 const gasCanopyState = {
-  center: tileToWorld(33, 7.5),
+  center: tileToWorld(GAS_CANOPY_TILE.tx, GAS_CANOPY_TILE.tz),
   halfW: 3.8,
   halfD: 4.3,
   opacity: 1.0,
@@ -1247,13 +941,15 @@ function addStoreAwning(building, stripeHex) {
   mesh.position.set(pos.x, 2.28, pos.z + 0.52);
   mesh.rotation.x = 0.28;
   mesh.castShadow = HIGH_QUALITY;
-  worldGroup.add(mesh);
+  getDistrictDetailGroup(pos.x, pos.z).add(mesh);
 }
 for (const b of buildings) {
   if (b.type === 'grocery') addStoreAwning(b, '#c93b3b');
   else if (b.type === 'pharmacy') addStoreAwning(b, '#2b8db8');
   else if (b.type === 'hardware') addStoreAwning(b, '#c96f2d');
   else if (b.type === 'hotel') addStoreAwning(b, '#9c4a3b');
+  else if (b.type === 'mall') addStoreAwning(b, '#8c4cd9');
+  else if (b.type === 'police') addStoreAwning(b, '#2c5ea8');
 }
 
 // Full-Length 2-Tile Beds (frame + cream mattress + blanket + folded cuff + plump pillow + headboard/footboard + rug)
@@ -1360,14 +1056,14 @@ if (furnitureInstances.nightstand.length) {
   worldGroup.add(standInst, lampBaseInst, lampShadeInst);
 }
 
-// Streetlights with arm brackets, hoods, and glowing night pools
+// Streetlights along main avenues & collectors (160x160)
 const streetLightCoords = [];
-for (let i = 10; i <= 70; i += 10) {
-  if (i === 40) continue;
-  streetLightCoords.push({ tx: i, tz: 36, dirZ: 1, dirX: 0 });
-  streetLightCoords.push({ tx: i, tz: 43, dirZ: -1, dirX: 0 });
-  streetLightCoords.push({ tx: 36, tz: i, dirZ: 0, dirX: 1 });
-  streetLightCoords.push({ tx: 43, tz: i, dirZ: 0, dirX: -1 });
+for (let i = 16; i <= 144; i += 16) {
+  if (Math.abs(i - 78) < 6) continue;
+  streetLightCoords.push({ tx: i, tz: 75, dirZ: 1, dirX: 0 });
+  streetLightCoords.push({ tx: i, tz: 82, dirZ: -1, dirX: 0 });
+  streetLightCoords.push({ tx: 75, tz: i, dirZ: 0, dirX: 1 });
+  streetLightCoords.push({ tx: 82, tz: i, dirZ: 0, dirX: -1 });
 }
 const validLights = streetLightCoords.filter((l) => mapGrid[l.tz][l.tx] === TILE_SIDEWALK);
 
@@ -1426,7 +1122,7 @@ worldGroup.add(poleInst, armInst, bulbInst, lightPoolInst);
 
 const intersectionLights = [];
 if (HIGH_QUALITY) {
-  for (const [tx, tz] of [[39, 39], [16, 39], [63, 39], [39, 16], [39, 63]]) {
+  for (const [tx, tz] of [[78, 78], [44, 115], [56, 110], [113, 78], [78, 38]]) {
     const { x, z } = tileToWorld(tx, tz);
     const pl = new THREE.PointLight(0xffcf7a, 0, 18, 1.5);
     pl.position.set(x, 4.2, z);
@@ -1435,20 +1131,21 @@ if (HIGH_QUALITY) {
   }
 }
 
-// === CUTE DIORAMA CARS, TREES & STREET CLUTTER (SWAPPABLE WITH GLB MODELS) ===
 
-
-// 1. Cute Low-Poly Crashed & Abandoned Cars (sloped cabin, headlights, taillights, bumpers, 4 wheels)
+// === CUTE DIORAMA CARS, HIGHWAY PILE-UPS, TREES, FARM, ARMY BASE & STREET CLUTTER ===
 const carPalette = [0xe86868, 0x5da9e9, 0xf4c95d, 0x6dc48c, 0xf2f0eb, 0xc78ae8];
 const carSpots = [];
-for (let attempt = 0; attempt < 95 && carSpots.length < 18; attempt++) {
-  const tx = randInt(5, MAP_SIZE - 6);
-  const tz = randInt(5, MAP_SIZE - 6);
+
+// Abandoned road cars across all districts
+const targetRoadCars = HIGH_QUALITY ? 34 : 26;
+for (let attempt = 0; attempt < 220 && carSpots.length < targetRoadCars; attempt++) {
+  const tx = randInt(12, MAP_SIZE - 13);
+  const tz = randInt(12, MAP_SIZE - 13);
   if (mapGrid[tz][tx] !== TILE_ROAD) continue;
-  if (Math.abs(tx - 39.5) < 4 && Math.abs(tz - 39.5) < 4) continue;
-  if (carSpots.some((c) => Math.hypot(c.tx - tx, c.tz - tz) < 5)) continue;
+  if (Math.abs(tx - 78.5) < 5 && Math.abs(tz - 78.5) < 5) continue;
+  if (carSpots.some((c) => Math.hypot(c.tx - tx, c.tz - tz) < 7)) continue;
   mapGrid[tz][tx] = TILE_OBSTACLE;
-  const horiz = (tz >= 37 && tz <= 42) || (tz >= 14 && tz <= 17) || (tz >= 62 && tz <= 65);
+  const horiz = (tz >= 76 && tz <= 81) || (tz >= 36 && tz <= 39) || (tz >= 114 && tz <= 117) || (tz >= 140 && tz <= 143);
   carSpots.push({
     tx, tz,
     rot: (horiz ? 0 : Math.PI / 2) + (rng() - 0.5) * 0.55,
@@ -1457,13 +1154,24 @@ for (let attempt = 0; attempt < 95 && carSpots.length < 18; attempt++) {
   });
 }
 
+// Add Blocked Highway Pile-Up Wrecks at all 4 town highway exits!
+const allRenderCars = [
+  ...carSpots,
+  ...highwayPileupCars.map((pc, idx) => ({
+    tx: pc.tx, tz: pc.tz, rot: pc.rot,
+    color: carPalette[idx % carPalette.length],
+    modelKey: `car${(idx % 4) + 1}`,
+    isPileup: true
+  }))
+];
+
 const wheelGeoShared = new THREE.CylinderGeometry(0.21, 0.21, 0.16, 10);
 const wheelMatShared = new THREE.MeshLambertMaterial({ color: 0x222730 });
 const glassMatShared = new THREE.MeshStandardMaterial({ color: 0x76b8e5, roughness: 0.22, metalness: 0.15 });
 const headLightMat = new THREE.MeshBasicMaterial({ color: 0xfff3b8 });
 const tailLightMat = new THREE.MeshBasicMaterial({ color: 0xff5454 });
 
-for (const c of carSpots) {
+for (const c of allRenderCars) {
   const { x, z } = tileToWorld(c.tx, c.tz);
   const fb = new THREE.Group();
   const bodyMat = new THREE.MeshStandardMaterial({ color: c.color, roughness: 0.55 });
@@ -1482,7 +1190,6 @@ for (const c of carSpots) {
   const windS = new THREE.Mesh(new THREE.BoxGeometry(0.88, 0.28, 0.86), glassMatShared);
   windS.position.set(-0.08, 0.76, 0);
 
-  // Headlights & taillights
   for (const lz of [-0.30, 0.30]) {
     const hl = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.12, 0.18), headLightMat);
     hl.position.set(0.95, 0.42, lz);
@@ -1490,7 +1197,6 @@ for (const c of carSpots) {
     tl.position.set(-0.95, 0.42, lz);
     fb.add(hl, tl);
   }
-
   for (const [lx, lz] of [[-0.56, -0.49], [0.56, -0.49], [-0.56, 0.49], [0.56, 0.49]]) {
     const wh = new THREE.Mesh(wheelGeoShared, wheelMatShared);
     wh.rotation.x = Math.PI / 2;
@@ -1501,24 +1207,33 @@ for (const c of carSpots) {
   registerPropSlot(c.modelKey, x, z, c.rot, 1.05, 1.95, 2.35, 1.35, fb);
 }
 
-// 2. Cute Cozy Low-Poly Trees (round clustered puffs + layered pines)
+// 2. Cute Cozy Low-Poly Trees (extra dense in Forest Edge, scattered across town & Suburb!)
 const treeSpots = [];
-const targetTrees = HIGH_QUALITY ? 130 : 92;
-for (let attempt = 0; attempt < 900 && treeSpots.length < targetTrees; attempt++) {
-  const tx = randInt(1, MAP_SIZE - 2);
-  const tz = randInt(1, MAP_SIZE - 2);
+const targetTrees = HIGH_QUALITY ? 240 : 165;
+for (let attempt = 0; attempt < 2400 && treeSpots.length < targetTrees; attempt++) {
+  // Bias 45% of trees into the Forest Edge (north & west edges)
+  let tx, tz;
+  if (rng() < 0.45) {
+    if (rng() < 0.65) { tx = randInt(3, 112); tz = randInt(3, 33); }
+    else { tx = randInt(3, 13); tz = randInt(34, 154); }
+  } else {
+    tx = randInt(3, MAP_SIZE - 4);
+    tz = randInt(3, MAP_SIZE - 4);
+  }
   if (mapGrid[tz][tx] !== TILE_GRASS) continue;
+  // Keep Army Base compound courtyard clear for tactical sightlines
+  if (tx >= 118 && tx <= 154 && tz >= 6 && tz <= 34) continue;
   let nearDoor = false;
   for (const dr of doors) {
     if (Math.abs(dr.tx - tx) <= 2 && Math.abs(dr.tz - tz) <= 2) { nearDoor = true; break; }
   }
   if (nearDoor) continue;
-  if (treeSpots.some((t) => Math.hypot(t.tx - tx, t.tz - tz) < 2.4)) continue;
+  if (treeSpots.some((t) => Math.hypot(t.tx - tx, t.tz - tz) < 3.0)) continue;
   mapGrid[tz][tx] = TILE_OBSTACLE;
   treeSpots.push({
     tx, tz,
-    scale: 0.82 + rng() * 0.48,
-    isRound: rng() < 0.55,
+    scale: 0.85 + rng() * 0.55,
+    isRound: rng() < 0.45,
     hue: pick([0x4fa653, 0x5cb85c, 0x3f8f4b, 0x71bf5e, 0x459457])
   });
 }
@@ -1562,7 +1277,102 @@ for (const t of treeSpots) {
   registerPropSlot(t.isRound ? 'tree1' : 'tree2', x, z, rng() * Math.PI * 2, 2.8 * t.scale, 1.8 * t.scale, 1.9 * t.scale, 1.9 * t.scale, fb);
 }
 
-// 3. Cozy Street Clutter: Dumpsters, Trash Cans, Striped Barriers, Blue Water Tanks & Park Fences
+// 3. Farm Water Pump, Crop Rows & Wooden Fences
+{
+  const farmGroup = districtChunks.get('farm').detailGroup;
+  const { x: px, z: pz } = tileToWorld(farmWaterPumpTile.tx, farmWaterPumpTile.tz);
+  const pumpG = new THREE.Group();
+  pumpG.position.set(px, 0.04, pz);
+  const wellBase = new THREE.Mesh(new THREE.CylinderGeometry(0.52, 0.56, 0.68, 10), new THREE.MeshLambertMaterial({ color: 0x7d848f }));
+  wellBase.position.y = 0.34;
+  const waterDisc = new THREE.Mesh(new THREE.CircleGeometry(0.42, 10), new THREE.MeshBasicMaterial({ color: 0x4eb5f1 }));
+  waterDisc.rotation.x = -Math.PI / 2;
+  waterDisc.position.y = 0.69;
+  const pumpPipe = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.1, 0.95, 7), new THREE.MeshStandardMaterial({ color: 0xd94841, roughness: 0.45 }));
+  pumpPipe.position.set(0.32, 0.78, 0);
+  const handle = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.06, 0.06), new THREE.MeshLambertMaterial({ color: 0x333840 }));
+  handle.position.set(0.46, 1.05, 0);
+  handle.rotation.z = -0.35;
+  pumpG.add(wellBase, waterDisc, pumpPipe, handle, makeContactShadow(1.3, 1.3, 0.04));
+  farmGroup.add(pumpG);
+
+  // Decorative Farm Crop Rows south of the Barn
+  const soilMat = new THREE.MeshLambertMaterial({ color: 0x593d28 });
+  const cropMat = new THREE.MeshLambertMaterial({ color: 0x67c954 });
+  for (let row = 0; row < 4; row++) {
+    const rPos = tileToWorld(142, 146 + row * 2);
+    const strip = new THREE.Mesh(new THREE.BoxGeometry(11, 0.12, 1.0), soilMat);
+    strip.position.set(rPos.x, 0.06, rPos.z);
+    farmGroup.add(strip);
+    for (let cx = -4.5; cx <= 4.5; cx += 1.5) {
+      const bush = new THREE.Mesh(new THREE.DodecahedronGeometry(0.24, 0), cropMat);
+      bush.position.set(rPos.x + cx, 0.28, rPos.z);
+      farmGroup.add(bush);
+    }
+  }
+
+  // Farm Wooden Fences (instanced inside farm detailGroup!)
+  if (farmFenceTiles.length) {
+    const fInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.96, 0.75, 0.12), new THREE.MeshLambertMaterial({ color: 0x997046 }), farmFenceTiles.length);
+    farmFenceTiles.forEach((ft, i) => {
+      const p = tileToWorld(ft.tx, ft.tz);
+      dummy.position.set(p.x, 0.42, p.z);
+      dummy.rotation.set(0, ft.rotY, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      fInst.setMatrixAt(i, dummy.matrix);
+    });
+    fInst.instanceMatrix.needsUpdate = true;
+    farmGroup.add(fInst);
+  }
+}
+
+// 4. Army Base Military Perimeter Fence + Corner Guard Towers
+{
+  const armyGroup = districtChunks.get('army').detailGroup;
+  if (armyFenceTiles.length) {
+    const fenceMat = new THREE.MeshStandardMaterial({ color: 0x4b555f, roughness: 0.55, metalness: 0.55 });
+    const wireMat = new THREE.MeshBasicMaterial({ color: 0xc2ccd6 });
+    const fPostInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.96, 1.75, 0.12), fenceMat, armyFenceTiles.length);
+    const fTopInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.98, 0.14, 0.26), wireMat, armyFenceTiles.length);
+    armyFenceTiles.forEach((ft, i) => {
+      const p = tileToWorld(ft.tx, ft.tz);
+      dummy.position.set(p.x, 0.92, p.z);
+      dummy.rotation.set(0, ft.rotY, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      fPostInst.setMatrixAt(i, dummy.matrix);
+
+      dummy.position.set(p.x, 1.84, p.z);
+      dummy.updateMatrix();
+      fTopInst.setMatrixAt(i, dummy.matrix);
+    });
+    fPostInst.instanceMatrix.needsUpdate = true;
+    fTopInst.instanceMatrix.needsUpdate = true;
+    armyGroup.add(fPostInst, fTopInst);
+  }
+  // 2 Military Corner Watchtowers at Army Base South & West Gates
+  const towerMat = new THREE.MeshStandardMaterial({ color: 0x525e4a, roughness: 0.7 });
+  for (const [tx, tz] of [[119, 32], [152, 32]]) {
+    const p = tileToWorld(tx, tz);
+    const tg = new THREE.Group();
+    tg.position.set(p.x, 0.04, p.z);
+    for (const [lx, lz] of [[-0.6, -0.6], [0.6, -0.6], [-0.6, 0.6], [0.6, 0.6]]) {
+      const leg = new THREE.Mesh(new THREE.BoxGeometry(0.14, 3.4, 0.14), towerMat);
+      leg.position.set(lx, 1.7, lz);
+      tg.add(leg);
+    }
+    const cab = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.9, 1.7), towerMat);
+    cab.position.y = 3.1;
+    const roof = new THREE.Mesh(new THREE.ConeGeometry(1.5, 0.75, 4), new THREE.MeshLambertMaterial({ color: 0x3b4436 }));
+    roof.position.y = 4.05;
+    roof.rotation.y = Math.PI / 4;
+    tg.add(cab, roof);
+    armyGroup.add(tg);
+  }
+}
+
+// 5. Cozy Street Clutter: Dumpsters, Trash Cans, Striped Barriers & Water Tanks
 function makeDumpsterFallback() {
   const g = new THREE.Group();
   const bin = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.82, 0.72), new THREE.MeshLambertMaterial({ color: 0x3b7d5c }));
@@ -1574,7 +1384,6 @@ function makeDumpsterFallback() {
   g.add(bin, lid);
   return g;
 }
-
 function makeTrashcanFallback() {
   const g = new THREE.Group();
   const body = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.20, 0.62, 8), new THREE.MeshLambertMaterial({ color: 0x5c6b7a }));
@@ -1584,7 +1393,6 @@ function makeTrashcanFallback() {
   g.add(body, lid);
   return g;
 }
-
 function makeBarrierFallback() {
   const g = new THREE.Group();
   const board = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.28, 0.12), new THREE.MeshLambertMaterial({ map: makeAwningTex('#eb6e34') }));
@@ -1601,7 +1409,6 @@ function makeBarrierFallback() {
   g.add(board);
   return g;
 }
-
 function makeWatertankFallback() {
   const g = new THREE.Group();
   const legMat = new THREE.MeshLambertMaterial({ color: 0x454f5e });
@@ -1620,23 +1427,6 @@ function makeWatertankFallback() {
   return g;
 }
 
-function makeFenceFallback() {
-  const g = new THREE.Group();
-  const postMat = new THREE.MeshLambertMaterial({ color: 0x8f6b4b });
-  const railMat = new THREE.MeshLambertMaterial({ color: 0xb08963 });
-  for (const px of [-0.42, 0.42]) {
-    const p = new THREE.Mesh(new THREE.BoxGeometry(0.10, 0.85, 0.10), postMat);
-    p.position.set(px, 0.44, 0);
-    g.add(p);
-  }
-  for (const ry of [0.32, 0.64]) {
-    const r = new THREE.Mesh(new THREE.BoxGeometry(0.96, 0.08, 0.06), railMat);
-    r.position.set(0, ry, 0);
-    g.add(r);
-  }
-  return g;
-}
-
 function tryPlaceClutter(tx, tz, modelKey, rotY, targetH, targetSpan, shX, shZ, makeFn, blockTile = true) {
   if (tx < 1 || tz < 1 || tx >= MAP_SIZE - 1 || tz >= MAP_SIZE - 1) return;
   const t = mapGrid[tz][tx];
@@ -1649,41 +1439,33 @@ function tryPlaceClutter(tx, tz, modelKey, rotY, targetH, targetSpan, shX, shZ, 
   registerPropSlot(modelKey, x, z, rotY, targetH, targetSpan, shX, shZ, makeFn());
 }
 
-// Dumpsters next to commercial buildings
 for (const [tx, tz, ry] of [
-  [19, 24, Math.PI / 2], [34, 29, Math.PI / 2],
-  [60, 24, Math.PI / 2], [54, 48, Math.PI / 2],
-  [60, 57, Math.PI / 2], [19, 7, Math.PI / 2]
+  [51, 62, Math.PI / 2], [66, 66, Math.PI / 2], [100, 62, Math.PI / 2],
+  [94, 88, Math.PI / 2], [110, 88, Math.PI / 2], [64, 102, Math.PI / 2], [36, 56, Math.PI / 2]
 ]) {
   tryPlaceClutter(tx, tz, 'dumpster', ry, 0.95, 1.2, 1.4, 1.0, makeDumpsterFallback, true);
 }
-
-// Water tanks in yards behind Hotel, Grocery & Hardware
-for (const [tx, tz] of [[60, 21], [19, 21], [58, 46], [59, 46]]) {
+for (const [tx, tz] of [[100, 58], [51, 58], [136, 28], [132, 118]]) {
   tryPlaceClutter(tx, tz, 'watertank', 0, 2.9, 1.3, 1.5, 1.5, makeWatertankFallback, true);
 }
-
-// Trash cans on street corners
-for (const [tx, tz] of [
-  [35, 36], [44, 36], [35, 43], [44, 43],
-  [18, 36], [61, 36], [36, 18], [43, 61]
-]) {
+for (const [tx, tz] of [[75, 75], [82, 75], [75, 82], [82, 82], [46, 113], [65, 113], [41, 75], [116, 75]]) {
   tryPlaceClutter(tx, tz, 'trashcan', 0, 0.72, 0.55, 0.7, 0.7, makeTrashcanFallback, false);
 }
-
-// Striped street barriers near road edges
 for (const [tx, tz, ry] of [
-  [36, 31, Math.PI / 2], [43, 48, Math.PI / 2],
-  [31, 36, 0], [49, 43, 0], [22, 18, 0]
+  [75, 10, 0], [82, 10, 0], [75, 149, 0], [82, 149, 0],
+  [10, 75, Math.PI / 2], [149, 75, Math.PI / 2], [65, 96, 0], [136, 35, 0]
 ]) {
   tryPlaceClutter(tx, tz, 'barrier', ry, 0.85, 1.2, 1.2, 0.7, makeBarrierFallback, false);
 }
 
-// Cozy wooden park perimeter fences (leaving park paths wide open!)
-for (let tx = 20; tx <= 34; tx++) {
-  if (tx === 27 || tx === 26 || tx === 28) continue;
-  tryPlaceClutter(tx, 44, 'fence', 0, 0.88, 1.0, 0, 0, makeFenceFallback, true);
-  tryPlaceClutter(tx, 60, 'fence', 0, 0.88, 1.0, 0, 0, makeFenceFallback, true);
-}
-
-export { TILE_DOOR, TILE_FLOOR, TILE_GRASS, TILE_PARK_PATH, TILE_ROAD, TILE_SIDEWALK, TILE_WALL, WALL_H, addEdgeOutline, armInst, bedSpots, bedsideLampMat, buildingGrid, buildingRoomLights, buildings, bulbInst, bulbMat, carSpots, doors, dummy, extWallSegments, intersectionLights, lightPoolMat, makeContactShadow, mapGrid, poleInst, roomGlowMats, shelfSpots, swappableProps, tmpColor, updateBuildingRoofs, updateGasCanopyFade, validLights, windowMat, worldGroup };
+export {
+  DISTRICTS, POLICE_ARMOURY_DOOR, STARTER_BASE_NAME,
+  TILE_DOOR, TILE_FLOOR, TILE_GRASS, TILE_PARK_PATH, TILE_ROAD, TILE_SIDEWALK, TILE_WALL,
+  WALL_H, addEdgeOutline, armInst, bedSpots, bedsideLampMat, buildingGrid,
+  buildingRoomLights, buildings, bulbInst, bulbMat, carSpots, districtChunks,
+  doors, dummy, extWallSegments, forestWoodSpots, getDistrictAtTile, getDistrictAtWorld,
+  intersectionLights, lightPoolMat, lockedDoors, makeContactShadow, mapGrid,
+  poleInst, roomGlowMats, shelfSpots, swappableProps, tmpColor,
+  updateBuildingRoofs, updateDistrictChunks, updateGasCanopyFade, validLights,
+  windowMat, worldGroup
+};

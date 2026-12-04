@@ -1,13 +1,391 @@
-import { pick, worldToTile } from './config.js';
-import { buildings } from './world.js';
+import { DEBUG_MODE, FALLBACK_AI_MODELS, SURVIVOR_AI_MODELS, pick, worldToTile } from './config.js';
+import { POLICE_ARMOURY_DOOR, STARTER_BASE_NAME, buildings } from './world.js';
 import { MATERIAL_KEYS } from './supplies.js';
 import { ARMOR_TIERS, activeFlares, baseBlueprints, baseCrateTile, baseStash, baseWorkbench, findPath, getAdjacentWalkableTile, getMissingMaterial, getWatchtowerVisionBonus, hasLineOfSight, hasResources, homeBase, isWalkable, securedRoutes, structures, throwFlare } from './base.js';
 import { findBestAvailableBed, findNearestSupply, findNearestZombie, findTeammateNeedingHeal, findZombieAttackingBase, findZombieInsideBuilding, getInventoryCount, isSurvivorInSafeBase, survivorHasSurplusForBase, survivorNeedsFromBaseStash, survivors } from './survivors.js';
+import { getBestAvailableWeapon, getCombatRange, isGunWeapon } from './weapons.js';
 import { dayCount } from './environment.js';
 import { getAISettings, logEvent } from './ui.js';
+import { buildObservationReport } from './observe.js';
+import { deliverSpeech, executeVerbAction } from './actions.js';
+import { addDiaryEntry, recordMemoryEvent, setSurvivorOpinion, writeFallbackNightDiary } from './memory.js';
+import { onNoiseEmitted } from './noise.js';
 
-// === SURVIVOR DECISION FUNCTION (Single AI-replaceable entry point) ===
-// Supported actions: goto, loot, gather, eat, drink, sleep, barricade, build, upgrade, repair, craft, equip, secureRoad, shoot, hide
+// === AI_BRAIN_CORE ===
+// NEUTRAL SYSTEM PROMPT (exact same template for every survivor — no personality injected!)
+function buildSystemPrompt(name) {
+  return (
+    `You are ${name}, a survivor in a zombie outbreak in a small town. ` +
+    `You control only ${name}. You decide what to do based on what you see, what you remember, and what you want. ` +
+    `Reply only with the JSON format described. ` +
+    `Bitten people turn into zombies in about one day unless they take antibiotics.`
+  );
+}
+
+const VERB_SCHEMA_HINT =
+  `VERBS: move_to(place|survivor|x,z), say(text,to?), shout(text), pick_up(item), drop(item), give(item,to), ` +
+  `steal(item,from), use(item), eat, drink, heal(self|name), equip(item), craft(item), build(type), repair, ` +
+  `barricade, attack(target), shoot(target), flee(where), hide(where), sleep, follow(survivor), trade(offer,with), ` +
+  `search(building), break_in(door), inspect(survivor), set_plan(text), write_diary(text), set_opinion(survivor,text,mood), wait.
+` +
+  `Reply ONLY strict JSON (max 3 actions): ` +
+  `{"thought":"short","say":"speech or null","actions":[{"verb":"...","args":{}}],"plan":"short","opinions":{"Name":{"text":"...","mood":"trust|grudge|fear|neutral"}}}`;
+
+// === AI STATUS & CALL COUNTER ===
+let aiCallCount = 0;
+let aiStatusMode = 'OFF'; // 'OFF' | 'ON' | 'FALLBACK'
+const aiInFlightBySurvivor = new Set();
+const aiNextCallMsBySurvivor = new Map();
+const MIN_SURVIVOR_CALL_MS = 4000; // Minimum 4 real seconds between calls per survivor
+
+function updateAIStatusHUD() {
+  const cfg = getAISettings();
+  const hasKey = cfg.apiKey.length >= 8;
+  const pill = document.getElementById('ai-status-hud');
+  if (!hasKey || !cfg.enabled) {
+    aiStatusMode = 'OFF';
+    if (pill) {
+      pill.textContent = hasKey ? `AI OFF (paused) · ${aiCallCount}` : `AI OFF (no key) · ${aiCallCount}`;
+      pill.className = 'ai-hud off';
+    }
+  } else if (aiStatusMode === 'FALLBACK') {
+    if (pill) {
+      pill.textContent = `AI FALLBACK · ${aiCallCount}`;
+      pill.className = 'ai-hud warn';
+    }
+  } else {
+    aiStatusMode = 'ON';
+    if (pill) {
+      pill.textContent = `AI ON · ${aiCallCount}`;
+      pill.className = 'ai-hud on';
+    }
+  }
+}
+
+function appendDebugLog(title, body) {
+  if (!DEBUG_MODE) return;
+  const panel = document.getElementById('ai-debug-log');
+  if (!panel) return;
+  const item = document.createElement('div');
+  item.className = 'dbg-entry';
+  item.innerHTML = `<div class="dbg-head">${title}</div><pre class="dbg-body">${String(body).replace(/</g, '&lt;').slice(0, 700)}</pre>`;
+  panel.prepend(item);
+  while (panel.children.length > 14) panel.removeChild(panel.lastChild);
+}
+
+// === PROVIDER ADAPTER (Easy to plug Claude, Grok, OpenAI, OpenRouter, or Gemini per survivor!) ===
+async function callProviderOnce(provider, model, apiKey, systemPrompt, userPrompt) {
+  if (provider === 'gemini') {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ parts: [{ text: userPrompt }] }],
+        generationConfig: { maxOutputTokens: 260, temperature: 0.65, responseMimeType: 'application/json' }
+      })
+    });
+    if (!res.ok) {
+      const err = new Error(`HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    const data = await res.json();
+    return data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  }
+
+  // OpenAI / OpenRouter compatible chat completions adapter
+  const url = provider === 'openrouter'
+    ? 'https://openrouter.ai/api/v1/chat/completions'
+    : 'https://api.openai.com/v1/chat/completions';
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+    body: JSON.stringify({
+      model,
+      max_tokens: 260,
+      temperature: 0.65,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt }
+      ]
+    })
+  });
+  if (!res.ok) {
+    const err = new Error(`HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  const data = await res.json();
+  return data?.choices?.[0]?.message?.content || '';
+}
+
+function getModelForSurvivor(s, cfg) {
+  if (cfg.provider === 'gemini') {
+    return SURVIVOR_AI_MODELS[s.name] || cfg.model || 'gemini-2.5-flash-lite';
+  }
+  return cfg.model || 'gpt-4o-mini';
+}
+
+async function callAIWithRetryAndFallback(s, systemPrompt, userPrompt, cfg) {
+  const primaryModel = getModelForSurvivor(s, cfg);
+  const modelsToTry = cfg.provider === 'gemini'
+    ? [primaryModel, ...FALLBACK_AI_MODELS.filter((m) => m !== primaryModel)]
+    : [primaryModel];
+
+  let lastErr = null;
+  for (let i = 0; i < modelsToTry.length; i++) {
+    const m = modelsToTry[i];
+    try {
+      aiCallCount++;
+      updateAIStatusHUD();
+      const raw = await callProviderOnce(cfg.provider, m, cfg.apiKey, systemPrompt, userPrompt);
+      aiStatusMode = 'ON';
+      updateAIStatusHUD();
+      return { raw, model: m };
+    } catch (err) {
+      lastErr = err;
+      // On 429 or transient error, wait briefly once then retry / try next fallback free model
+      if (i === 0) {
+        await new Promise((r) => setTimeout(r, err.status === 429 ? 1100 : 450));
+        try {
+          aiCallCount++;
+          updateAIStatusHUD();
+          const raw2 = await callProviderOnce(cfg.provider, m, cfg.apiKey, systemPrompt, userPrompt);
+          aiStatusMode = 'ON';
+          updateAIStatusHUD();
+          return { raw: raw2, model: m };
+        } catch (err2) {
+          lastErr = err2;
+        }
+      }
+    }
+  }
+  aiStatusMode = 'FALLBACK';
+  updateAIStatusHUD();
+  throw lastErr || new Error('AI unavailable');
+}
+
+function parseAIJsonReply(rawText) {
+  if (!rawText) return null;
+  const cleaned = rawText.replace(/```json|```/gi, '').trim();
+  const match = cleaned.match(/\{[\s\S]*\}/);
+  if (!match) return null;
+  try {
+    return JSON.parse(match[0]);
+  } catch {
+    return null;
+  }
+}
+
+// === INTERRUPT SYSTEM ===
+// Interrupts cancel current action & immediately trigger AI thinking (respecting 4s min per survivor)
+function interruptSurvivorAI(s, reason) {
+  if (!s || s.dead) return;
+  recordMemoryEvent(s, `Interrupted: ${reason}`);
+  s.aiInterruptedReason = reason;
+  s.aiNeedsThink = true;
+  // Cancel non-critical travel/work so survivor reacts immediately!
+  if (s.action && s.action.type !== 'shoot') {
+    clearSurvivorAction(s);
+    s.actionQueue = [];
+  }
+}
+
+// Listen to loud noises (gunshots / screams within 30 tiles) -> interrupt nearby survivors!
+onNoiseEmitted((noise) => {
+  if (noise.radius < 22) return;
+  for (const s of survivors) {
+    if (s.dead) continue;
+    const d = Math.hypot(s.x - noise.x, s.z - noise.z);
+    if (d <= 30 && d > 1.5) {
+      interruptSurvivorAI(s, `heard ${noise.label} (${Math.round(d)}m away)`);
+    }
+  }
+});
+
+// === REFLEX LAYER (Runs while waiting for AI reply — NEVER makes big decisions!) ===
+function applyReflexIfWaiting(s) {
+  if (!s || s.dead) return false;
+  const near = findNearestZombie(s.x, s.z, 2.3, true);
+  if (!near) return false;
+  const z = near.zombie;
+  // Reflex: attack if weapon ready, otherwise step directly away!
+  if (s.shootCooldown <= 0 && s.jamTimer <= 0) {
+    s.action = { type: 'shoot', target: z };
+    s.path = [];
+    s.pathIndex = 0;
+    return true;
+  }
+  const dx = s.x - z.x;
+  const dz = s.z - z.z;
+  const len = Math.max(0.1, Math.hypot(dx, dz));
+  const bx = s.x + (dx / len) * 2.5;
+  const bz = s.z + (dz / len) * 2.5;
+  const bt = worldToTile(bx, bz);
+  if (isWalkable(bt.tx, bt.tz, false)) {
+    s.action = { type: 'hide', target: { tx: bt.tx, tz: bt.tz, buildingId: -1 } };
+    s.path = [{ tx: bt.tx, tz: bt.tz }];
+    s.pathIndex = 0;
+    return true;
+  }
+  return false;
+}
+
+// === ASYNC AI THINK TRIGGER ===
+function requestAIThoughtFor(s, worldState) {
+  const cfg = getAISettings();
+  if (!cfg.enabled || cfg.apiKey.length < 8) {
+    updateAIStatusHUD();
+    return false;
+  }
+  const now = performance.now();
+  if (aiInFlightBySurvivor.has(s.id)) return true;
+  const minGap = Math.max(MIN_SURVIVOR_CALL_MS, (cfg.cooldownSec || 8) * 1000);
+  const nextOk = aiNextCallMsBySurvivor.get(s.id) || 0;
+  // Urgent interrupts still respect the strict 4s minimum per survivor!
+  const effectiveGate = s.aiInterruptedReason ? Math.min(nextOk, (s.lastAICallMs || 0) + MIN_SURVIVOR_CALL_MS) : nextOk;
+  if (now < effectiveGate) return false;
+
+  aiInFlightBySurvivor.add(s.id);
+  s.lastAICallMs = now;
+  aiNextCallMsBySurvivor.set(s.id, now + minGap);
+  s.aiNeedsThink = false;
+
+  const sysPrompt = buildSystemPrompt(s.name);
+  const obs = buildObservationReport(s, worldState);
+  const userPrompt = `${obs}\n\n${VERB_SCHEMA_HINT}`;
+  s.lastActionError = '';
+  const intrTag = s.aiInterruptedReason ? ` [INT: ${s.aiInterruptedReason}]` : '';
+  s.aiInterruptedReason = '';
+
+  appendDebugLog(`PROMPT → ${s.name}${intrTag}`, obs);
+
+  callAIWithRetryAndFallback(s, sysPrompt, userPrompt, cfg)
+    .then(({ raw, model }) => {
+      if (s.dead) return;
+      appendDebugLog(`REPLY ← ${s.name} (${model})`, raw);
+      const parsed = parseAIJsonReply(raw);
+      if (!parsed) {
+        s.lastActionError = 'Your previous reply was not valid JSON.';
+        return;
+      }
+      if (parsed.thought) recordMemoryEvent(s, `Thought: ${String(parsed.thought).slice(0, 80)}`);
+      if (parsed.plan && s.memory) s.memory.plan = String(parsed.plan).slice(0, 120);
+      if (parsed.opinions && typeof parsed.opinions === 'object') {
+        for (const [k, v] of Object.entries(parsed.opinions)) {
+          setSurvivorOpinion(s, k, v);
+        }
+      }
+      if (parsed.say && typeof parsed.say === 'string' && parsed.say.trim().toLowerCase() !== 'null') {
+        deliverSpeech(s, parsed.say, false, null, (listener, reason) => interruptSurvivorAI(listener, reason));
+      }
+      if (Array.isArray(parsed.actions) && parsed.actions.length > 0) {
+        s.actionQueue = parsed.actions.slice(0, 3);
+      }
+    })
+    .catch((err) => {
+      appendDebugLog(`FALLBACK ← ${s.name}`, err?.message || 'Rate limited / offline');
+    })
+    .finally(() => {
+      aiInFlightBySurvivor.delete(s.id);
+    });
+
+  return true;
+}
+
+// === NIGHTLY MEMORY SUMMARIZATION & DIARY ENTRY (One AI call per survivor each night, with fallback!) ===
+async function summarizeNightAllSurvivors(dayNum) {
+  const cfg = getAISettings();
+  const useAI = cfg.enabled && cfg.apiKey.length >= 8;
+
+  for (const s of survivors) {
+    if (s.dead || !s.memory) continue;
+    if (!useAI) {
+      writeFallbackNightDiary(s, dayNum);
+      continue;
+    }
+    const sysPrompt = buildSystemPrompt(s.name);
+    const evList = s.memory.events.join(' | ') || 'Quiet day.';
+    const userPrompt =
+      `Day ${dayNum} has ended. Older memory: ${s.memory.longTerm}\nToday's events: ${evList}\n` +
+      `Infected: ${s.infected ? 'YES' : 'no'}.\n` +
+      `Reply ONLY JSON: {"summary":"1-2 sentence updated long-term memory","diary":"1-2 vivid personal diary sentences for Day ${dayNum}"}`;
+    try {
+      const { raw } = await callAIWithRetryAndFallback(s, sysPrompt, userPrompt, cfg);
+      const parsed = parseAIJsonReply(raw);
+      if (parsed && parsed.diary) {
+        if (parsed.summary) s.memory.longTerm = String(parsed.summary).slice(0, 380);
+        addDiaryEntry(s, dayNum, parsed.diary);
+        if (s.memory.events.length > 10) s.memory.events = s.memory.events.slice(-8);
+      } else {
+        writeFallbackNightDiary(s, dayNum);
+      }
+    } catch {
+      writeFallbackNightDiary(s, dayNum);
+    }
+  }
+}
+
+// === PERIODIC AI TICK (Checks interrupts, executes queued AI verbs, triggers thinking!) ===
+function tickAIBrain(_dt, worldState) {
+  updateAIStatusHUD();
+  const cfg = getAISettings();
+  const aiActive = cfg.enabled && cfg.apiKey.length >= 8;
+
+  for (const s of survivors) {
+    if (s.dead) continue;
+
+    // 1. Check automatic interrupts (zombie visible within 8 tiles, HP < 30%)
+    const closeVisZ = findNearestZombie(s.x, s.z, 8, true);
+    if (closeVisZ && !s.sawCloseZombie) {
+      s.sawCloseZombie = true;
+      if (aiActive) interruptSurvivorAI(s, `zombie spotted ${Math.round(closeVisZ.dist)}m away!`);
+    } else if (!closeVisZ) {
+      s.sawCloseZombie = false;
+    }
+    if (s.health < 30 && !s.lowHpInterrupted) {
+      s.lowHpInterrupted = true;
+      if (aiActive) interruptSurvivorAI(s, `critically wounded (${Math.round(s.health)} HP)!`);
+    } else if (s.health >= 40) {
+      s.lowHpInterrupted = false;
+    }
+
+    // 2. While waiting for an AI reply, run reflex layer only!
+    if (aiInFlightBySurvivor.has(s.id)) {
+      applyReflexIfWaiting(s);
+      continue;
+    }
+
+    // 3. If survivor is idle & has queued AI actions, execute next verb in order!
+    if (!s.action && s.actionQueue && s.actionQueue.length > 0) {
+      while (s.actionQueue.length > 0 && !s.action) {
+        const nextVerb = s.actionQueue.shift();
+        const res = executeVerbAction(s, nextVerb, worldState, (listener, reason) => interruptSurvivorAI(listener, reason));
+        if (res.status === 'invalid') {
+          s.lastActionError = `${nextVerb.verb}: ${res.reason}`;
+          recordMemoryEvent(s, `Failed ${nextVerb.verb}: ${res.reason}`);
+        } else if (res.status === 'action' && res.action) {
+          const ok = assignActionPath(s, res.action);
+          if (!ok) {
+            s.lastActionError = `${nextVerb.verb}: no valid path`;
+          }
+        }
+      }
+      continue;
+    }
+
+    // 4. If AI is ON and survivor finished its plan or was interrupted -> think!
+    if (aiActive && (!s.action || s.aiNeedsThink) && (!s.actionQueue || s.actionQueue.length === 0)) {
+      requestAIThoughtFor(s, worldState);
+    }
+  }
+}
+
+// ==================================================
+// RULE-BASED FALLBACK (Used cleanly when AI is OFF, rate-limited, or waiting!)
+// ==================================================
 function findDamagedStructure() {
   let best = null;
   let lowest = 0.78;
@@ -20,11 +398,10 @@ function findDamagedStructure() {
   return best;
 }
 
-function findNextBlueprintToBuild(s) {
+function findNextBlueprintToBuild() {
   for (const bp of baseBlueprints) {
     const existing = structures.find((st) => st.hp > 0 && st.tx === bp.tx && st.tz === bp.tz && st.type === bp.structureType);
     if (existing) continue;
-    // Gate/workbench/barricades first; watchtower & farm after Day 2 or workbench exists
     if ((bp.structureType === 'watchtower' || bp.structureType === 'farm') && !baseWorkbench) continue;
     return bp;
   }
@@ -53,7 +430,7 @@ function findUpgradeableStructure(s) {
 
 function findNextSafeRoadTarget() {
   if (!homeBase) return null;
-  const targets = ['grocery', 'hardware', 'pharmacy'];
+  const targets = ['police', 'grocery', 'hardware', 'pharmacy'];
   for (const bType of targets) {
     const b = buildings.find((x) => x.type === bType);
     if (b && !securedRoutes.has(`${homeBase.id}->${b.id}`)) {
@@ -63,35 +440,45 @@ function findNextSafeRoadTarget() {
   return null;
 }
 
-function chooseAction(survivor, worldState) {
+function chooseRuleAction(survivor, worldState) {
   const { hour } = worldState;
   const isNight = hour >= 20 || hour < 5.5;
   const isDusk = hour >= 17.5 || hour < 5.5;
   const inv = survivor.inventory;
   const inBase = isSurvivorInSafeBase(survivor);
 
-  // 1. Immediate visible zombie threat (strictly line-of-sight + Watchtower bonus!)
+  // 0. If infected & holding antibiotics -> take them IMMEDIATELY! Or run to Hospital lab!
+  if (survivor.infected) {
+    if ((inv.antibiotics || 0) > 0) {
+      return { type: 'eat', target: { item: 'antibiotics' } };
+    }
+    const ab = findNearestSupply(survivor, ['antibiotics'], ['hospital']);
+    if (ab) return { type: 'loot', target: ab };
+  }
+
+  // 1. Immediate visible zombie threat (weapon-aware range!)
   const watchBonus = inBase ? getWatchtowerVisionBonus() : Math.floor(getWatchtowerVisionBonus() * 0.5);
-  const gunRange = 9.5 + survivor.weaponLevel * 2.5 + watchBonus;
-  const threat = findNearestZombie(survivor.x, survivor.z, gunRange, true);
+  const combatRange = getCombatRange(survivor, watchBonus);
+  const threat = findNearestZombie(survivor.x, survivor.z, Math.max(combatRange, 8), true);
 
   if (isNight && !inBase && inv.flare > 0 && survivor.flareCooldown <= 0 && activeFlares.length < 2) {
     if ((threat && threat.dist < 10) || survivor.battery <= 8) {
-      const dest = homeBase ? pick(homeBase.interiorTiles) : { tx: 51, tz: 32 };
+      const dest = homeBase ? pick(homeBase.interiorTiles) : { tx: 33, tz: 124 };
       return { type: 'hide', target: { tx: dest.tx, tz: dest.tz, buildingId: homeBase ? homeBase.id : -1, dropFlare: true } };
     }
   }
 
   if (threat) {
-    if (survivor.ammo > 0 || threat.dist < 2.0) return { type: 'shoot', target: threat.zombie };
+    const bestW = getBestAvailableWeapon(survivor, threat.dist);
+    if (isGunWeapon(bestW) || threat.dist <= 4.5) return { type: 'shoot', target: threat.zombie };
     if (threat.dist < 7 && homeBase) {
       const dest = pick(homeBase.interiorTiles);
       return { type: 'hide', target: { tx: dest.tx, tz: dest.tz, buildingId: homeBase.id } };
     }
   }
 
-  // 1b. Defend Home Base interior or assaulted compound walls/gates!
-  if (homeBase && inBase && survivor.ammo > 0) {
+  // 1b. Defend Home Base interior or assaulted compound walls
+  if (homeBase && inBase) {
     const intruder = findZombieInsideBuilding(homeBase.id);
     if (intruder) {
       if (hasLineOfSight(survivor.x, survivor.z, intruder.x, intruder.z, false)) return { type: 'shoot', target: intruder };
@@ -110,8 +497,9 @@ function chooseAction(survivor, worldState) {
     }
   }
 
-  // 2. Self-care (medkit, drink, eat, equip crafted armour)
+  // 2. Self-care
   if (survivor.health < 74 && inv.medkit > 0) return { type: 'eat', target: { item: 'medkit' } };
+  if (survivor.health < 80 && (inv.bandage || 0) > 0) return { type: 'eat', target: { item: 'bandage' } };
   if (survivor.pendingEquipArmorTier > survivor.armorTier) {
     return { type: 'equip', target: { item: `armor_t${survivor.pendingEquipArmorTier}`, tier: survivor.pendingEquipArmorTier } };
   }
@@ -127,14 +515,7 @@ function chooseAction(survivor, worldState) {
     }
   }
 
-  // 2c. Apply optional Live AI high-level goal hint (set asynchronously by tickAIBrain when a local key is enabled!)
-  if (survivor.aiHint && performance.now() < survivor.aiHint.expiresAt) {
-    const hinted = resolveAIHintAction(survivor, worldState, survivor.aiHint.goal);
-    survivor.aiHint = null;
-    if (hinted) return hinted;
-  }
-
-  // 3. Craft Wearable Armour (Tier 1 -> 2 -> 3) or Weapon Upgrade at Base Workbench!
+  // 3. Craft Armour or Weapon Upgrade at Base Workbench
   if (baseWorkbench && baseWorkbench.hp > 0) {
     if (inv.tools > 0 && survivor.weaponLevel < 3) {
       return { type: 'craft', target: { item: 'weapon', tx: baseWorkbench.tx, tz: baseWorkbench.tz, buildingId: homeBase.id } };
@@ -148,11 +529,11 @@ function chooseAction(survivor, worldState) {
     }
   }
 
-  // 4. Claim Home Base if needed
+  // 4. Claim starter Home Base (Maple House in Suburb)
   if (!homeBase) {
-    const hotel = buildings.find((b) => b.type === 'hotel') || buildings[0];
-    const dest = pick(hotel.interiorTiles);
-    return { type: 'goto', target: { tx: dest.tx, tz: dest.tz, buildingId: hotel.id, claimBase: true, label: hotel.name } };
+    const starter = buildings.find((b) => b.name === STARTER_BASE_NAME) || buildings[0];
+    const dest = pick(starter.interiorTiles);
+    return { type: 'goto', target: { tx: dest.tx, tz: dest.tz, buildingId: starter.id, claimBase: true, label: starter.name } };
   }
 
   // 4b. Take needed items from Base Crate
@@ -161,7 +542,7 @@ function chooseAction(survivor, worldState) {
     return { type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, takeStash: stashNeed, label: 'Base Crate' } };
   }
 
-  // 5. Night or low energy -> repair damaged structures if safe, deposit materials, then sleep!
+  // 5. Night or low energy -> base & sleep
   if (isNight || survivor.energy < 26) {
     if (!inBase) {
       const dest = pick(homeBase.interiorTiles);
@@ -178,27 +559,21 @@ function chooseAction(survivor, worldState) {
     return { type: 'hide', target: { tx: dest.tx, tz: dest.tz, buildingId: homeBase.id } };
   }
 
-  // 6. Repair damaged base walls / gates / traps first!
+  // 6. Repair damaged structures
   const damaged = findDamagedStructure();
   if (damaged && (survivor.role === 'builder' || inBase) && hasResources(survivor, { wood: 1 })) {
     return { type: 'repair', target: { structureId: damaged.id, buildingId: homeBase.id } };
   }
 
-  // 7. Visible Base Development (Cole leads, everyone contributes when materials are ready!)
-  const nextBp = findNextBlueprintToBuild(survivor);
+  // 7. Build & upgrade compound + secure roads
+  const nextBp = findNextBlueprintToBuild();
   if (nextBp && (survivor.role === 'builder' || nextBp.structureType === 'workbench' || inBase)) {
-    if (hasResources(survivor, nextBp.cost)) {
-      return { type: 'build', target: { ...nextBp } };
-    }
+    if (hasResources(survivor, nextBp.cost)) return { type: 'build', target: { ...nextBp } };
   }
-
-  // Upgrade Wood Barricade -> Scrap Wall -> Concrete Wall, or Wood Watchtower -> Metal Watchtower!
   const upg = findUpgradeableStructure(survivor);
   if (upg && (survivor.role === 'builder' || inBase)) {
     return { type: 'upgrade', target: { structureId: upg.st.id, cost: upg.cost, buildingId: homeBase.id } };
   }
-
-  // Secure a Safe Road connecting Home Base to Grocery / Hardware / Pharmacy!
   const nextRoadDest = findNextSafeRoadTarget();
   if (nextRoadDest && baseWorkbench && (survivor.role === 'builder' || dayCount >= 2)) {
     const roadCost = { wood: 2, scrap: 1 };
@@ -208,7 +583,11 @@ function chooseAction(survivor, worldState) {
     }
   }
 
-  // 7b. Dusk return to base & deposit materials
+  // 7b. Defender raids Police Station locked Armoury when ready (Day 1-2+)!
+  if (survivor.role === 'defender' && POLICE_ARMOURY_DOOR && POLICE_ARMOURY_DOOR.locked && !isDusk && survivor.health > 70) {
+    return { type: 'break_in', target: POLICE_ARMOURY_DOOR };
+  }
+
   if (isDusk && !inBase) {
     const dest = baseCrateTile && survivorHasSurplusForBase(survivor)
       ? { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, depositStash: true, label: 'Base Crate' }
@@ -221,18 +600,17 @@ function chooseAction(survivor, worldState) {
     return { type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, depositStash: true, label: 'Base Crate' } };
   }
 
-  // 8. Scavenge Backpacks, Materials (gather) & Supplies (loot) by Team Role!
+  // 8. Scavenge by role across the new 160x160 districts!
   if (!survivor.hasBackpack) {
-    const bp = findNearestSupply(survivor, ['backpack'], ['house', 'hotel']);
+    const bp = findNearestSupply(survivor, ['backpack'], ['house', 'mall', 'hotel']);
     if (bp) return { type: 'loot', target: bp };
   }
 
   if (carryCount < survivor.capacity) {
-    // If builder needs a specific material for next blueprint, explicitly call gather(material)!
     if (survivor.role === 'builder' && nextBp) {
       const missMat = getMissingMaterial(survivor, nextBp.cost);
       if (missMat) {
-        const matItem = findNearestSupply(survivor, [missMat], ['hardware', 'gas']);
+        const matItem = findNearestSupply(survivor, [missMat], ['hardware', 'barn', 'gas']);
         if (matItem) return { type: 'gather', target: { material: missMat, item: matItem, buildingId: matItem.buildingId } };
       }
     }
@@ -240,27 +618,23 @@ function chooseAction(survivor, worldState) {
     let desired = [];
     let preferBuildings = [];
     if (survivor.role === 'defender') {
-      preferBuildings = ['gas', 'hardware', 'house'];
-      if (survivor.weaponLevel < 3) desired.push('tools');
-      if (survivor.ammo < 24) desired.push('ammo');
-      if (survivor.armorTier < 3) desired.push('scrap', 'tyres', 'cloth');
-      if (inv.flare === 0) desired.push('flare');
-      if (desired.length === 0) desired = ['scrap', 'tyres', 'tools', 'ammo', 'concrete'];
+      preferBuildings = dayCount >= 3 ? ['army_armoury', 'police', 'gas'] : ['police', 'gas', 'house'];
+      desired = ['pistol', 'vest', 'ammo_pistol', 'shotgun', 'rifle', 'ammo_shotgun', 'ammo_rifle', 'mil_armor', 'grenade', 'tools', 'scrap'];
     } else if (survivor.role === 'medic') {
-      preferBuildings = ['pharmacy', 'grocery'];
-      if (inv.medkit < 2 && baseStash.medkit < 4) desired.push('medkit', 'flare');
+      preferBuildings = ['pharmacy', 'grocery', 'hospital', 'farmhouse'];
+      if ((inv.antibiotics || 0) === 0 && dayCount >= 2) desired.push('antibiotics');
+      if (inv.medkit < 2) desired.push('medkit', 'bandage');
       if (inv.food < 2 || baseStash.food < 5) desired.push('food');
       if (inv.water < 2 || baseStash.water < 5) desired.push('water');
-      if (survivor.armorTier < 2) desired.push('cloth', 'scrap');
-      if (desired.length === 0) desired = ['food', 'water', 'medkit', 'cloth', 'flare'];
+      if (desired.length === 0) desired = ['food', 'water', 'medkit', 'antibiotics', 'cloth'];
     } else {
-      preferBuildings = ['hardware', 'gas', 'house'];
-      desired = ['wood', 'nails', 'scrap', 'concrete', 'tyres'];
+      preferBuildings = ['hardware', 'barn', 'house', 'gas'];
+      desired = ['wood', 'nails', 'scrap', 'concrete', 'tyres', 'axe', 'tools'];
     }
 
     let pickItem = findNearestSupply(survivor, desired, preferBuildings);
     if (!pickItem) {
-      pickItem = findNearestSupply(survivor, ['wood', 'scrap', 'nails', 'concrete', 'cloth', 'tyres', 'food', 'water', 'tools', 'medkit', 'ammo'], preferBuildings);
+      pickItem = findNearestSupply(survivor, ['wood', 'scrap', 'nails', 'concrete', 'cloth', 'tyres', 'food', 'water', 'pistol', 'ammo_pistol', 'medkit', 'bat'], preferBuildings);
     }
     if (pickItem) {
       if (MATERIAL_KEYS.includes(pickItem.type)) {
@@ -272,6 +646,21 @@ function chooseAction(survivor, worldState) {
 
   const dest = pick(homeBase.interiorTiles);
   return { type: 'goto', target: { tx: dest.tx, tz: dest.tz, buildingId: homeBase.id, label: homeBase.name } };
+}
+
+// Entry point called by survivors.js when idle: checks AI queue first, else triggers AI think or falls back cleanly!
+function chooseAction(survivor, worldState) {
+  const cfg = getAISettings();
+  if (cfg.enabled && cfg.apiKey.length >= 8) {
+    if (survivor.actionQueue && survivor.actionQueue.length > 0) {
+      const nextVerb = survivor.actionQueue.shift();
+      const res = executeVerbAction(survivor, nextVerb, worldState, (listener, reason) => interruptSurvivorAI(listener, reason));
+      if (res.status === 'action' && res.action) return res.action;
+      if (res.status === 'invalid') survivor.lastActionError = `${nextVerb.verb}: ${res.reason}`;
+    }
+    requestAIThoughtFor(survivor, worldState);
+  }
+  return chooseRuleAction(survivor, worldState);
 }
 
 function clearSurvivorAction(s) {
@@ -293,6 +682,7 @@ function clearSurvivorAction(s) {
 }
 
 function assignActionPath(s, act) {
+  if (!act) return false;
   if (act.type === 'hide' && act.target.dropFlare && s.inventory.flare > 0) {
     s.inventory.flare--;
     s.flareCooldown = 30;
@@ -316,6 +706,8 @@ function assignActionPath(s, act) {
       ? { tx: itm.tx, tz: itm.tz }
       : getAdjacentWalkableTile(itm.tx, itm.tz, cur.tx, cur.tz, false);
   } else if (act.type === 'sleep') {
+    goal = getAdjacentWalkableTile(act.target.tx, act.target.tz, cur.tx, cur.tz, false);
+  } else if (act.type === 'break_in') {
     goal = getAdjacentWalkableTile(act.target.tx, act.target.tz, cur.tx, cur.tz, false);
   } else if (act.type === 'barricade') {
     const obj = act.target.obj;
@@ -353,161 +745,7 @@ function assignActionPath(s, act) {
   return true;
 }
 
-
-// === LIVE_LLM_BRAIN_HOOK === (Reads device-only key from localStorage via getAISettings(); strict cooldown + safe fallback)
-let aiInFlight = false;
-let aiNextGlobalMs = 0;
-const aiSurvivorNextMs = new Map();
-
-function resolveAIHintAction(survivor, worldState, goal) {
-  if (!homeBase) return null;
-  const carryCount = getInventoryCount(survivor);
-  if (goal === 'return_base') {
-    const dest = baseCrateTile && survivorHasSurplusForBase(survivor)
-      ? { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, depositStash: true, label: 'Base Crate' }
-      : { ...pick(homeBase.interiorTiles), buildingId: homeBase.id, label: homeBase.name };
-    return { type: 'goto', target: dest };
-  }
-  if (goal === 'sleep') {
-    const bed = findBestAvailableBed(survivor);
-    if (bed) return { type: 'sleep', target: bed };
-  }
-  if (goal === 'build_base') {
-    const bp = findNextBlueprintToBuild(survivor);
-    if (bp && hasResources(survivor, bp.cost)) return { type: 'build', target: { ...bp } };
-    const dmg = findDamagedStructure();
-    if (dmg && hasResources(survivor, { wood: 1 })) return { type: 'repair', target: { structureId: dmg.id, buildingId: homeBase.id } };
-  }
-  if (goal === 'upgrade_base') {
-    const upg = findUpgradeableStructure(survivor);
-    if (upg) return { type: 'upgrade', target: { structureId: upg.st.id, cost: upg.cost, buildingId: homeBase.id } };
-  }
-  if (goal === 'secure_road') {
-    const rd = findNextSafeRoadTarget();
-    const cost = { wood: 2, scrap: 1 };
-    if (rd && baseWorkbench && hasResources(survivor, cost)) {
-      const dr = homeBase.doors[0] || homeBase.centerTile;
-      return { type: 'secureRoad', target: { fromId: homeBase.id, toId: rd.id, tx: dr.tx, tz: dr.tz, buildingId: homeBase.id, cost } };
-    }
-  }
-  if (goal === 'craft_armor' && baseWorkbench && baseWorkbench.hp > 0 && survivor.armorTier < 3) {
-    const nextT = survivor.armorTier + 1;
-    const recipe = ARMOR_TIERS[nextT];
-    if (recipe && hasResources(survivor, recipe.cost)) {
-      return { type: 'craft', target: { item: `armor_t${nextT}`, tier: nextT, tx: baseWorkbench.tx, tz: baseWorkbench.tz, buildingId: homeBase.id } };
-    }
-  }
-  if (carryCount < survivor.capacity) {
-    if (goal === 'gather_materials') {
-      const mat = findNearestSupply(survivor, MATERIAL_KEYS, ['hardware', 'gas']);
-      if (mat) return { type: 'gather', target: { material: mat.type, item: mat, buildingId: mat.buildingId } };
-    }
-    if (goal === 'loot_food_water') {
-      const fw = findNearestSupply(survivor, ['food', 'water'], ['grocery']);
-      if (fw) return { type: 'loot', target: fw };
-    }
-    if (goal === 'loot_meds') {
-      const md = findNearestSupply(survivor, ['medkit', 'flare'], ['pharmacy']);
-      if (md) return { type: 'loot', target: md };
-    }
-    if (goal === 'loot_ammo') {
-      const am = findNearestSupply(survivor, ['ammo', 'tools'], ['gas', 'house']);
-      if (am) return { type: 'loot', target: am };
-    }
-  }
-  return null;
-}
-
-async function queryLLMForSurvivor(s, worldState, cfg) {
-  const summary = {
-    name: s.name,
-    role: s.role,
-    day: worldState.dayCount,
-    hour: Math.floor(worldState.hour),
-    hp: Math.round(s.health),
-    food: Math.round(s.hunger),
-    water: Math.round(s.thirst),
-    energy: Math.round(s.energy),
-    ammo: s.ammo,
-    armorTier: s.armorTier,
-    inBase: isSurvivorInSafeBase(s),
-    zombiesAlive: worldState.zombies.filter((z) => !z.dead).length,
-    baseStructures: structures.filter((st) => st.hp > 0).length
-  };
-  const prompt =
-    `You control ${s.name} (${s.role}) in a zombie survival sim. State: ${JSON.stringify(summary)}. ` +
-    `Pick ONE goal from: ["gather_materials","loot_food_water","loot_meds","loot_ammo","build_base","upgrade_base","craft_armor","secure_road","return_base","sleep"]. ` +
-    `Reply ONLY valid JSON: {"goal":"...","reason":"max 6 words"}`;
-
-  let rawText = '';
-  if (cfg.provider === 'gemini') {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cfg.model)}:generateContent`;
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.apiKey },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: { maxOutputTokens: 70, temperature: 0.4 }
-      })
-    });
-    if (!res.ok) return null;
-    const data = await res.json();
-    rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-  } else {
-    const url = cfg.provider === 'openrouter'
-      ? 'https://openrouter.ai/api/v1/chat/completions'
-      : 'https://api.openai.com/v1/chat/completions';
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
-      body: JSON.stringify({
-        model: cfg.model,
-        max_tokens: 70,
-        temperature: 0.4,
-        messages: [{ role: 'user', content: prompt }]
-      })
-    });
-    if (!res.ok) return null;
-    const data = await res.json();
-    rawText = data?.choices?.[0]?.message?.content || '';
-  }
-
-  const m = rawText.match(/\{[\s\S]*\}/);
-  if (!m) return null;
-  const parsed = JSON.parse(m[0]);
-  if (typeof parsed.goal !== 'string') return null;
-  return { goal: parsed.goal.trim(), reason: typeof parsed.reason === 'string' ? parsed.reason.trim().slice(0, 48) : '' };
-}
-
-function tickAIBrain(_dt, worldState) {
-  const cfg = getAISettings();
-  if (!cfg.enabled || cfg.apiKey.length < 8) return;
-  const now = performance.now();
-  if (aiInFlight || now < aiNextGlobalMs) return;
-
-  const cooldownMs = Math.max(5000, (cfg.cooldownSec || 15) * 1000);
-  const candidate = survivors.find((s) => !s.dead && !s.sleepingBed && !s.aiHint && now >= (aiSurvivorNextMs.get(s.id) || 0));
-  if (!candidate) return;
-
-  aiInFlight = true;
-  aiNextGlobalMs = now + 4500;
-  aiSurvivorNextMs.set(candidate.id, now + cooldownMs);
-
-  queryLLMForSurvivor(candidate, worldState, cfg)
-    .then((res) => {
-      if (res && !candidate.dead) {
-        candidate.aiHint = { goal: res.goal, reason: res.reason, expiresAt: performance.now() + 25000 };
-        if (res.reason) {
-          logEvent(`[AI] ${candidate.name}: ${res.reason}`);
-        }
-      }
-    })
-    .catch(() => {
-      // Silent safe fallback to built-in chooseAction on rate limit or offline network
-    })
-    .finally(() => {
-      aiInFlight = false;
-    });
-}
-
-export { assignActionPath, chooseAction, clearSurvivorAction, tickAIBrain };
+export {
+  assignActionPath, chooseAction, chooseRuleAction, clearSurvivorAction,
+  interruptSurvivorAI, summarizeNightAllSurvivors, tickAIBrain, updateAIStatusHUD
+};
