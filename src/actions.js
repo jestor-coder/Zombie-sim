@@ -8,7 +8,7 @@ import { WEAPONS, getBestAvailableWeapon, syncSurvivorWeaponVisual } from './wea
 import { logEvent } from './ui.js';
 import { reportDirectorEvent } from './cinematics.js';
 import { showSpeechBubble } from './bubbles.js';
-import { addDiaryEntry, recordHeardSpeech, recordMemoryEvent, setSurvivorOpinion } from './memory.js';
+import { addDiaryEntry, markPlaceLooted, recordHeardSpeech, recordMemoryEvent, setSurvivorOpinion } from './memory.js';
 import { emitNoise } from './noise.js';
 import { cureInfectionWithAntibiotics, inspectSurvivorForInfection } from './infection.js';
 
@@ -48,7 +48,7 @@ function deliverSpeech(speaker, text, isShout, targetName, onHeardInterruptFn) {
   logEvent(`${speaker.name}${isShout ? ' SHOUTED' : ''}: "${clean}"`);
 
   const radius = isShout ? 28 : 14;
-  if (isShout) emitNoise(speaker.x, speaker.z, 'shout', 22, `${speaker.name} shouting`);
+  if (isShout) emitNoise(speaker.x, speaker.z, 'shout', 22, `${speaker.name} shouting`, false, speaker.id);
 
   let listenerObj = null;
   for (const other of survivors) {
@@ -234,7 +234,7 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
       recordMemoryEvent(s, `Attacked ${otherSurv.name} with ${wDef.name}!`);
       recordMemoryEvent(otherSurv, `${s.name} ATTACKED ME with ${wDef.name}!`);
       setSurvivorOpinion(otherSurv, s.name, { text: 'Tried to kill me!', mood: 'grudge' });
-      emitNoise(s.x, s.z, wDef.kind === 'gun' ? wDef.id : 'melee', wDef.noise, `${s.name} attacking ${otherSurv.name}`);
+      emitNoise(s.x, s.z, wDef.kind === 'gun' ? wDef.id : 'melee', wDef.noise, `${s.name} attacking ${otherSurv.name}`, false, s.id);
       logEvent(`CONFLICT: ${s.name} attacked ${otherSurv.name} with ${wDef.name}!`, 'warn');
       reportDirectorEvent('dispute', 96, { subject: s, other: otherSurv, captionTitle: 'BETRAYAL!', captionSub: `${s.name} attacked ${otherSurv.name}!` });
       if (onHeardInterruptFn) onHeardInterruptFn(otherSurv, `${s.name} attacked you!`);
@@ -265,6 +265,9 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     if (verb === 'search') {
       const itemInB = supplies.find((it) => !it.taken && it.buildingId === b.id && (it.reservedBy === -1 || it.reservedBy === s.id));
       if (itemInB) return { status: 'action', action: { type: 'loot', target: itemInB } };
+      // No un-taken supplies left -> mark building looted so AI stops repeating searches!
+      markPlaceLooted(s, b.name, worldState.dayCount);
+      return { status: 'invalid', reason: `${b.name} has nothing left (marked looted day ${worldState.dayCount})` };
     }
     const dest = pick(b.interiorTiles) || b.centerTile;
     return { status: 'action', action: { type: 'goto', target: { tx: dest.tx, tz: dest.tz, buildingId: b.id, label: b.name } } };

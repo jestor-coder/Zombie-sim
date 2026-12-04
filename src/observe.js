@@ -4,6 +4,7 @@ import { baseStash, hasLineOfSight, homeBase, structures } from './base.js';
 import { getInventoryCount, survivors } from './survivors.js';
 import { getEquippedWeapon } from './weapons.js';
 import { compassDirection, getHeardNoisesFor } from './noise.js';
+import { getLootedPlacesList } from './memory.js';
 
 // === AI_OBSERVATION_REPORT === (Plain text under ~350 words; private infection info ONLY for self!)
 function formatCarriedItems(s) {
@@ -71,7 +72,7 @@ function buildObservationReport(s, worldState) {
     }
   }
 
-  const noises = getHeardNoisesFor(s.x, s.z);
+  const noises = getHeardNoisesFor(s);
   const aliveStructs = structures.filter((st) => st.hp > 0);
   const damagedStructs = aliveStructs.filter((st) => st.hp < st.maxHp * 0.75).length;
   const stashSummary = `food:${baseStash.food}, water:${baseStash.water}, meds:${baseStash.medkit}, wood:${baseStash.wood}, scrap:${baseStash.scrap}, nails:${baseStash.nails}, ammoP:${baseStash.ammo_pistol || 0}`;
@@ -94,6 +95,7 @@ function buildObservationReport(s, worldState) {
     `SENSES: Zombies: ${zLine}. Survivors nearby: ${nearSurv.length ? nearSurv.join('; ') : 'none'}. Noises: ${noises.length ? noises.join('; ') : 'quiet'}.`,
     `BASE (${homeBase ? homeBase.name : 'none'}): ${aliveStructs.length} structures (${damagedStructs} damaged). Stash: ${stashSummary}.`,
     `KNOWN PLACES: ${knownStr}`,
+    `LOOTED PLACES (skip): ${getLootedPlacesList(s).join(', ') || 'none yet'}`,
     `MEMORY: ${mem.longTerm.slice(0, 180)}`,
     `OPINIONS: ${opStr}`,
     `PLAN: ${mem.plan || 'none'}`,

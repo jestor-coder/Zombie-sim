@@ -6,7 +6,7 @@ import { ITEM_META, supplies, takeSupplyItem } from './supplies.js';
 import { WEAPONS, computeWeaponShot, consumeWeaponAmmo, getAmmoForWeapon, getBestAvailableWeapon, getCombatRange, getEquippedWeapon, getTotalAmmo, isGunWeapon, syncSurvivorWeaponVisual } from './weapons.js';
 import { ARMOR_TIERS, baseStash, breakInDoor, buildBarricade, buildFarmAndWater, buildGate, buildSafeRoad, buildSpikeTrap, buildTyreWall, buildWatchtower, buildWorkbench, claimHomeBase, consumeResources, createOrRepairBarricade, hasLineOfSight, hasResources, homeBase, raycastWalls, repairStructure, spawnArmorDebris, spawnImpactSpark, structures, syncSurvivorArmorVisual, upgradeHomeBase, upgradeStructure } from './base.js';
 import { assignActionPath, chooseAction, clearSurvivorAction, interruptSurvivorAI } from './ai.js';
-import { initSurvivorMemory, recordMemoryEvent } from './memory.js';
+import { initSurvivorMemory, markPlaceLooted, recordMemoryEvent } from './memory.js';
 import { cureInfectionWithAntibiotics, getInfectionSpeedMultiplier, initInfectionState } from './infection.js';
 import { emitNoise } from './noise.js';
 import { alertZombiesToNoise, damageZombie, zombies } from './zombies.js';
@@ -1217,7 +1217,7 @@ function updateSurvivors(dt, worldState) {
       s.stepNoiseTimer = (s.stepNoiseTimer || 0) - dt;
       if (s.stepNoiseTimer <= 0) {
         s.stepNoiseTimer = s.running ? 0.9 : 1.8;
-        emitNoise(s.x, s.z, s.running ? 'run' : 'walk', null, s.running ? 'footsteps running' : 'footsteps');
+        emitNoise(s.x, s.z, s.running ? 'run' : 'walk', null, s.running ? 'footsteps running' : 'footsteps', false, s.id);
       }
       const step = speed * dt;
 
@@ -1387,6 +1387,12 @@ function updateSurvivors(dt, worldState) {
             s.inventory[item.type] = (s.inventory[item.type] || 0) + 1;
             const verb = act.type === 'gather' ? 'gathered' : 'looted';
             logEvent(`${s.name} ${verb} ${ITEM_META[item.type].label} at ${bName}.`, 'loot');
+          }
+          if (item.buildingId >= 0) {
+            const anyLeft = supplies.some((it) => !it.taken && it.buildingId === item.buildingId);
+            if (!anyLeft) {
+              markPlaceLooted(s, buildings[item.buildingId].name, worldState.dayCount);
+            }
           }
           playSound('loot');
           clearSurvivorAction(s);
@@ -1622,7 +1628,7 @@ function updateSurvivors(dt, worldState) {
             for (const cz of cluster) damageZombie(cz, WEAPONS.grenade.damage, s);
             spawnImpactSpark(z.x, 0.9, z.z);
             playSound('flare');
-            emitNoise(z.x, z.z, 'grenade', WEAPONS.grenade.noise, 'grenade explosion');
+            emitNoise(z.x, z.z, 'grenade', WEAPONS.grenade.noise, 'grenade explosion', false, s.id);
             logEvent(`${s.name} threw a Frag Grenade! (${cluster.length} zombies hit!)`, 'warn');
             reportDirectorEvent('combat', 84, { subject: s, other: z, captionTitle: s.name, captionSub: `FRAG GRENADE — ${cluster.length} zombies blasted!` });
             clearSurvivorAction(s);
@@ -1645,7 +1651,7 @@ function updateSurvivors(dt, worldState) {
             s.shootAnim = 0.22;
             damageZombie(z, shot.damage, s);
             playSound('thud');
-            emitNoise(s.x, s.z, 'melee', shot.noise, 'melee fight');
+            emitNoise(s.x, s.z, 'melee', shot.noise, 'melee fight', false, s.id);
             clearSurvivorAction(s);
           } else if (consumeWeaponAmmo(s, wDef.id)) {
             s.shootCooldown = Math.max(0.36, wDef.cooldown - (s.weaponLevel - 1) * 0.08);
@@ -1657,7 +1663,7 @@ function updateSurvivors(dt, worldState) {
               spawnProjectile(s.x, s.z, z.x + spread, z.z - spread * 0.7, dmgPerPellet, s);
             }
             playSound('shot');
-            emitNoise(s.x, s.z, wDef.id, shot.noise, `${wDef.name.toLowerCase()} gunshot`);
+            emitNoise(s.x, s.z, wDef.id, shot.noise, `${wDef.name.toLowerCase()} gunshot`, false, s.id);
             const nearZCount = zombies.filter((zm) => !zm.dead && Math.hypot(zm.x - s.x, zm.z - s.z) < 12).length;
             const hsTag = shot.isHeadshot ? ' · HEADSHOT!' : '';
             reportDirectorEvent('combat', 72, {

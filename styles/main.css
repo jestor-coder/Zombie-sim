@@ -860,3 +860,60 @@
     padding-right: 4px;
     margin-bottom: 12px;
   }
+
+  /* === PHONE_TOP_ROW_UI === (Single horizontal scrollable row — never wraps onto 2 lines on 412px phones!) */
+  body.story-mode #free-toolbar { display: none !important; }
+  #free-toolbar {
+    position: fixed;
+    top: 48px;
+    left: 8px;
+    right: 8px;
+    z-index: 12;
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    touch-action: pan-x;
+    padding: 2px 0;
+  }
+  #free-toolbar::-webkit-scrollbar,
+  #story-controls::-webkit-scrollbar { display: none; }
+  #free-toolbar > button {
+    position: static !important;
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+  #story-controls {
+    left: 8px;
+    right: 8px;
+    max-width: calc(100vw - 16px);
+    justify-content: flex-end;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    touch-action: pan-x;
+  }
+  .sc-btn {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+  body:not(.story-mode) #story-controls {
+    top: 84px;
+    left: 8px;
+    right: 8px;
+    justify-content: flex-start;
+  }
+  #stats-panel { top: 122px; }
+  @media (max-width: 640px) {
+    #free-toolbar { top: 38px; gap: 5px; }
+    #free-toolbar > button { padding: 5px 9px; font-size: 11px; }
+    #story-controls { top: 8px; left: 8px; right: 8px; justify-content: flex-start; gap: 5px; }
+    body:not(.story-mode) #story-controls { top: 72px; left: 8px; right: 8px; }
+    #stats-panel { top: 108px; left: 8px; }
+  }

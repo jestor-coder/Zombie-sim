@@ -1,7 +1,8 @@
+import { hasLineOfSight } from './base.js';
+import { survivors } from './survivors.js';
 import { alertZombiesToNoise } from './zombies.js';
 
 // === NOISE_SYSTEM ===
-// Exact noise radii in tiles:
 const NOISE_RADII = {
   walk:      2,
   run:       5,
@@ -19,7 +20,7 @@ const NOISE_RADII = {
   grenade:   65
 };
 
-const recentNoises = []; // { x, z, type, label, radius, timeMs }
+const recentNoises = []; // { x, z, type, label, radius, timeMs, sourceId }
 const noiseListeners = [];
 
 function onNoiseEmitted(fn) {
@@ -36,7 +37,8 @@ function compassDirection(fromX, fromZ, toX, toZ) {
   return dirs[idx];
 }
 
-function emitNoise(x, z, type = 'pistol', radiusOverride = null, label = null, isFlare = false) {
+// === NOISE_SOURCE_FILTER === (Tracks sourceId so survivors never hear themselves or visible teammates)
+function emitNoise(x, z, type = 'pistol', radiusOverride = null, label = null, isFlare = false, sourceId = -1) {
   const radius = radiusOverride !== null ? radiusOverride : (NOISE_RADII[type] || 15);
   const now = performance.now();
   const entry = {
@@ -44,30 +46,51 @@ function emitNoise(x, z, type = 'pistol', radiusOverride = null, label = null, i
     type,
     label: label || type.replace('_', ' '),
     radius,
-    timeMs: now
+    timeMs: now,
+    sourceId
   };
   recentNoises.push(entry);
   if (recentNoises.length > 28) recentNoises.shift();
 
-  // Alert zombies within radius to walk toward the noise source!
+  // Alert zombies within radius to walk toward the noise source
   alertZombiesToNoise(x, z, radius, isFlare);
 
-  // Notify AI interrupt listeners (e.g., gunshot or scream within 30 tiles)
+  // Notify AI interrupt listeners
   for (const fn of noiseListeners) {
     try { fn(entry); } catch { /* ignore listener errors */ }
   }
   return entry;
 }
 
-function getHeardNoisesFor(x, z, maxAgeMs = 18000) {
+function getHeardNoisesFor(observer, maxAgeMs = 18000) {
+  const obsX = typeof observer === 'object' ? observer.x : observer;
+  const obsZ = typeof observer === 'object' ? observer.z : maxAgeMs;
+  const obsId = typeof observer === 'object' ? observer.id : -1;
+  const ageLimit = typeof observer === 'object' ? maxAgeMs : 18000;
+
   const now = performance.now();
   const heard = [];
   for (let i = recentNoises.length - 1; i >= 0; i--) {
     const n = recentNoises[i];
-    if (now - n.timeMs > maxAgeMs) continue;
-    const dist = Math.hypot(n.x - x, n.z - z);
+    if (now - n.timeMs > ageLimit) continue;
+
+    // Never report noises made by the survivor themselves
+    if (obsId >= 0 && n.sourceId === obsId) continue;
+
+    // Never report noises made by another survivor who is currently visible to the observer
+    if (n.sourceId >= 0) {
+      const maker = survivors.find((x) => x.id === n.sourceId && !x.dead);
+      if (maker) {
+        const makerDist = Math.hypot(maker.x - obsX, maker.z - obsZ);
+        if (makerDist <= 26 && hasLineOfSight(obsX, obsZ, maker.x, maker.z, false)) {
+          continue;
+        }
+      }
+    }
+
+    const dist = Math.hypot(n.x - obsX, n.z - obsZ);
     if (dist <= n.radius + 6) {
-      const dir = compassDirection(x, z, n.x, n.z);
+      const dir = compassDirection(obsX, obsZ, n.x, n.z);
       heard.push(`${n.label} to the ${dir} (${Math.round(dist)}m)`);
       if (heard.length >= 4) break;
     }

@@ -24,7 +24,14 @@
     <span id="clock-text">Day 1 · 08:00</span>
     <span id="counts-pill">3 Alive · 0 Z</span>
   </div>
-  <button id="cam-btn" type="button" aria-label="Switch camera view">Cam: Free</button>
+  <!-- === PHONE_TOP_ROW_UI === (Single non-wrapping horizontal scrollable toolbar on phones) -->
+  <div id="free-toolbar">
+    <button id="cam-btn" type="button" aria-label="Switch camera view">Cam: Free</button>
+    <button id="diaries-btn" type="button" aria-label="Read survivor diaries">📖 0</button>
+    <button id="ai-key-btn" type="button" aria-label="AI API key settings">🔑 AI</button>
+    <button id="speed-btn" type="button" aria-label="Cycle simulation speed">1x</button>
+    <button id="mute-btn" type="button" aria-label="Toggle sound">Sound: ON</button>
+  </div>
   <div id="stats-panel" aria-live="polite">
     <div class="sp-head"><span id="sp-name">Rex [GUN]</span><span class="sp-act" id="sp-act">SCOUT</span></div>
     <div class="sp-row"><span class="sp-lbl">HP</span><div class="sp-track"><div class="sp-fill" id="sp-hp" style="background:#f26b6b;width:100%"></div></div></div>
@@ -35,10 +42,6 @@
     <div class="sp-meta"><span id="sp-gear">ARM:0 AM:14 W1</span><span id="sp-bag">BAG:2/4 BAT:100%</span></div>
     <div class="sp-mats" id="sp-mats">W:0 S:0 N:0 C:0 CL:0 T:0</div>
   </div>
-  <button id="diaries-btn" type="button" aria-label="Read survivor diaries">📖 0</button>
-  <button id="ai-key-btn" type="button" aria-label="AI API key settings">🔑 AI</button>
-  <button id="speed-btn" type="button" aria-label="Cycle simulation speed">1x</button>
-  <button id="mute-btn" type="button" aria-label="Toggle sound">Sound: ON</button>
   <div id="event-log" aria-live="polite"></div>
 
   <div id="start-overlay">
@@ -102,7 +105,7 @@
       </select>
 
       <label class="aim-label" for="ai-model">Model</label>
-      <input id="ai-model" class="aim-input" type="text" value="gemini-2.5-flash-lite" autocomplete="off" spellcheck="false" />
+      <input id="ai-model" class="aim-input" type="text" value="gemini-flash-lite-latest" autocomplete="off" spellcheck="false" />
 
       <label class="aim-label" for="ai-key-input">API Key</label>
       <div class="aim-key-row">
@@ -113,7 +116,7 @@
       <div class="aim-two-col">
         <div>
           <label class="aim-label" for="ai-cooldown">Cooldown (sec)</label>
-          <input id="ai-cooldown" class="aim-input" type="number" min="4" max="120" value="8" />
+          <input id="ai-cooldown" class="aim-input" type="number" min="6" max="120" value="20" />
         </div>
         <label class="aim-check-wrap">
           <input id="ai-enabled" type="checkbox" />

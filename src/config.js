@@ -1,7 +1,13 @@
 // Set USE_BLOB_SURVIVORS = false & add high-res .glb files to models/ to swap jelly blobs for 3D characters!
 const USE_BLOB_SURVIVORS = true;
 
-// Per-survivor AI model map (used in Batch 2; keys are NEVER stored here — always read from localStorage!)
+// === AI_RATE_LIMITER_CONFIG ===
+const AI_MAX_CALLS_PER_MIN = 8;
+const AI_MIN_GAP_MS = 6000;
+const AI_DEFAULT_COOLDOWN_SEC = 20;
+const AI_INTERRUPT_COOLDOWN_MS = 10000;
+
+// Per-survivor AI model map (keys are NEVER stored here — always read from localStorage!)
 const SURVIVOR_AI_MODELS = {
   Rex:  'gemini-flash-lite-latest',
   Maya: 'gemini-flash-lite-latest',
@@ -9,17 +15,17 @@ const SURVIVOR_AI_MODELS = {
 };
 const FALLBACK_AI_MODELS = ['gemini-flash-lite-latest', 'gemini-3.5-flash-lite', 'gemini-flash-latest'];
 
+// === MODELS_CLEANUP === (Removed missing weapon_rifle & building_* entries to eliminate console 404s)
 const MODELS = {
   // Optional high-res survivor models (used when USE_BLOB_SURVIVORS = false)
   survivor1:    '',
   survivor2:    '',
   survivor3:    '',
-  // Quaternius "Zombie Apocalypse Kit" (glTF/GLB — zombies & weapons only; survivors are procedural jelly blobs)
+  // Quaternius "Zombie Apocalypse Kit" (glTF/GLB — zombies only; survivors are procedural jelly blobs)
   zombie1:      'models/zombie_shambler.glb',
   zombie2:      'models/zombie_crawler.glb',
   zombie3:      'models/zombie_brute.glb',
   zombie4:      'models/zombie_fast.glb',
-  weaponRifle:  'models/weapon_rifle.glb',
 
   // KayKit "City Builder Bits" (glTF/GLB)
   car1:         'models/car_sedan.glb',
@@ -33,17 +39,10 @@ const MODELS = {
   streetlamp:   'models/prop_streetlamp.glb',
   watertank:    'models/prop_watertank.glb',
 
-  // Kenney "City Kit (Commercial)" & "City Kit (Suburban)" (glTF/GLB)
+  // Kenney "City Kit" trees & fences (glTF/GLB)
   tree1:        'models/tree_round.glb',
   tree2:        'models/tree_pine.glb',
-  fence:        'models/prop_fence.glb',
-  roofGrocery:  'models/building_grocery.glb',
-  roofHotel:    'models/building_hotel.glb',
-  roofPharmacy: 'models/building_pharmacy.glb',
-  roofHardware: 'models/building_hardware.glb',
-  roofGas:      'models/building_gas.glb',
-  roofHouse1:   'models/building_house1.glb',
-  roofHouse2:   'models/building_house2.glb'
+  fence:        'models/prop_fence.glb'
 };
 
 // === CONFIG & RNG ===
@@ -91,6 +90,7 @@ function worldToTile(x, z) {
 }
 
 export {
+  AI_DEFAULT_COOLDOWN_SEC, AI_INTERRUPT_COOLDOWN_MS, AI_MAX_CALLS_PER_MIN, AI_MIN_GAP_MS,
   DEBUG_MODE, FALLBACK_AI_MODELS, FIXED_DT, GAME_SECONDS_PER_REAL_SEC,
   HALF_MAP, HIGH_QUALITY, MAP_SIZE, MAX_ZOMBIES, MODELS, OUTLINES_ON,
   SEED, START_DAY, START_HOUR, SURVIVOR_AI_MODELS, USE_BLOB_SURVIVORS,

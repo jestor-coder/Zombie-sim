@@ -1,3 +1,4 @@
+import { AI_DEFAULT_COOLDOWN_SEC } from './config.js';
 import { ensureAudio, playSound, toggleMuted } from './engine.js';
 import { dayCount, timeOfDaySec } from './environment.js';
 
@@ -49,13 +50,13 @@ const PROVIDER_DEFAULT_MODELS = {
 };
 
 function loadAISettings() {
-  const fallback = { enabled: false, provider: 'gemini', model: 'gemini-flash-lite-latest', apiKey: '', cooldownSec: 8 };
+  const fallback = { enabled: false, provider: 'gemini', model: 'gemini-flash-lite-latest', apiKey: '', cooldownSec: AI_DEFAULT_COOLDOWN_SEC };
   try {
     const raw = window.localStorage.getItem(AI_STORAGE_KEY);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw);
     const provider = PROVIDER_DEFAULT_MODELS[parsed.provider] ? parsed.provider : 'gemini';
-    const cooldownSec = Math.max(4, Math.min(120, Number(parsed.cooldownSec) || 8));
+    const cooldownSec = Math.max(6, Math.min(120, Number(parsed.cooldownSec) || AI_DEFAULT_COOLDOWN_SEC));
     return {
       enabled: Boolean(parsed.enabled),
       provider,
@@ -81,7 +82,7 @@ function saveAISettings(next) {
     provider,
     model: (next.model || '').trim() || PROVIDER_DEFAULT_MODELS[provider],
     apiKey: (next.apiKey || '').trim(),
-    cooldownSec: Math.max(4, Math.min(120, Number(next.cooldownSec) || 8))
+    cooldownSec: Math.max(6, Math.min(120, Number(next.cooldownSec) || AI_DEFAULT_COOLDOWN_SEC))
   };
   try {
     window.localStorage.setItem(AI_STORAGE_KEY, JSON.stringify(cachedAISettings));
@@ -92,7 +93,7 @@ function saveAISettings(next) {
 }
 
 function clearAISettings() {
-  cachedAISettings = { enabled: false, provider: 'gemini', model: 'gemini-flash-lite-latest', apiKey: '', cooldownSec: 8 };
+  cachedAISettings = { enabled: false, provider: 'gemini', model: 'gemini-flash-lite-latest', apiKey: '', cooldownSec: AI_DEFAULT_COOLDOWN_SEC };
   try {
     window.localStorage.removeItem(AI_STORAGE_KEY);
   } catch {
@@ -197,7 +198,7 @@ if (aiSaveBtnEl) {
       provider: aiProviderEl ? aiProviderEl.value : 'gemini',
       model: aiModelEl ? aiModelEl.value : 'gemini-flash-lite-latest',
       apiKey: rawKey,
-      cooldownSec: aiCooldownEl ? Number(aiCooldownEl.value) : 15,
+      cooldownSec: aiCooldownEl ? Number(aiCooldownEl.value) : AI_DEFAULT_COOLDOWN_SEC,
       enabled: rawKey.length >= 8 ? wantEnabled : false
     });
     if (aiTestMsgEl) {

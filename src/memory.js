@@ -16,6 +16,7 @@ function initSurvivorMemory(s) {
     events: [],          // rolling last ~30 short event strings
     recentHeard: [],     // last 3 things spoken to them
     knownPlaces: {},     // { 'Police Station': 'pistols & locked armoury', ... }
+    lootedPlaces: {},    // { 'Maple House': 1, ... } — building name -> day looted
     longTerm: `${s.name} woke up in Maple Suburb after the outbreak began.`,
     plan: 'Fortify Maple House and scavenge nearby supplies.',
     opinions: {},        // { [otherName]: { text: '...', mood: 'neutral' } }
@@ -47,6 +48,21 @@ function recordHeardSpeech(s, speakerName, text) {
 function recordKnownPlace(s, placeName, note) {
   if (!s || !s.memory || !placeName) return;
   s.memory.knownPlaces[placeName] = String(note).slice(0, 90);
+}
+
+// === LOOTED_PLACES_MEMORY ===
+function markPlaceLooted(s, placeName, dayNum) {
+  if (!s || !s.memory || !placeName) return;
+  if (!s.memory.lootedPlaces) s.memory.lootedPlaces = {};
+  const prev = s.memory.lootedPlaces[placeName];
+  if (prev === dayNum) return;
+  s.memory.lootedPlaces[placeName] = dayNum;
+  recordMemoryEvent(s, `Marked ${placeName} as looted (day ${dayNum}).`);
+}
+
+function getLootedPlacesList(s) {
+  if (!s || !s.memory || !s.memory.lootedPlaces) return [];
+  return Object.entries(s.memory.lootedPlaces).map(([name, day]) => `${name} (looted day ${day})`);
 }
 
 function inferMoodFromText(text, explicitMood = null) {
@@ -208,7 +224,7 @@ function initDiariesDrawerUI() {
 }
 
 export {
-  MOOD_ICONS, addDiaryEntry, getAllDiaries, getLatestDiaryQuote,
+  MOOD_ICONS, addDiaryEntry, getAllDiaries, getLatestDiaryQuote, getLootedPlacesList, markPlaceLooted,
   initDiariesDrawerUI, initSurvivorMemory, recordHeardSpeech,
   recordKnownPlace, recordMemoryEvent, renderDiariesDrawer,
   setSurvivorOpinion, updateOpinionIcons, writeFallbackNightDiary

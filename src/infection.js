@@ -114,7 +114,7 @@ function updateInfections(dt, allSurvivors, spawnTurnedZombieFn, onTurnedFn) {
       if (s.coughTimer <= 0) {
         s.coughTimer = 9 + rng() * 11;
         playSound('cough');
-        emitNoise(s.x, s.z, 'walk', 8, `${s.name} coughing`);
+        emitNoise(s.x, s.z, 'walk', 8, `${s.name} coughing`, false, s.id);
       }
 
       // Slight green tint ONLY visible when camera is close (< 14m)!
@@ -149,7 +149,7 @@ function updateInfections(dt, allSurvivors, spawnTurnedZombieFn, onTurnedFn) {
       logEvent(`HORROR: ${s.name} TURNED INTO A ZOMBIE!`, 'warn');
       reportDirectorEvent('death', 100, { targetPos: { x: tx, z: tz }, captionTitle: `${s.name} TURNED!`, captionSub: 'The infection took over — a new zombie rises!' });
       triggerSlowMo(1.8);
-      emitNoise(tx, tz, 'scream', 25, `${s.name} turning scream`);
+      emitNoise(tx, tz, 'scream', 25, `${s.name} turning scream`, false, s.id);
     }
   }
 }
