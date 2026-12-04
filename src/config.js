@@ -3,11 +3,11 @@ const USE_BLOB_SURVIVORS = true;
 
 // Per-survivor AI model map (used in Batch 2; keys are NEVER stored here — always read from localStorage!)
 const SURVIVOR_AI_MODELS = {
-  Rex:  'gemini-2.5-flash-lite',
-  Maya: 'gemini-2.5-flash-lite',
-  Cole: 'gemini-2.5-flash-lite'
+  Rex:  'gemini-flash-lite-latest',
+  Maya: 'gemini-flash-lite-latest',
+  Cole: 'gemini-flash-lite-latest'
 };
-const FALLBACK_AI_MODELS = ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.0-flash'];
+const FALLBACK_AI_MODELS = ['gemini-flash-lite-latest', 'gemini-3.5-flash-lite', 'gemini-flash-latest'];
 
 const MODELS = {
   // Optional high-res survivor models (used when USE_BLOB_SURVIVORS = false)

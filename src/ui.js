@@ -43,13 +43,13 @@ function logEvent(msg, styleClass = '') {
 // === LOCAL_AI_KEY_UI === (Safe device-only localStorage key manager — never stored in code or GitHub)
 const AI_STORAGE_KEY = 'zombieSim_aiSettings_v1';
 const PROVIDER_DEFAULT_MODELS = {
-  gemini: 'gemini-2.5-flash-lite',
+  gemini: 'gemini-flash-lite-latest',
   openai: 'gpt-4o-mini',
   openrouter: 'google/gemini-2.5-flash'
 };
 
 function loadAISettings() {
-  const fallback = { enabled: false, provider: 'gemini', model: 'gemini-2.5-flash-lite', apiKey: '', cooldownSec: 8 };
+  const fallback = { enabled: false, provider: 'gemini', model: 'gemini-flash-lite-latest', apiKey: '', cooldownSec: 8 };
   try {
     const raw = window.localStorage.getItem(AI_STORAGE_KEY);
     if (!raw) return fallback;
@@ -92,7 +92,7 @@ function saveAISettings(next) {
 }
 
 function clearAISettings() {
-  cachedAISettings = { enabled: false, provider: 'gemini', model: 'gemini-2.5-flash-lite', apiKey: '', cooldownSec: 8 };
+  cachedAISettings = { enabled: false, provider: 'gemini', model: 'gemini-flash-lite-latest', apiKey: '', cooldownSec: 8 };
   try {
     window.localStorage.removeItem(AI_STORAGE_KEY);
   } catch {
@@ -195,7 +195,7 @@ if (aiSaveBtnEl) {
     const wantEnabled = Boolean(aiEnabledEl && aiEnabledEl.checked);
     saveAISettings({
       provider: aiProviderEl ? aiProviderEl.value : 'gemini',
-      model: aiModelEl ? aiModelEl.value : 'gemini-2.5-flash-lite',
+      model: aiModelEl ? aiModelEl.value : 'gemini-flash-lite-latest',
       apiKey: rawKey,
       cooldownSec: aiCooldownEl ? Number(aiCooldownEl.value) : 15,
       enabled: rawKey.length >= 8 ? wantEnabled : false
@@ -255,7 +255,7 @@ if (aiTestBtnEl) {
   aiTestBtnEl.addEventListener('click', async () => {
     const draft = {
       provider: aiProviderEl ? aiProviderEl.value : 'gemini',
-      model: (aiModelEl ? aiModelEl.value : '').trim() || 'gemini-2.5-flash-lite',
+      model: (aiModelEl ? aiModelEl.value : '').trim() || 'gemini-flash-lite-latest',
       apiKey: (aiKeyInputEl ? aiKeyInputEl.value : '').trim()
     };
     if (draft.apiKey.length < 8) {

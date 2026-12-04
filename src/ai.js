@@ -83,7 +83,7 @@ async function callProviderOnce(provider, model, apiKey, systemPrompt, userPromp
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: systemPrompt }] },
         contents: [{ parts: [{ text: userPrompt }] }],
-        generationConfig: { maxOutputTokens: 260, temperature: 0.65, responseMimeType: 'application/json' }
+        generationConfig: { maxOutputTokens: 1024, temperature: 0.65, responseMimeType: 'application/json' }
       })
     });
     if (!res.ok) {
@@ -123,7 +123,7 @@ async function callProviderOnce(provider, model, apiKey, systemPrompt, userPromp
 
 function getModelForSurvivor(s, cfg) {
   if (cfg.provider === 'gemini') {
-    return SURVIVOR_AI_MODELS[s.name] || cfg.model || 'gemini-2.5-flash-lite';
+    return SURVIVOR_AI_MODELS[s.name] || cfg.model || 'gemini-flash-lite-latest';
   }
   return cfg.model || 'gpt-4o-mini';
 }
