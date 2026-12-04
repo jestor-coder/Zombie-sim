@@ -1,0 +1,10 @@
+{
+  "name": "Jelly Zombie Survival Sim",
+  "short_name": "ZombieSim",
+  "start_url": "./index.html",
+  "display": "fullscreen",
+  "orientation": "any",
+  "background_color": "#0d121c",
+  "theme_color": "#0d121c",
+  "description": "Modular Three.js 3D Zombie Survival Simulation with Jelly Blobs, Base Building & Story Mode Cinematics"
+}

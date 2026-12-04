@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<meta name="theme-color" content="#0d121c" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<link rel="manifest" href="./manifest.json" />
+<link rel="stylesheet" href="./styles/main.css" />
+<title>Zombie Survival Sim v0.8 — Modular App</title>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+  <div id="top-bar">
+    <span id="phase-dot"></span>
+    <span id="clock-text">Day 1 · 08:00</span>
+    <span id="counts-pill">3 Alive · 0 Z</span>
+  </div>
+  <button id="cam-btn" type="button" aria-label="Switch camera view">Cam: Free</button>
+  <div id="stats-panel" aria-live="polite">
+    <div class="sp-head"><span id="sp-name">Rex [GUN]</span><span class="sp-act" id="sp-act">SCOUT</span></div>
+    <div class="sp-row"><span class="sp-lbl">HP</span><div class="sp-track"><div class="sp-fill" id="sp-hp" style="background:#f26b6b;width:100%"></div></div></div>
+    <div class="sp-row"><span class="sp-lbl">FOOD</span><div class="sp-track"><div class="sp-fill" id="sp-hng" style="background:#f4a259;width:100%"></div></div></div>
+    <div class="sp-row"><span class="sp-lbl">WATR</span><div class="sp-track"><div class="sp-fill" id="sp-thr" style="background:#4eb5f1;width:100%"></div></div></div>
+    <div class="sp-row"><span class="sp-lbl">ENGY</span><div class="sp-track"><div class="sp-fill" id="sp-eng" style="background:#6ee09a;width:100%"></div></div></div>
+    <div class="sp-row"><span class="sp-lbl">FEAR</span><div class="sp-track"><div class="sp-fill" id="sp-fer" style="background:#c689f2;width:10%"></div></div></div>
+    <div class="sp-meta"><span id="sp-gear">ARM:0 AM:14 W1</span><span id="sp-bag">BAG:2/4 BAT:100%</span></div>
+    <div class="sp-mats" id="sp-mats">W:0 S:0 N:0 C:0 CL:0 T:0</div>
+  </div>
+  <button id="ai-key-btn" type="button" aria-label="AI API key settings">🔑 AI</button>
+  <button id="speed-btn" type="button" aria-label="Cycle simulation speed">1x</button>
+  <button id="mute-btn" type="button" aria-label="Toggle sound">Sound: ON</button>
+  <div id="event-log" aria-live="polite"></div>
+
+  <div id="start-overlay">
+    <h1>JELLY ZOMBIE SURVIVAL</h1>
+    <p>Watch pastel jelly survivors scavenge, build a fortified compound, craft armour, and fight growing zombie hordes.</p>
+    <div class="start-btns">
+      <button id="start-story-btn" class="start-btn primary" type="button">🎬 STORY MODE (Auto Director)</button>
+      <button id="start-free-btn" class="start-btn secondary" type="button">🖐 FREE CAM (Touch)</button>
+    </div>
+  </div>
+
+  <div id="letterbox-top" class="letterbox"></div>
+  <div id="letterbox-bot" class="letterbox"></div>
+
+  <div id="lower-third">
+    <div id="lt-title">STORY MODE</div>
+    <div id="lt-sub">Pineview Hotel · Dawn</div>
+  </div>
+
+  <div id="day-title-card">
+    <div id="day-title-main">DAY 1</div>
+    <div id="day-title-sub">FIRST LIGHT</div>
+  </div>
+
+  <div id="story-controls">
+    <button id="mode-btn" class="sc-btn active" type="button" title="Switch Story Mode / Free Cam">Story Mode</button>
+    <button id="story-speed-btn" class="sc-btn" type="button" title="Cycle 1x / 2x / 4x speed">1x</button>
+    <button id="rec-story-btn" class="sc-btn" type="button" title="Record full Story Mode video">● Rec</button>
+    <button id="clips-btn" class="sc-btn" type="button" title="View auto-saved highlight clips">Clips (0)</button>
+    <button id="story-ai-btn" class="sc-btn" type="button" title="Local AI API key settings">🔑 AI</button>
+    <button id="clean-btn" class="sc-btn" type="button" title="Hide all UI for clean recording">Clean</button>
+  </div>
+  <div id="clean-restore-hotspot" title="Tap to restore UI"></div>
+
+  <div id="clips-drawer">
+    <div class="cd-head">
+      <span>Highlight Clips</span>
+      <button id="dl-all-clips-btn" class="sc-btn" type="button">Download All</button>
+    </div>
+    <div id="clips-list"><div style="font-size:11px;color:#9fb3cc;">High-action events auto-save here (5–12s .webm).</div></div>
+  </div>
+  <div id="rec-toast"></div>
+
+  <!-- === LOCAL_AI_KEY_UI === (Stored ONLY in this phone's localStorage; never in code/GitHub) -->
+  <div id="ai-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="ai-modal-title">
+    <div id="ai-modal">
+      <div class="aim-head">
+        <span id="ai-modal-title">🔑 Local AI Key (Device Only)</span>
+        <button id="ai-close-x" class="aim-x" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="aim-note">Saved only in your phone's browser <code>localStorage</code>. Never sent to GitHub.</div>
+      <div id="ai-status-pill" class="aim-status">No key saved · Built-in AI active</div>
+
+      <label class="aim-label" for="ai-provider">AI Provider</label>
+      <select id="ai-provider" class="aim-input">
+        <option value="gemini">Google Gemini (Free tier friendly)</option>
+        <option value="openai">OpenAI</option>
+        <option value="openrouter">OpenRouter</option>
+      </select>
+
+      <label class="aim-label" for="ai-model">Model</label>
+      <input id="ai-model" class="aim-input" type="text" value="gemini-2.5-flash" autocomplete="off" spellcheck="false" />
+
+      <label class="aim-label" for="ai-key-input">API Key</label>
+      <div class="aim-key-row">
+        <input id="ai-key-input" class="aim-input" type="password" placeholder="Paste API key here..." autocomplete="off" spellcheck="false" />
+        <button id="ai-toggle-vis" class="aim-small-btn" type="button" title="Show or hide key">Show</button>
+      </div>
+
+      <div class="aim-two-col">
+        <div>
+          <label class="aim-label" for="ai-cooldown">Cooldown (sec)</label>
+          <input id="ai-cooldown" class="aim-input" type="number" min="5" max="120" value="15" />
+        </div>
+        <label class="aim-check-wrap">
+          <input id="ai-enabled" type="checkbox" />
+          <span>Enable Live AI</span>
+        </label>
+      </div>
+
+      <div id="ai-test-msg" class="aim-test-msg"></div>
+
+      <div class="aim-actions">
+        <button id="ai-save-btn" class="aim-btn primary" type="button">Save to Phone</button>
+        <button id="ai-test-btn" class="aim-btn secondary" type="button">Test Key</button>
+        <button id="ai-clear-btn" class="aim-btn danger" type="button">Clear</button>
+      </div>
+    </div>
+  </div>
+
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
