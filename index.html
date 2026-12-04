@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <link rel="manifest" href="./manifest.json" />
 <link rel="stylesheet" href="./styles/main.css" />
-<title>Zombie Survival Sim v0.8 — Modular App</title>
+<title>Zombie Survival Sim v0.9 — AI Brain, 160x160 Town & Infection</title>
 <script type="importmap">
 {
   "imports": {
@@ -35,6 +35,7 @@
     <div class="sp-meta"><span id="sp-gear">ARM:0 AM:14 W1</span><span id="sp-bag">BAG:2/4 BAT:100%</span></div>
     <div class="sp-mats" id="sp-mats">W:0 S:0 N:0 C:0 CL:0 T:0</div>
   </div>
+  <button id="diaries-btn" type="button" aria-label="Read survivor diaries">📖 0</button>
   <button id="ai-key-btn" type="button" aria-label="AI API key settings">🔑 AI</button>
   <button id="speed-btn" type="button" aria-label="Cycle simulation speed">1x</button>
   <button id="mute-btn" type="button" aria-label="Toggle sound">Sound: ON</button>
@@ -59,7 +60,8 @@
 
   <div id="day-title-card">
     <div id="day-title-main">DAY 1</div>
-    <div id="day-title-sub">FIRST LIGHT</div>
+    <div id="day-title-sub">SURVIVORS LEFT: 3 · DAY 1 OF 30</div>
+    <div id="day-title-quote"></div>
   </div>
 
   <div id="story-controls">
@@ -67,6 +69,7 @@
     <button id="story-speed-btn" class="sc-btn" type="button" title="Cycle 1x / 2x / 4x speed">1x</button>
     <button id="rec-story-btn" class="sc-btn" type="button" title="Record full Story Mode video">● Rec</button>
     <button id="clips-btn" class="sc-btn" type="button" title="View auto-saved highlight clips">Clips (0)</button>
+    <button id="story-diaries-btn" class="sc-btn" type="button" title="Read & copy survivor diaries">Diaries (0)</button>
     <button id="story-ai-btn" class="sc-btn" type="button" title="Local AI API key settings">🔑 AI</button>
     <button id="clean-btn" class="sc-btn" type="button" title="Hide all UI for clean recording">Clean</button>
   </div>
@@ -99,7 +102,7 @@
       </select>
 
       <label class="aim-label" for="ai-model">Model</label>
-      <input id="ai-model" class="aim-input" type="text" value="gemini-2.5-flash" autocomplete="off" spellcheck="false" />
+      <input id="ai-model" class="aim-input" type="text" value="gemini-2.5-flash-lite" autocomplete="off" spellcheck="false" />
 
       <label class="aim-label" for="ai-key-input">API Key</label>
       <div class="aim-key-row">
@@ -110,7 +113,7 @@
       <div class="aim-two-col">
         <div>
           <label class="aim-label" for="ai-cooldown">Cooldown (sec)</label>
-          <input id="ai-cooldown" class="aim-input" type="number" min="5" max="120" value="15" />
+          <input id="ai-cooldown" class="aim-input" type="number" min="4" max="120" value="8" />
         </div>
         <label class="aim-check-wrap">
           <input id="ai-enabled" type="checkbox" />
@@ -124,6 +127,39 @@
         <button id="ai-save-btn" class="aim-btn primary" type="button">Save to Phone</button>
         <button id="ai-test-btn" class="aim-btn secondary" type="button">Test Key</button>
         <button id="ai-clear-btn" class="aim-btn danger" type="button">Clear</button>
+      </div>
+    </div>
+  </div>
+
+
+  <!-- Tiny AI Status + Call Counter -->
+  <div id="ai-status-hud" class="ai-hud off">AI OFF (no key) · 0</div>
+
+  <!-- Survivor Diaries Drawer (Readable & Copyable for Video Narration) -->
+  <div id="diaries-drawer">
+    <div class="cd-head">
+      <span>📖 Survivor Diaries</span>
+      <button id="copy-diaries-btn" class="sc-btn" type="button">Copy All</button>
+    </div>
+    <div id="diaries-list"><div style="font-size:11px;color:#9fb3cc;">Survivor diary entries appear each night.</div></div>
+  </div>
+
+  <!-- AI Debug Log Panel (Enabled via ?debug=1) -->
+  <div id="ai-debug-panel">
+    <div class="cd-head"><span>🐞 AI Prompt / Reply Log (?debug=1)</span></div>
+    <div id="ai-debug-log"></div>
+  </div>
+
+  <!-- Episode End Screen (Day 30 or All Dead) -->
+  <div id="episode-end-screen">
+    <div class="end-card">
+      <h2 id="end-title">EPISODE COMPLETE</h2>
+      <div id="end-stats" class="end-stats"></div>
+      <div class="end-diary-head">Survivor Diaries</div>
+      <div id="end-diaries" class="end-diaries"></div>
+      <div class="aim-actions">
+        <button id="end-copy-btn" class="aim-btn secondary" type="button">Copy All Diaries</button>
+        <button id="end-restart-btn" class="aim-btn primary" type="button">Start New Run</button>
       </div>
     </div>
   </div>
