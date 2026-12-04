@@ -1,0 +1,1492 @@
+import * as THREE from 'three';
+import { HIGH_QUALITY, clamp, rng, tileToWorld, worldToTile } from './config.js';
+import { playSound, scene } from './engine.js';
+import { bedSpots, buildingGrid, buildings, makeContactShadow } from './world.js';
+import { ITEM_META, supplies, takeSupplyItem } from './supplies.js';
+import { ARMOR_TIERS, baseStash, buildBarricade, buildFarmAndWater, buildGate, buildSafeRoad, buildSpikeTrap, buildTyreWall, buildWatchtower, buildWorkbench, claimHomeBase, consumeResources, createOrRepairBarricade, hasLineOfSight, hasResources, homeBase, raycastWalls, repairStructure, spawnArmorDebris, spawnImpactSpark, structures, syncSurvivorArmorVisual, upgradeHomeBase, upgradeStructure } from './base.js';
+import { assignActionPath, chooseAction, clearSurvivorAction } from './ai.js';
+import { alertZombiesToNoise, damageZombie, zombies } from './zombies.js';
+import { camState } from './environment.js';
+import { logEvent } from './ui.js';
+import { playEntityClip } from './modelLoader.js';
+import { directorState, reportDirectorEvent, storyMode, triggerSlowMo } from './cinematics.js';
+
+// === SURVIVORS ===
+const projectiles = [];
+const projGeo = new THREE.SphereGeometry(0.085, 6, 6);
+const projMat = new THREE.MeshBasicMaterial({ color: 0xffe484 });
+
+function spawnProjectile(fromX, fromZ, targetX, targetZ, damage, shooter) {
+  const mesh = new THREE.Mesh(projGeo, projMat);
+  mesh.position.set(fromX, 1.18, fromZ);
+  scene.add(mesh);
+  const dx = targetX - fromX;
+  const dz = targetZ - fromZ;
+  const dist = Math.max(0.01, Math.hypot(dx, dz));
+  projectiles.push({
+    mesh,
+    vx: (dx / dist) * 30,
+    vz: (dz / dist) * 30,
+    life: Math.min(0.7, dist / 30 + 0.08),
+    damage,
+    shooter
+  });
+}
+
+function updateProjectiles(dt) {
+  for (let i = projectiles.length - 1; i >= 0; i--) {
+    const p = projectiles[i];
+    const prevX = p.mesh.position.x;
+    const prevZ = p.mesh.position.z;
+    const nextX = prevX + p.vx * dt;
+    const nextZ = prevZ + p.vz * dt;
+    p.life -= dt;
+
+    // Check wall collision along segment — bullets never pass through walls!
+    const wallHit = raycastWalls(prevX, prevZ, nextX, nextZ, false);
+    if (wallHit.hit) {
+      spawnImpactSpark(wallHit.x, 1.18, wallHit.z);
+      scene.remove(p.mesh);
+      projectiles.splice(i, 1);
+      continue;
+    }
+
+    p.mesh.position.x = nextX;
+    p.mesh.position.z = nextZ;
+
+    let hit = false;
+    for (const z of zombies) {
+      if (z.dead) continue;
+      if (Math.hypot(z.x - nextX, z.z - nextZ) < 0.62) {
+        damageZombie(z, p.damage, p.shooter);
+        spawnImpactSpark(nextX, 1.15, nextZ);
+        hit = true;
+        break;
+      }
+    }
+
+    if (hit || p.life <= 0) {
+      scene.remove(p.mesh);
+      projectiles.splice(i, 1);
+    }
+  }
+}
+
+// Compact Overhead Badge: small name + slim HP bar + tiny status icons (never giant in follow-cam!)
+function makeOverheadBadge(label, accentHex) {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 76;
+  const ctx = c.getContext('2d');
+  const tex = new THREE.CanvasTexture(c);
+  tex.minFilter = THREE.LinearFilter;
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }));
+  sprite.scale.set(1.55, 0.46, 1);
+  sprite.position.y = 2.25;
+  return { sprite, canvas: c, ctx, tex, label, accentHex };
+}
+
+function redrawStatsSprite(s) {
+  const { ctx, canvas, tex, label, accentHex } = s.rig.statsUI;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Compact translucent pill
+  ctx.fillStyle = 'rgba(12, 18, 30, 0.78)';
+  ctx.beginPath();
+  ctx.roundRect(14, 6, 228, 62, 14);
+  ctx.fill();
+  ctx.strokeStyle = accentHex;
+  ctx.lineWidth = 3;
+  ctx.stroke();
+
+  // Name + role
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 21px sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, 28, 26);
+
+  // Tiny status icons on top-right of pill
+  let icons = '';
+  if (s.dead) icons = '💀';
+  else {
+    if (s.armor > 5) icons += '🛡';
+    if (s.sleepingBed) icons += '💤';
+    if (s.hunger < 45) icons += '🍖';
+    if (s.thirst < 45) icons += '💧';
+    if (s.fear > 65) icons += '!';
+  }
+  if (icons) {
+    ctx.font = '18px sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillText(icons, 232, 26);
+  }
+
+  // Thin crisp HP bar underneath
+  const hpRatio = clamp(s.health / 100, 0, 1);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
+  ctx.beginPath();
+  ctx.roundRect(26, 46, 204, 11, 5);
+  ctx.fill();
+  ctx.fillStyle = hpRatio > 0.55 ? '#6ee09a' : hpRatio > 0.28 ? '#f4b959' : '#f26060';
+  ctx.beginPath();
+  ctx.roundRect(26, 46, Math.max(6, Math.round(204 * hpRatio)), 11, 5);
+  ctx.fill();
+
+  tex.needsUpdate = true;
+}
+
+// === BLOB_CHARACTERS ===
+function makeZzzSprite() {
+  const c = document.createElement('canvas');
+  c.width = 128;
+  c.height = 64;
+  const ctx = c.getContext('2d');
+  ctx.font = 'bold 34px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.strokeStyle = 'rgba(20, 28, 48, 0.85)';
+  ctx.lineWidth = 6;
+  ctx.strokeText('Zzz', 64, 34);
+  ctx.fillStyle = '#c8ecff';
+  ctx.fillText('Zzz', 64, 34);
+  const tex = new THREE.CanvasTexture(c);
+  tex.minFilter = THREE.LinearFilter;
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }));
+  sp.scale.set(0.95, 0.48, 1);
+  sp.position.set(0.28, 1.05, 0);
+  sp.visible = false;
+  return sp;
+}
+
+function createJellyBlobRig(def) {
+  const root = new THREE.Group();
+  const body = new THREE.Group(); // jelly root scaled for squash/stretch, puddle melt & wobble
+  root.add(body);
+
+  // Glossy pastel candy jelly material (lightweight clearcoat on phones, optional transmission on high quality)
+  const jellyMat = new THREE.MeshPhysicalMaterial({
+    color: def.pastel,
+    roughness: 0.24,
+    metalness: 0.02,
+    clearcoat: 0.92,
+    clearcoatRoughness: 0.14,
+    reflectivity: 0.85,
+    emissive: new THREE.Color(0x000000),
+    emissiveIntensity: 0.0,
+    ...(HIGH_QUALITY ? { transmission: 0.14, thickness: 0.45 } : {})
+  });
+  const limbMat = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color(def.pastel).offsetHSL(0, 0.04, -0.06),
+    roughness: 0.26,
+    metalness: 0.02,
+    clearcoat: 0.85,
+    clearcoatRoughness: 0.16,
+    emissive: new THREE.Color(0x000000),
+    emissiveIntensity: 0.0
+  });
+  const whiteMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.18 });
+  const pupilMat = new THREE.MeshStandardMaterial({ color: 0x151924, roughness: 0.15 });
+  const highlightMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  const blushMat = new THREE.MeshBasicMaterial({ color: 0xff8fab, transparent: true, opacity: 0.52 });
+  const darkMat = new THREE.MeshStandardMaterial({ color: 0x1d2229, roughness: 0.5, metalness: 0.25 });
+  const metalMat = new THREE.MeshStandardMaterial({ color: 0x748091, roughness: 0.35, metalness: 0.55 });
+
+  // Soft rounded capsule jelly torso merged smoothly into a slightly squashed sphere head
+  const jellyBody = new THREE.Mesh(new THREE.CapsuleGeometry(0.37, 0.32, 10, 18), jellyMat);
+  jellyBody.position.y = 0.56;
+  jellyBody.scale.set(1.04, 1.0, 0.98);
+  jellyBody.castShadow = HIGH_QUALITY;
+  jellyBody.receiveShadow = HIGH_QUALITY;
+  body.add(jellyBody);
+
+  const headDome = new THREE.Mesh(new THREE.SphereGeometry(0.355, 16, 14), jellyMat);
+  headDome.position.set(0, 0.96, 0.01);
+  headDome.scale.set(1.06, 0.88, 1.02);
+  headDome.castShadow = HIGH_QUALITY;
+  body.add(headDome);
+
+  // Cute glossy top highlight bead on the jelly dome
+  const jellyGloss = new THREE.Mesh(
+    new THREE.SphereGeometry(0.08, 8, 8),
+    new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.42 })
+  );
+  jellyGloss.scale.set(1.3, 0.5, 0.9);
+  jellyGloss.position.set(-0.14, 1.22, 0.16);
+  body.add(jellyGloss);
+
+  // Face container mounted on front of merged head
+  const faceGroup = new THREE.Group();
+  faceGroup.position.set(0, 0.94, 0.33);
+  body.add(faceGroup);
+
+  // Rosy pastel cheeks
+  const cheekGeo = new THREE.SphereGeometry(0.058, 8, 6);
+  const cheekL = new THREE.Mesh(cheekGeo, blushMat);
+  cheekL.scale.set(1.25, 0.65, 0.35);
+  cheekL.position.set(-0.21, -0.05, -0.02);
+  const cheekR = cheekL.clone();
+  cheekR.position.x = 0.21;
+  faceGroup.add(cheekL, cheekR);
+
+  // --- EXPRESSION EYE SETS ---
+  function makeBigEye(xPos, pupilScale = 1.0, scleraScale = 1.0) {
+    const g = new THREE.Group();
+    g.position.set(xPos, 0.03, 0);
+    const sclera = new THREE.Mesh(new THREE.SphereGeometry(0.092 * scleraScale, 12, 10), whiteMat);
+    sclera.scale.set(1.0, 1.12, 0.58);
+    const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.056 * pupilScale, 10, 8), pupilMat);
+    pupil.scale.set(1.0, 1.12, 0.62);
+    pupil.position.set(0, 0.0, 0.040 * scleraScale);
+    const glint = new THREE.Mesh(new THREE.SphereGeometry(0.021 * pupilScale, 6, 6), highlightMat);
+    glint.position.set(0.024 * pupilScale, 0.026 * pupilScale, 0.068 * scleraScale);
+    g.add(sclera, pupil, glint);
+    return g;
+  }
+
+  // 1. Happy / Normal shiny eyes
+  const eyesNormal = new THREE.Group();
+  eyesNormal.add(makeBigEye(-0.135, 1.0, 1.0), makeBigEye(0.135, 1.0, 1.0));
+  faceGroup.add(eyesNormal);
+
+  // 2. Angry eyes (shiny eyes + bold slanted furrowed eyebrows)
+  const eyesAngry = new THREE.Group();
+  eyesAngry.add(makeBigEye(-0.135, 0.92, 0.96), makeBigEye(0.135, 0.92, 0.96));
+  const browGeo = new THREE.BoxGeometry(0.16, 0.032, 0.04);
+  const browL = new THREE.Mesh(browGeo, pupilMat);
+  browL.position.set(-0.13, 0.13, 0.045);
+  browL.rotation.z = -0.36;
+  const browR = new THREE.Mesh(browGeo, pupilMat);
+  browR.position.set(0.13, 0.13, 0.045);
+  browR.rotation.z = 0.36;
+  eyesAngry.add(browL, browR);
+  eyesAngry.visible = false;
+  faceGroup.add(eyesAngry);
+
+  // 3. Scared eyes (wide sclera + tiny panicked pupils)
+  const eyesScared = new THREE.Group();
+  eyesScared.add(makeBigEye(-0.14, 0.52, 1.18), makeBigEye(0.14, 0.52, 1.18));
+  eyesScared.visible = false;
+  faceGroup.add(eyesScared);
+
+  // 4. Sleeping eyes (closed horizontal lines)
+  const eyesSleep = new THREE.Group();
+  const lineEyeGeo = new THREE.CapsuleGeometry(0.016, 0.11, 4, 6);
+  const sEyeL = new THREE.Mesh(lineEyeGeo, pupilMat);
+  sEyeL.rotation.z = Math.PI / 2;
+  sEyeL.position.set(-0.135, 0.02, 0.03);
+  const sEyeR = sEyeL.clone();
+  sEyeR.position.x = 0.135;
+  eyesSleep.add(sEyeL, sEyeR);
+  eyesSleep.visible = false;
+  faceGroup.add(eyesSleep);
+
+  // 5. Dead eyes (X X crossed bars)
+  const eyesDead = new THREE.Group();
+  const xBarGeo = new THREE.BoxGeometry(0.14, 0.028, 0.03);
+  for (const ex of [-0.135, 0.135]) {
+    const b1 = new THREE.Mesh(xBarGeo, pupilMat);
+    b1.position.set(ex, 0.03, 0.035);
+    b1.rotation.z = Math.PI / 4;
+    const b2 = new THREE.Mesh(xBarGeo, pupilMat);
+    b2.position.set(ex, 0.03, 0.035);
+    b2.rotation.z = -Math.PI / 4;
+    eyesDead.add(b1, b2);
+  }
+  eyesDead.visible = false;
+  faceGroup.add(eyesDead);
+
+  // --- EXPRESSION MOUTH SETS ---
+  const mouthHappy = new THREE.Mesh(
+    new THREE.TorusGeometry(0.055, 0.014, 6, 12, Math.PI),
+    pupilMat
+  );
+  mouthHappy.rotation.z = Math.PI;
+  mouthHappy.position.set(0, -0.065, 0.035);
+  faceGroup.add(mouthHappy);
+
+  const mouthAngry = new THREE.Mesh(
+    new THREE.TorusGeometry(0.052, 0.014, 6, 10, Math.PI),
+    pupilMat
+  );
+  mouthAngry.position.set(0, -0.105, 0.035);
+  mouthAngry.visible = false;
+  faceGroup.add(mouthAngry);
+
+  const mouthScared = new THREE.Mesh(
+    new THREE.SphereGeometry(0.044, 10, 8),
+    pupilMat
+  );
+  mouthScared.scale.set(0.85, 1.25, 0.45);
+  mouthScared.position.set(0, -0.095, 0.03);
+  mouthScared.visible = false;
+  faceGroup.add(mouthScared);
+
+  const mouthSleep = new THREE.Mesh(
+    new THREE.SphereGeometry(0.024, 8, 6),
+    pupilMat
+  );
+  mouthSleep.scale.set(1.2, 0.7, 0.5);
+  mouthSleep.position.set(0, -0.085, 0.032);
+  mouthSleep.visible = false;
+  faceGroup.add(mouthSleep);
+
+  const mouthDead = new THREE.Mesh(
+    new THREE.BoxGeometry(0.11, 0.022, 0.026),
+    pupilMat
+  );
+  mouthDead.position.set(0, -0.09, 0.032);
+  mouthDead.visible = false;
+  faceGroup.add(mouthDead);
+
+  // --- TWO TINY STUB ARMS (right arm carries scaled weapon/tool hand attach point!) ---
+  const stubArmGeo = new THREE.CapsuleGeometry(0.085, 0.14, 6, 10);
+  const leftArmPivot = new THREE.Group();
+  leftArmPivot.position.set(-0.37, 0.66, 0.04);
+  const leftArmMesh = new THREE.Mesh(stubArmGeo, limbMat);
+  leftArmMesh.position.set(-0.05, -0.08, 0.03);
+  leftArmMesh.rotation.z = 0.42;
+  leftArmMesh.castShadow = HIGH_QUALITY;
+  leftArmPivot.add(leftArmMesh);
+  body.add(leftArmPivot);
+
+  const rightArmPivot = new THREE.Group();
+  rightArmPivot.position.set(0.37, 0.66, 0.04);
+  const rightArmMesh = new THREE.Mesh(stubArmGeo, limbMat);
+  rightArmMesh.position.set(0.05, -0.08, 0.03);
+  rightArmMesh.rotation.z = -0.42;
+  rightArmMesh.castShadow = HIGH_QUALITY;
+  rightArmPivot.add(rightArmMesh);
+
+  // Hand attach point on right stub arm (weapons & gear scaled up ~1.35x to read clearly on camera!)
+  const rightHandAttach = new THREE.Group();
+  rightHandAttach.position.set(0.11, -0.13, 0.12);
+  rightArmPivot.add(rightHandAttach);
+  body.add(rightArmPivot);
+
+  // Scaled-up Rifle on stub hand
+  const gunGroup = new THREE.Group();
+  gunGroup.scale.setScalar(1.36);
+  const gunStock = new THREE.Mesh(new THREE.BoxGeometry(0.065, 0.095, 0.20), new THREE.MeshStandardMaterial({ color: 0x7a5230, roughness: 0.8 }));
+  gunStock.position.set(0, -0.01, -0.10);
+  const gunBody = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.105, 0.30), darkMat);
+  gunBody.position.set(0, 0.01, 0.09);
+  const gunMag = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.14, 0.07), darkMat);
+  gunMag.position.set(0, -0.08, 0.14);
+  gunMag.rotation.x = 0.22;
+  const gunBarrel = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.028, 0.30, 8), metalMat);
+  gunBarrel.rotation.x = Math.PI / 2;
+  gunBarrel.position.set(0, 0.035, 0.32);
+  const muzzleFlash = new THREE.Mesh(new THREE.SphereGeometry(0.17, 7, 7), new THREE.MeshBasicMaterial({ color: 0xffe066 }));
+  muzzleFlash.position.set(0, 0.035, 0.50);
+  muzzleFlash.visible = false;
+  gunGroup.add(gunStock, gunBody, gunMag, gunBarrel, muzzleFlash);
+  rightHandAttach.add(gunGroup);
+
+  // Scaled-up Hammer on stub hand (shown when building/barricading/crafting)
+  const hammerGroup = new THREE.Group();
+  hammerGroup.scale.setScalar(1.38);
+  const hShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.024, 0.38, 6), new THREE.MeshStandardMaterial({ color: 0x996b3d }));
+  hShaft.rotation.x = Math.PI / 2;
+  hShaft.position.z = 0.15;
+  const hHead = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.075, 0.085), metalMat);
+  hHead.position.z = 0.34;
+  hammerGroup.add(hShaft, hHead);
+  hammerGroup.visible = false;
+  rightHandAttach.add(hammerGroup);
+
+  // --- TWO TINY STUB FEET ---
+  const footGeo = new THREE.SphereGeometry(0.125, 10, 8);
+  const leftFoot = new THREE.Mesh(footGeo, limbMat);
+  leftFoot.scale.set(0.95, 0.62, 1.25);
+  leftFoot.position.set(-0.18, 0.08, 0.06);
+  leftFoot.castShadow = HIGH_QUALITY;
+  const rightFoot = leftFoot.clone();
+  rightFoot.position.x = 0.18;
+  body.add(leftFoot, rightFoot);
+
+  // --- SCALED BACKPACK & STARTER ARMOR BAND ON BLOB ---
+  const backpackGroup = new THREE.Group();
+  backpackGroup.scale.setScalar(1.22);
+  const packMat = new THREE.MeshStandardMaterial({ color: 0x6b563e, roughness: 0.8 });
+  const packMain = new THREE.Mesh(new THREE.CapsuleGeometry(0.17, 0.16, 6, 10), packMat);
+  packMain.scale.set(1.15, 1.0, 0.72);
+  packMain.position.set(0, 0.52, -0.34);
+  const packRoll = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 0.36, 10), new THREE.MeshStandardMaterial({ color: 0xd4a96a, roughness: 0.82 }));
+  packRoll.rotation.z = Math.PI / 2;
+  packRoll.position.set(0, 0.72, -0.33);
+  backpackGroup.add(packMain, packRoll);
+  backpackGroup.visible = false;
+  body.add(backpackGroup);
+
+  // === WEARABLE_ARMOR (Tier 1: cloth wraps + pot helmet | Tier 2: tyre pads + scrap chest | Tier 3: full metal + visor) ===
+  const armorGroup = new THREE.Group();
+
+  // Tier 1: Cloth wraps + shiny cooking pot helmet
+  const armorTier1 = new THREE.Group();
+  const clothMat = new THREE.MeshStandardMaterial({ color: 0xe6d5bc, roughness: 0.92 });
+  for (let i = 0; i < 3; i++) {
+    const wrap = new THREE.Mesh(new THREE.TorusGeometry(0.39, 0.045, 7, 18), clothMat);
+    wrap.rotation.x = Math.PI / 2 + (i - 1) * 0.14;
+    wrap.position.y = 0.42 + i * 0.13;
+    armorTier1.add(wrap);
+  }
+  const potMat = new THREE.MeshStandardMaterial({ color: 0xaab4bf, roughness: 0.32, metalness: 0.72 });
+  const potDome = new THREE.Mesh(new THREE.CylinderGeometry(0.30, 0.34, 0.25, 14), potMat);
+  potDome.position.set(0, 1.24, 0);
+  potDome.rotation.z = 0.12;
+  const potRim = new THREE.Mesh(new THREE.TorusGeometry(0.34, 0.025, 6, 16), potMat);
+  potRim.rotation.x = Math.PI / 2;
+  potRim.position.set(0, 1.13, 0);
+  potRim.rotation.y = 0.12;
+  const potHandle = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.026, 0.34, 6), new THREE.MeshStandardMaterial({ color: 0x2a2f36, roughness: 0.6 }));
+  potHandle.rotation.z = Math.PI / 2;
+  potHandle.position.set(-0.42, 1.21, 0);
+  armorTier1.add(potDome, potRim, potHandle);
+  armorTier1.visible = false;
+
+  // Tier 2: Tyre-rubber shoulder pads + scrap-metal chest plate
+  const armorTier2 = new THREE.Group();
+  const tyreMat = new THREE.MeshStandardMaterial({ color: 0x22262e, roughness: 0.92 });
+  const scrapPlateMat = new THREE.MeshStandardMaterial({ color: 0x7b6a5d, roughness: 0.55, metalness: 0.58 });
+  const chestPlate = new THREE.Mesh(new THREE.CylinderGeometry(0.425, 0.41, 0.42, 14, 1, false, -Math.PI * 0.6, Math.PI * 1.2), scrapPlateMat);
+  chestPlate.position.y = 0.56;
+  const strapT2 = new THREE.Mesh(new THREE.TorusGeometry(0.405, 0.035, 6, 16), tyreMat);
+  strapT2.rotation.x = Math.PI / 2;
+  strapT2.position.y = 0.40;
+  for (const sx of [-0.41, 0.41]) {
+    const pad = new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.068, 8, 12, Math.PI * 1.2), tyreMat);
+    pad.position.set(sx, 0.78, 0.02);
+    pad.rotation.y = sx < 0 ? -Math.PI / 2 : Math.PI / 2;
+    pad.rotation.z = sx < 0 ? 0.35 : -0.35;
+    armorTier2.add(pad);
+  }
+  armorTier2.add(chestPlate, strapT2);
+  armorTier2.visible = false;
+
+  // Tier 3: Full scrap-metal armour + steel helmet with visor
+  const armorTier3 = new THREE.Group();
+  const heavyMetalMat = new THREE.MeshStandardMaterial({ color: 0x677585, roughness: 0.38, metalness: 0.72 });
+  const visorMat = new THREE.MeshStandardMaterial({ color: 0x16202e, emissive: 0x3da5e8, emissiveIntensity: 0.55, roughness: 0.2, metalness: 0.8 });
+  const fullCuirass = new THREE.Mesh(new THREE.CylinderGeometry(0.44, 0.42, 0.48, 14), heavyMetalMat);
+  fullCuirass.position.y = 0.56;
+  const pauldronGeo = new THREE.SphereGeometry(0.18, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.65);
+  for (const sx of [-0.43, 0.43]) {
+    const pld = new THREE.Mesh(pauldronGeo, heavyMetalMat);
+    pld.position.set(sx, 0.78, 0);
+    pld.rotation.z = sx < 0 ? 0.5 : -0.5;
+    armorTier3.add(pld);
+  }
+  const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.39, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.62), heavyMetalMat);
+  helmet.position.set(0, 1.00, 0.01);
+  const visor = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.14, 0.14), visorMat);
+  visor.position.set(0, 1.01, 0.34);
+  const crest = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.16, 0.42), new THREE.MeshStandardMaterial({ color: 0xc95b42, roughness: 0.5 }));
+  crest.position.set(0, 1.37, 0);
+  armorTier3.add(fullCuirass, helmet, visor, crest);
+  armorTier3.visible = false;
+
+  armorGroup.add(armorTier1, armorTier2, armorTier3);
+  body.add(armorGroup);
+
+  // Headlamp strap & lens on top of blob head
+  const strap = new THREE.Mesh(new THREE.TorusGeometry(0.32, 0.022, 6, 18), darkMat);
+  strap.rotation.x = Math.PI / 2;
+  strap.position.set(0, 1.12, 0.01);
+  body.add(strap);
+
+  const lampLensMat = new THREE.MeshBasicMaterial({ color: 0x6b7280 });
+  const lampLens = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.062, 0.055, 8), lampLensMat);
+  lampLens.rotation.x = Math.PI / 2;
+  lampLens.position.set(0, 1.13, 0.33);
+  body.add(lampLens);
+
+  // Volumetric headlamp cone & floor pool (attached to root for wall-clipped night beam)
+  const coneGeo = new THREE.ConeGeometry(2.35, 7.6, 14, 1, true);
+  coneGeo.translate(0, -3.8, 0);
+  coneGeo.rotateX(-Math.PI / 2);
+  const headlampCone = new THREE.Mesh(
+    coneGeo,
+    new THREE.MeshBasicMaterial({ color: 0xfff0b8, transparent: true, opacity: 0.16, side: THREE.DoubleSide, depthWrite: false })
+  );
+  headlampCone.position.set(0, 1.16, 0.34);
+  headlampCone.rotation.x = 0.20;
+  headlampCone.visible = false;
+  root.add(headlampCone);
+
+  const headlampPool = new THREE.Mesh(
+    new THREE.CircleGeometry(2.2, 14),
+    new THREE.MeshBasicMaterial({ color: 0xfff0b8, transparent: true, opacity: 0.20, depthWrite: false })
+  );
+  headlampPool.rotation.x = -Math.PI / 2;
+  headlampPool.position.set(0, 0.09, 3.8);
+  headlampPool.visible = false;
+  root.add(headlampPool);
+
+  const headlampLight = new THREE.PointLight(0xfff2c2, 0, 11, 1.6);
+  headlampLight.position.set(0, 1.25, 3.2);
+  root.add(headlampLight);
+
+  const statsUI = makeOverheadBadge(`${def.name} [${def.roleLabel}]`, def.hex);
+  statsUI.sprite.position.y = 1.92;
+  const zzzSprite = makeZzzSprite();
+  const shadowDisc = makeContactShadow(1.05, 1.05, 0.04);
+  const modelContainer = new THREE.Group();
+  root.add(shadowDisc, modelContainer, statsUI.sprite, zzzSprite);
+
+  return {
+    root, body, modelContainer, jellyBody, headDome, faceGroup, jellyMat, limbMat,
+    eyesNormal, eyesAngry, eyesScared, eyesSleep, eyesDead,
+    mouthHappy, mouthAngry, mouthScared, mouthSleep, mouthDead,
+    leftArmPivot, rightArmPivot, rightHandAttach, leftFoot, rightFoot,
+    armorGroup, armorTier1, armorTier2, armorTier3, backpackGroup, gunGroup, gunBarrel, muzzleFlash, hammerGroup,
+    lampLensMat, headlampCone, headlampPool, headlampLight,
+    shadowDisc, statsUI, zzzSprite
+  };
+}
+
+function setBlobExpression(s, expr) {
+  if (s.expression === expr) return;
+  s.expression = expr;
+  const r = s.rig;
+  r.eyesNormal.visible = expr === 'happy';
+  r.eyesAngry.visible  = expr === 'angry';
+  r.eyesScared.visible = expr === 'scared';
+  r.eyesSleep.visible  = expr === 'sleeping';
+  r.eyesDead.visible   = expr === 'dead';
+
+  r.mouthHappy.visible  = expr === 'happy';
+  r.mouthAngry.visible  = expr === 'angry';
+  r.mouthScared.visible = expr === 'scared';
+  r.mouthSleep.visible  = expr === 'sleeping';
+  r.mouthDead.visible   = expr === 'dead';
+}
+
+const survivorDefs = [
+  { name: 'Rex',  role: 'defender', roleLabel: 'GUN', pastel: 0xff7a8a, hex: '#ff7a8a', tx: 51, tz: 32 },
+  { name: 'Maya', role: 'medic',    roleLabel: 'MED', pastel: 0x68e8b8, hex: '#68e8b8', tx: 52, tz: 31 },
+  { name: 'Cole', role: 'builder',  roleLabel: 'BLD', pastel: 0xffd966, hex: '#ffd966', tx: 53, tz: 32 }
+];
+
+const survivors = survivorDefs.map((def, idx) => {
+  const rig = createJellyBlobRig(def);
+  const pos = tileToWorld(def.tx, def.tz);
+  rig.root.position.set(pos.x, 0.06, pos.z);
+  scene.add(rig.root);
+  const s = {
+    id: idx,
+    name: def.name,
+    role: def.role,
+    roleLabel: def.roleLabel,
+    def,
+    modelKey: `survivor${idx + 1}`,
+    mixer: null,
+    animClips: null,
+    activeClipName: '',
+    activeClipAction: null,
+    modelAttached: false,
+    animMode: 'idle',
+    expression: 'happy',
+    rig,
+    x: pos.x,
+    z: pos.z,
+    facing: 0,
+    path: [],
+    pathIndex: 0,
+    action: null,
+    idleTimer: 0.35 + idx * 0.45,
+    workTimer: 0,
+    running: false,
+    walkCycle: 0,
+    animTime: idx * 2.1,
+    // Stats (0-100)
+    health: 100,
+    hunger: 90 - idx * 4,
+    thirst: 88 - idx * 5,
+    energy: 92,
+    fear: 8,
+    armor: 0,
+    battery: 100,
+    headlampOn: false,
+    dead: false,
+    // Inventory & gear
+    hasBackpack: false,
+    armorTier: 0,
+    pendingEquipArmorTier: 0,
+    capacity: 6,
+    inventory: {
+      food: 1,
+      water: 1,
+      medkit: def.role === 'medic' ? 1 : 0,
+      flare: def.role === 'defender' ? 1 : 0,
+      fuel: 0,
+      tools: 0,
+      armor: 0,
+      // === FIX_OPEN_BALANCE === (Balanced starter supplies & ammo so team survives past Day 3-4 while base grows!)
+      wood: def.role === 'builder' ? 3 : 1,
+      scrap: def.role === 'defender' ? 2 : 1,
+      nails: def.role === 'builder' ? 2 : 1,
+      concrete: 0,
+      cloth: def.role === 'medic' ? 2 : 1,
+      tyres: 0
+    },
+    ammo: def.role === 'defender' ? 32 : 22,
+    weaponLevel: 1,
+    shootCooldown: 0,
+    shootAnim: 0,
+    flinchAnim: 0,
+    hitJiggle: 0,
+    flareCooldown: 0,
+    sleepCooldown: 0,
+    sleepingBed: null,
+    targetBuildingId: -1,
+    statsRedrawTimer: 0
+  };
+  redrawStatsSprite(s);
+  return s;
+});
+
+function getInventoryCount(s) {
+  const inv = s.inventory;
+  return inv.food + inv.water + inv.medkit + inv.flare + inv.fuel + inv.tools + inv.armor +
+         inv.wood + inv.scrap + inv.nails + inv.concrete + inv.cloth + inv.tyres;
+}
+
+function hurtSurvivor(s, rawDamage, sourceLabel = 'damage') {
+  if (s.dead) return;
+  let dmg = rawDamage;
+  if (s.armor > 0 && s.armorTier > 0) {
+    const tierInfo = ARMOR_TIERS[s.armorTier] || ARMOR_TIERS[1];
+    const prevArmor = s.armor;
+    const soaked = Math.min(s.armor, dmg * tierInfo.reduction);
+    s.armor = Math.max(0, s.armor - soaked);
+    dmg -= soaked;
+    if (prevArmor > tierInfo.maxDur * 0.5 && s.armor <= tierInfo.maxDur * 0.5 && s.armor > 0) {
+      spawnArmorDebris(s.x, s.z, tierInfo.color, 3);
+    }
+    if (s.armor <= 0) {
+      spawnArmorDebris(s.x, s.z, tierInfo.color, 6);
+      logEvent(`${s.name}'s ${tierInfo.name} broke apart!`, 'warn');
+      s.armorTier = 0;
+    }
+    syncSurvivorArmorVisual(s);
+  }
+  s.health = Math.max(0, s.health - dmg);
+  s.flinchAnim = 0.45;
+  s.hitJiggle = 0.55;
+  s.fear = clamp(s.fear + 14, 0, 100);
+  if (s.health > 0 && s.health < 32) {
+    reportDirectorEvent('near_death', 88, { subject: s, captionTitle: s.name, captionSub: `critically wounded (${Math.round(s.health)} HP)!` });
+  }
+
+  // Wake up if attacked while sleeping!
+  if (s.sleepingBed) {
+    s.sleepingBed.occupantId = -1;
+    s.sleepingBed = null;
+    s.sleepCooldown = 7.0;
+    s.rig.zzzSprite.visible = false;
+    s.rig.root.position.set(s.x, 0.06, s.z);
+    s.action = null;
+    s.path = [];
+  }
+
+  if (s.health <= 0) {
+    s.dead = true;
+    clearSurvivorAction(s);
+    s.headlampOn = false;
+    s.rig.headlampCone.visible = false;
+    s.rig.headlampPool.visible = false;
+    s.rig.headlampLight.intensity = 0;
+    s.rig.zzzSprite.visible = false;
+    setBlobExpression(s, 'dead');
+    logEvent(`${s.name} melted after ${sourceLabel}!`, 'warn');
+    reportDirectorEvent('death', 100, { subject: s, captionTitle: s.name, captionSub: `fell to ${sourceLabel}` });
+    triggerSlowMo(1.8);
+  }
+}
+
+function isSurvivorInSafeBase(s) {
+  if (!homeBase) return false;
+  const ct = worldToTile(s.x, s.z);
+  return buildingGrid[ct.tz][ct.tx] === homeBase.id;
+}
+
+function getTargetedBuildingIds(excludeSurvivorId) {
+  const used = new Set();
+  for (const other of survivors) {
+    if (other.dead || other.id === excludeSurvivorId) continue;
+    if (other.targetBuildingId >= 0) used.add(other.targetBuildingId);
+  }
+  return used;
+}
+
+// Role-aware & anti-clumping supply search: prefers role buildings and avoids crowding teammates!
+function findNearestSupply(s, allowedTypes, preferBuildingTypes = []) {
+  const takenBuildings = getTargetedBuildingIds(s.id);
+  let best = null;
+  let bestScore = Infinity;
+  for (const item of supplies) {
+    if (item.taken) continue;
+    if (item.reservedBy !== -1 && item.reservedBy !== s.id) continue;
+    if (!allowedTypes.includes(item.type)) continue;
+    const b = item.buildingId >= 0 ? buildings[item.buildingId] : null;
+    const d = Math.hypot(item.wx - s.x, item.wz - s.z);
+    let score = d;
+    if (b && preferBuildingTypes.length > 0 && preferBuildingTypes.includes(b.type)) {
+      score -= 18; // strong role specialty pull so team splits across different stores!
+    }
+    if (item.buildingId >= 0 && takenBuildings.has(item.buildingId) && (!homeBase || item.buildingId !== homeBase.id)) {
+      score += 24; // avoid marching single-file into the same building as a teammate
+    }
+    if (score < bestScore) {
+      bestScore = score;
+      best = item;
+    }
+  }
+  return best;
+}
+
+function findUnbarricadedBaseOpening() {
+  if (!homeBase) return null;
+  for (const dr of homeBase.doors) {
+    if (!dr.barricade || dr.barricade.hp < dr.barricade.maxHp * 0.65) {
+      return { kind: 'door', obj: dr };
+    }
+  }
+  for (const wn of homeBase.windows) {
+    if (!wn.barricade || wn.barricade.hp < wn.barricade.maxHp * 0.65) {
+      return { kind: 'window', obj: wn };
+    }
+  }
+  return null;
+}
+
+function findBestAvailableBed(s) {
+  let best = null;
+  let bestScore = -Infinity;
+  for (const bed of bedSpots) {
+    if (bed.occupantId !== -1 && bed.occupantId !== s.id) continue;
+    const bPos = tileToWorld(bed.tx, bed.tz);
+    const dist = Math.hypot(bPos.x - s.x, bPos.z - s.z);
+    const isBase = homeBase && bed.buildingId === homeBase.id ? 60 : 0;
+    const qualityBonus = bed.quality === 'hotel' ? 30 : 0;
+    const score = isBase + qualityBonus - dist * 0.8;
+    if (score > bestScore) {
+      bestScore = score;
+      best = bed;
+    }
+  }
+  return best;
+}
+
+function findNearestZombie(x, z, maxRange, requireLOS = true) {
+  let best = null;
+  let bestD = maxRange;
+  for (const zmb of zombies) {
+    if (zmb.dead) continue;
+    const d = Math.hypot(zmb.x - x, zmb.z - z);
+    if (d < bestD) {
+      if (requireLOS && !hasLineOfSight(x, z, zmb.x, zmb.z, false)) continue;
+      bestD = d;
+      best = zmb;
+    }
+  }
+  return best ? { zombie: best, dist: bestD } : null;
+}
+
+// True ONLY when a zombie is actually INSIDE the building (never wakes sleepers for zombies outside the wall!)
+function findZombieInsideBuilding(buildingId) {
+  if (buildingId < 0) return null;
+  for (const zmb of zombies) {
+    if (zmb.dead) continue;
+    const zt = worldToTile(zmb.x, zmb.z);
+    if (buildingGrid[zt.tz][zt.tx] === buildingId) return zmb;
+  }
+  return null;
+}
+
+function findZombieAttackingBase() {
+  if (!homeBase) return null;
+  for (const zmb of zombies) {
+    if (zmb.dead) continue;
+    if (zmb.state === 'attack_barricade' && zmb.targetBarricade && zmb.targetBarricade.buildingId === homeBase.id) {
+      return zmb;
+    }
+  }
+  return null;
+}
+
+function findTeammateNeedingHeal(medic) {
+  for (const other of survivors) {
+    if (other.dead || other.id === medic.id) continue;
+    if (other.health < 70 && Math.hypot(other.x - medic.x, other.z - medic.z) < 18) {
+      return other;
+    }
+  }
+  return null;
+}
+
+function survivorHasSurplusForBase(s) {
+  const inv = s.inventory;
+  return inv.food >= 2 || inv.water >= 2 || inv.medkit >= 2 ||
+         inv.wood >= 2 || inv.scrap >= 2 || inv.nails >= 2 || inv.concrete >= 1 || inv.cloth >= 2 || inv.tyres >= 1;
+}
+
+function survivorNeedsFromBaseStash(s) {
+  const inv = s.inventory;
+  if (s.health < 70 && inv.medkit === 0 && baseStash.medkit > 0) return 'medkit';
+  if (s.thirst < 55 && inv.water === 0 && baseStash.water > 0) return 'water';
+  if (s.hunger < 55 && inv.food === 0 && baseStash.food > 0) return 'food';
+  if (s.ammo < 10 && baseStash.ammo >= 6) return 'ammo';
+  if (s.role === 'builder' && inv.wood === 0 && baseStash.wood > 0 && (findUnbarricadedBaseOpening() || (homeBase && homeBase.baseLevel < 4))) {
+    return 'wood';
+  }
+  if (s.role === 'defender' && s.weaponLevel < 3 && inv.tools === 0 && baseStash.tools > 0) return 'tools';
+  return null;
+}
+
+
+function damp(cur, target, rate, dt) {
+  return cur + (target - cur) * Math.min(1, rate * dt);
+}
+
+function animateSurvivorRig(s, mode, dt) {
+  const r = s.rig;
+  s.animTime += dt;
+  s.animMode = mode;
+  const t = s.animTime;
+  const blend = 14;
+
+  // Choose expressive blob face automatically from state
+  if (mode === 'dead' || s.dead) {
+    setBlobExpression(s, 'dead');
+  } else if (mode === 'sleep') {
+    setBlobExpression(s, 'sleeping');
+  } else if (mode === 'shoot') {
+    setBlobExpression(s, 'angry');
+  } else if (s.fear > 42 || s.flinchAnim > 0 || s.health < 35 || (s.action && s.action.type === 'hide')) {
+    setBlobExpression(s, 'scared');
+  } else {
+    setBlobExpression(s, 'happy');
+  }
+
+  // Hit jiggle & bright red candy flash
+  if (s.hitJiggle > 0) {
+    s.hitJiggle = Math.max(0, s.hitJiggle - dt);
+    const flash = clamp(s.hitJiggle / 0.38, 0, 1);
+    r.jellyMat.emissive.setHex(0xff2233);
+    r.jellyMat.emissiveIntensity = flash * 0.85;
+    r.limbMat.emissive.setHex(0xff2233);
+    r.limbMat.emissiveIntensity = flash * 0.75;
+  } else {
+    r.jellyMat.emissiveIntensity = 0;
+    r.limbMat.emissiveIntensity = 0;
+  }
+
+  let sx = 1.0, sy = 1.0, sz = 1.0;
+  let bodyY = 0, bodyZ = 0, bodyRotX = 0, bodyRotZ = 0;
+  let lArmX = 0, rArmX = 0, lArmZ = 0, rArmZ = 0;
+  let lFootZ = 0.06, rFootZ = 0.06, lFootY = 0.08, rFootY = 0.08;
+  let showHammer = false;
+  let showZzz = false;
+
+  if (mode === 'idle') {
+    // Slow jelly squash & stretch breathing
+    const breath = Math.sin(t * 2.4) * 0.065;
+    sy = 1.0 + breath;
+    sx = 1.0 / Math.sqrt(sy);
+    sz = sx;
+    lArmZ = Math.sin(t * 2.4) * 0.08;
+    rArmZ = -lArmZ;
+  } else if (mode === 'walk' || mode === 'run') {
+    // Bouncy hop with squash on landing + cute side wobble
+    const isRun = mode === 'run';
+    const freq = isRun ? 11.2 : 7.6;
+    s.walkCycle += dt * freq;
+    const hopSin = Math.sin(s.walkCycle);
+    const bounce = Math.abs(hopSin);
+    const lift = Math.pow(bounce, 0.72);
+    bodyY = lift * (isRun ? 0.34 : 0.19);
+
+    // Stretch while airborne, squash wide when feet land!
+    const stretchAmt = (lift - 0.38) * (isRun ? 0.38 : 0.24);
+    sy = clamp(1.0 + stretchAmt, 0.74, 1.32);
+    sx = 1.0 / Math.sqrt(sy);
+    sz = sx;
+
+    bodyRotZ = hopSin * (isRun ? 0.16 : 0.10);
+    bodyRotX = isRun ? 0.14 : 0.06;
+
+    // Stub arms & feet bounce playfully
+    lArmX = -hopSin * (isRun ? 0.75 : 0.45);
+    rArmX = hopSin * (isRun ? 0.55 : 0.32) - 0.15;
+    lFootZ = 0.06 + hopSin * 0.14;
+    rFootZ = 0.06 - hopSin * 0.14;
+    lFootY = 0.08 + Math.max(0, hopSin) * 0.09;
+    rFootY = 0.08 + Math.max(0, -hopSin) * 0.09;
+  } else if (mode === 'shoot') {
+    // Quick lunge + stretch toward zombie target!
+    const lunge = s.shootAnim > 0 ? Math.sin((s.shootAnim / 0.22) * Math.PI) : 0;
+    bodyZ = lunge * 0.20;
+    sz = 1.0 + lunge * 0.26;
+    sy = 1.0 - lunge * 0.12;
+    sx = 1.0 - lunge * 0.10;
+    bodyRotX = 0.12 - lunge * 0.14;
+    rArmX = -0.95 + lunge * 0.35;
+    lArmX = -0.45;
+  } else if (mode === 'work') {
+    showHammer = true;
+    const swing = Math.sin(s.workTimer * 15);
+    const hit = Math.max(0, swing);
+    bodyZ = hit * 0.14;
+    sy = 1.0 + (0.5 - hit) * 0.16;
+    sx = 1.0 / Math.sqrt(sy);
+    sz = sx + hit * 0.12;
+    bodyRotX = 0.14 + hit * 0.14;
+    rArmX = -1.25 + swing * 0.85;
+    lArmX = -0.4;
+  } else if (mode === 'loot') {
+    const bob = Math.sin(s.workTimer * 9);
+    sy = 0.84 + bob * 0.08;
+    sx = 1.0 / Math.sqrt(sy);
+    sz = sx;
+    bodyRotX = 0.24;
+    rArmX = -0.95 + bob * 0.22;
+    lArmX = -0.75 - bob * 0.15;
+  } else if (mode === 'sleep') {
+    // Flatten into a cozy sleeping puddle with floating "Zzz"
+    showZzz = true;
+    const pulse = Math.sin(t * 1.9) * 0.04;
+    sx = 1.44 + pulse;
+    sy = 0.34 - pulse * 0.5;
+    sz = 1.38 + pulse;
+    bodyY = -0.02;
+    r.zzzSprite.position.y = 0.92 + Math.sin(t * 2.5) * 0.14;
+    r.zzzSprite.position.x = 0.28 + Math.cos(t * 1.8) * 0.07;
+  } else if (mode === 'dead') {
+    // Deflate & melt into a flat glossy puddle that stays on the ground
+    sx = 1.72;
+    sy = 0.13;
+    sz = 1.66;
+    bodyY = -0.02;
+  }
+
+  // Superimpose rapid elastic jelly jiggle when hit!
+  if (s.hitJiggle > 0) {
+    const j = Math.sin(s.hitJiggle * 52) * (s.hitJiggle / 0.55) * 0.24;
+    sx += j;
+    sy -= j * 0.85;
+    sz += j * 0.6;
+    bodyRotZ += j * 0.7;
+  }
+
+  // === FIX_4_SLEEP_POSE_AND_WEAPONS === (Hide all held weapons while sleeping/melted; restore cleanly on wake!)
+  const hideWeapons = mode === 'dead' || mode === 'sleep' || s.sleepingBed !== null;
+  r.hammerGroup.visible = showHammer && !hideWeapons;
+  r.gunGroup.visible = !showHammer && !hideWeapons;
+  r.zzzSprite.visible = showZzz;
+
+  const scaleRate = mode === 'dead' ? 5.5 : 15;
+  r.body.scale.x = damp(r.body.scale.x, sx, scaleRate, dt);
+  r.body.scale.y = damp(r.body.scale.y, sy, scaleRate, dt);
+  r.body.scale.z = damp(r.body.scale.z, sz, scaleRate, dt);
+
+  r.body.position.y = damp(r.body.position.y, bodyY, blend, dt);
+  r.body.position.z = damp(r.body.position.z, bodyZ, blend, dt);
+  r.body.rotation.x = damp(r.body.rotation.x, bodyRotX, blend, dt);
+  r.body.rotation.z = damp(r.body.rotation.z, bodyRotZ, blend, dt);
+
+  r.leftArmPivot.rotation.x = damp(r.leftArmPivot.rotation.x, lArmX, blend, dt);
+  r.leftArmPivot.rotation.z = damp(r.leftArmPivot.rotation.z, lArmZ, blend, dt);
+  r.rightArmPivot.rotation.x = damp(r.rightArmPivot.rotation.x, rArmX, blend, dt);
+  r.rightArmPivot.rotation.z = damp(r.rightArmPivot.rotation.z, rArmZ, blend, dt);
+
+  r.leftFoot.position.z = damp(r.leftFoot.position.z, lFootZ, blend, dt);
+  r.rightFoot.position.z = damp(r.rightFoot.position.z, rFootZ, blend, dt);
+  r.leftFoot.position.y = damp(r.leftFoot.position.y, lFootY, blend, dt);
+  r.rightFoot.position.y = damp(r.rightFoot.position.y, rFootY, blend, dt);
+
+  // Expand contact shadow softly when flattened into a puddle
+  const shScale = mode === 'dead' ? 1.55 : mode === 'sleep' ? 1.32 : clamp(1.05 - bodyY * 0.45, 0.72, 1.15);
+  r.shadowDisc.scale.set(shScale, shScale, 1);
+
+  if (s.mixer) {
+    r.modelContainer.rotation.x = mode === 'sleep' ? -Math.PI / 2 : 0;
+    r.modelContainer.position.y = mode === 'sleep' ? 0.22 : 0;
+    playEntityClip(s, s.flinchAnim > 0.1 ? 'hit' : mode, mode === 'dead');
+  }
+}
+
+function updateSurvivors(dt, worldState) {
+  const { hour } = worldState;
+  const isNight = hour >= 20 || hour < 5.5;
+  const darkOut = hour >= 19 || hour < 6.0;
+
+  for (const s of survivors) {
+    if (s.dead) {
+      s.rig.statsUI.sprite.visible = false;
+      animateSurvivorRig(s, 'dead', dt);
+      continue;
+    }
+
+    const sleeping = s.action && s.action.type === 'sleep' && s.sleepingBed !== null;
+    const inBase = isSurvivorInSafeBase(s);
+
+    // Stat drains (balanced for multi-day survival)
+    s.hunger = clamp(s.hunger - dt * (sleeping ? 0.10 : 0.21), 0, 100);
+    s.thirst = clamp(s.thirst - dt * (sleeping ? 0.13 : 0.26), 0, 100);
+    if (!sleeping) {
+      s.energy = clamp(s.energy - dt * (s.running ? 0.34 : 0.18), 0, 100);
+      if (inBase && s.hunger > 35 && s.thirst > 35 && s.health < 100) {
+        s.health = clamp(s.health + dt * 0.45, 0, 100);
+      }
+    }
+
+    if (s.hunger <= 0) hurtSurvivor(s, dt * 1.4, 'starvation');
+    if (s.thirst <= 0) hurtSurvivor(s, dt * 1.8, 'dehydration');
+    if (s.dead) continue;
+
+    // Headlamp night vision + battery drain/recharge
+    const wantsLamp = darkOut && !sleeping && s.battery > 0;
+    s.headlampOn = wantsLamp;
+    if (wantsLamp) {
+      s.battery = clamp(s.battery - dt * 0.55, 0, 100);
+      const power = s.battery < 15 ? (0.4 + Math.sin(performance.now() * 0.025) * 0.35) : 1.0;
+      const maxBeam = 7.6;
+      const fx = Math.sin(s.facing);
+      const fz = Math.cos(s.facing);
+      const beamCast = raycastWalls(s.x, s.z, s.x + fx * maxBeam, s.z + fz * maxBeam, true);
+      const beamLen = clamp(beamCast.dist, 0.65, maxBeam);
+      const beamScale = beamLen / maxBeam;
+
+      s.rig.headlampCone.visible = true;
+      s.rig.headlampCone.scale.set(Math.max(0.28, beamScale), Math.max(0.28, beamScale), beamScale);
+      s.rig.headlampPool.visible = beamLen > 1.0;
+      s.rig.headlampPool.position.z = Math.max(0.7, beamLen * 0.52);
+      s.rig.headlampPool.scale.setScalar(clamp(beamScale * 1.05, 0.3, 1.0));
+      s.rig.headlampLight.position.z = Math.max(0.45, Math.min(2.8, beamLen * 0.45));
+      s.rig.headlampLight.distance = Math.max(3.5, beamLen + 2.2);
+      const allowRealHeadlampLight = HIGH_QUALITY || (storyMode ? directorState.subject === s : camState.followIndex === s.id);
+      s.rig.headlampLight.intensity = allowRealHeadlampLight ? (2.5 * power) : 0;
+      s.rig.lampLensMat.color.setHex(0xfff0a6);
+    } else {
+      s.rig.headlampCone.visible = false;
+      s.rig.headlampPool.visible = false;
+      s.rig.headlampLight.intensity = 0;
+      s.rig.lampLensMat.color.setHex(0x525a66);
+      if (inBase) {
+        // Recharge battery slowly at base (faster if holding gas station fuel)
+        const chargeRate = s.inventory.fuel > 0 ? 4.2 : 1.8;
+        s.battery = clamp(s.battery + dt * chargeRate, 0, 100);
+      }
+    }
+
+    // Fear logic: rises near zombies and at night, falls when resting safely at base
+    const closeZombie = findNearestZombie(s.x, s.z, 13);
+    if (closeZombie) {
+      s.fear = clamp(s.fear + dt * (closeZombie.dist < 6 ? 5.5 : 2.2), 0, 100);
+    } else if (inBase && (sleeping || !isNight)) {
+      s.fear = clamp(s.fear - dt * (sleeping ? 2.6 : 1.1), 0, 100);
+    } else if (isNight && !inBase) {
+      s.fear = clamp(s.fear + dt * 1.6, 0, 100);
+    } else {
+      s.fear = clamp(s.fear - dt * 0.4, 0, 100);
+    }
+
+    if (s.shootCooldown > 0) s.shootCooldown -= dt;
+    if (s.flareCooldown > 0) s.flareCooldown -= dt;
+    if (s.sleepCooldown > 0) s.sleepCooldown -= dt;
+    if (s.shootAnim > 0) {
+      s.shootAnim = Math.max(0, s.shootAnim - dt);
+      s.rig.muzzleFlash.visible = s.shootAnim > 0.11;
+    } else {
+      s.rig.muzzleFlash.visible = false;
+    }
+    if (s.flinchAnim > 0) s.flinchAnim = Math.max(0, s.flinchAnim - dt);
+
+    const isFollowed = camState.followIndex === s.id;
+    s.rig.statsUI.sprite.visible = !isFollowed;
+    const badgeScale = clamp(camState.distance * 0.065, 0.72, 1.65);
+    s.rig.statsUI.sprite.scale.set(badgeScale, badgeScale * 0.30, 1);
+    s.statsRedrawTimer -= dt;
+    if (s.statsRedrawTimer <= 0) {
+      redrawStatsSprite(s);
+      s.statsRedrawTimer = 0.28;
+    }
+
+    // Opportunistic self-defense interrupt while walking or working
+    if (s.action && s.action.type !== 'shoot' && !sleeping) {
+      const gunRange = 9.5 + s.weaponLevel * 2.5;
+      const nearby = findNearestZombie(s.x, s.z, gunRange);
+      if (nearby && s.ammo > 0 && s.shootCooldown <= 0) {
+        clearSurvivorAction(s);
+        s.action = { type: 'shoot', target: nearby.zombie };
+      } else if (nearby && nearby.dist < 5.5 && s.ammo === 0 && s.action.type !== 'hide') {
+        clearSurvivorAction(s);
+        const fleeAct = chooseAction(s, worldState);
+        assignActionPath(s, fleeAct);
+      }
+    }
+
+    if (!s.action) {
+      s.idleTimer -= dt;
+      if (s.idleTimer <= 0) {
+        const nextAct = chooseAction(s, worldState);
+        if (!assignActionPath(s, nextAct)) s.idleTimer = 0.9;
+      }
+      animateSurvivorRig(s, 'idle', dt);
+      continue;
+    }
+
+    // Travel along A* path
+    if (s.pathIndex < s.path.length) {
+      const wp = s.path[s.pathIndex];
+      const tPos = tileToWorld(wp.tx, wp.tz);
+      const dx = tPos.x - s.x;
+      const dz = tPos.z - s.z;
+      const dist = Math.hypot(dx, dz);
+      s.running = isNight || s.fear > 42 || s.action.type === 'hide';
+      const tiredMul = s.energy < 15 ? 0.65 : 1.0;
+      const speed = (s.running ? 4.4 : 2.6) * tiredMul;
+      const step = speed * dt;
+
+      if (dist <= step) {
+        s.x = tPos.x;
+        s.z = tPos.z;
+        s.pathIndex++;
+      } else {
+        s.x += (dx / dist) * step;
+        s.z += (dz / dist) * step;
+        const targetAngle = Math.atan2(dx, dz);
+        let diff = targetAngle - s.facing;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        s.facing += diff * Math.min(1, dt * 12);
+      }
+
+      animateSurvivorRig(s, s.running ? 'run' : 'walk', dt);
+
+      s.rig.root.position.set(s.x, 0.06, s.z);
+      s.rig.root.rotation.y = s.facing;
+      continue;
+    }
+
+    // Execute action at target
+    const act = s.action;
+    if (act.type === 'goto' || act.type === 'hide') {
+      if (act.target.claimBase && !homeBase) {
+        claimHomeBase(buildings[act.target.buildingId], s.name);
+      }
+      if (act.target.depositStash) {
+        let deposited = [];
+        for (const k of ['food', 'water', 'medkit', 'wood', 'scrap', 'nails', 'concrete', 'cloth', 'tyres', 'tools', 'fuel']) {
+          const keep = (k === 'food' || k === 'water') ? 1 : (k === 'medkit' && s.role === 'medic' ? 1 : 0);
+          while (s.inventory[k] > keep) {
+            s.inventory[k]--;
+            baseStash[k] = (baseStash[k] || 0) + 1;
+            deposited.push(k);
+          }
+        }
+        if (deposited.length > 0) {
+          logEvent(`${s.name} stocked ${deposited.length} supplies in the Base Crate.`, 'loot');
+          playSound('loot');
+        }
+      }
+      if (act.target.takeStash) {
+        const k = act.target.takeStash;
+        if (k === 'ammo' && baseStash.ammo >= 6) {
+          const takeAmt = Math.min(10, baseStash.ammo);
+          baseStash.ammo -= takeAmt;
+          s.ammo += takeAmt;
+          logEvent(`${s.name} took +${takeAmt} ammo from the Base Crate.`, 'loot');
+          playSound('loot');
+        } else if (baseStash[k] > 0) {
+          baseStash[k]--;
+          s.inventory[k] = (s.inventory[k] || 0) + 1;
+          logEvent(`${s.name} took ${ITEM_META[k].label} from the Base Crate.`, 'loot');
+          playSound('loot');
+        }
+      }
+      if (act.target.healTargetId !== undefined && s.inventory.medkit > 0) {
+        const patient = survivors[act.target.healTargetId];
+        if (patient && !patient.dead && patient.health < 85) {
+          s.inventory.medkit--;
+          patient.health = clamp(patient.health + 48, 0, 100);
+          logEvent(`${s.name} bandaged ${patient.name} (+48 HP)!`, 'loot');
+          playSound('eat');
+        }
+      }
+      clearSurvivorAction(s);
+      s.idleTimer = 0.8 + rng() * 1.1;
+    } else if (act.type === 'eat') {
+      s.workTimer -= dt;
+      if (s.workTimer <= 0) {
+        if (act.target.item === 'medkit' && s.inventory.medkit > 0) {
+          s.inventory.medkit--;
+          s.health = clamp(s.health + 48, 0, 100);
+          logEvent(`${s.name} used a medkit (+48 HP).`, 'loot');
+        } else if (s.inventory.food > 0) {
+          s.inventory.food--;
+          s.hunger = clamp(s.hunger + 50, 0, 100);
+          logEvent(`${s.name} ate food.`, 'loot');
+        }
+        playSound('eat');
+        clearSurvivorAction(s);
+        s.idleTimer = 0.5;
+      }
+    } else if (act.type === 'drink') {
+      s.workTimer -= dt;
+      if (s.workTimer <= 0) {
+        if (s.inventory.water > 0) {
+          s.inventory.water--;
+          s.thirst = clamp(s.thirst + 54, 0, 100);
+          logEvent(`${s.name} drank water.`, 'loot');
+          playSound('eat');
+        }
+        clearSurvivorAction(s);
+        s.idleTimer = 0.5;
+      }
+    } else if (act.type === 'loot' || act.type === 'gather') {
+      const item = act.type === 'gather' ? act.target.item : act.target;
+      if (!item || item.taken) {
+        clearSurvivorAction(s);
+        s.idleTimer = 0.25;
+      } else {
+        s.workTimer += dt;
+        animateSurvivorRig(s, 'loot', dt);
+        if (s.workTimer >= 0.65) {
+          takeSupplyItem(item);
+          const bName = item.buildingId >= 0 ? buildings[item.buildingId].name : (item.spotName || 'the street');
+          if (item.type === 'backpack') {
+            s.hasBackpack = true;
+            s.capacity = 10;
+            s.rig.backpackGroup.visible = true;
+            logEvent(`${s.name} equipped a backpack at ${bName} (cap 10).`, 'loot');
+          } else if (item.type === 'ammo') {
+            s.ammo += 10;
+            logEvent(`${s.name} looted ammo (+10) at ${bName}.`, 'loot');
+          } else {
+            s.inventory[item.type] = (s.inventory[item.type] || 0) + 1;
+            const verb = act.type === 'gather' ? 'gathered' : 'looted';
+            logEvent(`${s.name} ${verb} ${ITEM_META[item.type].label} at ${bName}.`, 'loot');
+          }
+          playSound('loot');
+          clearSurvivorAction(s);
+          s.idleTimer = 0.4;
+        }
+      }
+    } else if (act.type === 'build') {
+      s.workTimer += dt;
+      animateSurvivorRig(s, 'work', dt);
+      if (s.workTimer >= 1.35) {
+        const t = act.target;
+        if (hasResources(s, t.cost)) {
+          consumeResources(s, t.cost);
+          let built = null;
+          if (t.structureType === 'workbench') built = buildWorkbench(t.tx, t.tz, t.buildingId);
+          else if (t.structureType === 'gate') built = buildGate(t.tx, t.tz, t.rotY || 0, t.buildingId, t.label);
+          else if (t.structureType === 'wall') built = buildBarricade(t.tx, t.tz, t.rotY || 0, t.buildingId, t.label);
+          else if (t.structureType === 'watchtower') built = buildWatchtower(t.tx, t.tz, t.buildingId);
+          else if (t.structureType === 'spiketrap') built = buildSpikeTrap(t.tx, t.tz, t.buildingId);
+          else if (t.structureType === 'tyrewall') built = buildTyreWall(t.tx, t.tz, t.rotY || 0, t.buildingId);
+          else if (t.structureType === 'farm') built = buildFarmAndWater(t.tx, t.tz, t.buildingId);
+          if (built) {
+            logEvent(`${s.name} built ${built.name}!`, 'build');
+            const bwPos = tileToWorld(built.tx, built.tz);
+            reportDirectorEvent('build_done', 64, { subject: s, targetPos: bwPos, captionTitle: s.name, captionSub: `built ${built.name}` });
+            playSound('hammer');
+          }
+        }
+        clearSurvivorAction(s);
+        s.idleTimer = 0.5;
+      }
+    } else if (act.type === 'repair') {
+      s.workTimer += dt;
+      animateSurvivorRig(s, 'work', dt);
+      if (s.workTimer >= 1.1) {
+        const st = structures[act.target.structureId];
+        if (st && st.hp > 0 && hasResources(s, { wood: 1 })) {
+          consumeResources(s, { wood: 1 });
+          repairStructure(st, s.name);
+        }
+        clearSurvivorAction(s);
+        s.idleTimer = 0.45;
+      }
+    } else if (act.type === 'craft') {
+      s.workTimer += dt;
+      animateSurvivorRig(s, 'work', dt);
+      if (s.workTimer >= 1.25) {
+        if (act.target.item === 'weapon' && s.inventory.tools > 0 && s.weaponLevel < 3) {
+          s.inventory.tools--;
+          s.weaponLevel++;
+          s.rig.gunBarrel.scale.y = 1 + (s.weaponLevel - 1) * 0.45;
+          s.rig.gunBarrel.position.z = 0.32 + (s.weaponLevel - 1) * 0.06;
+          logEvent(`${s.name} crafted a Lv.${s.weaponLevel} Gun at the Workbench!`, 'build');
+          playSound('upgrade');
+        } else if (act.target.tier && ARMOR_TIERS[act.target.tier]) {
+          const recipe = ARMOR_TIERS[act.target.tier];
+          if (hasResources(s, recipe.cost)) {
+            consumeResources(s, recipe.cost);
+            s.pendingEquipArmorTier = act.target.tier;
+            logEvent(`${s.name} crafted ${recipe.name} at the Workbench!`, 'build');
+            playSound('upgrade');
+          }
+        }
+        clearSurvivorAction(s);
+        s.idleTimer = 0.3;
+      }
+    } else if (act.type === 'equip') {
+      s.workTimer -= dt;
+      if (s.workTimer <= 0) {
+        const tier = act.target.tier || 1;
+        const recipe = ARMOR_TIERS[tier];
+        if (recipe) {
+          s.armorTier = tier;
+          s.armor = recipe.maxDur;
+          s.pendingEquipArmorTier = 0;
+          syncSurvivorArmorVisual(s);
+          logEvent(`${s.name} equipped ${recipe.name}!`, 'build');
+          reportDirectorEvent('armor_equip', 60, { subject: s, captionTitle: s.name, captionSub: `equipped ${recipe.name}` });
+          playSound('upgrade');
+        }
+        clearSurvivorAction(s);
+        s.idleTimer = 0.4;
+      }
+    } else if (act.type === 'secureRoad') {
+      s.workTimer += dt;
+      animateSurvivorRig(s, 'work', dt);
+      if (s.workTimer >= 1.5) {
+        if (hasResources(s, act.target.cost)) {
+          consumeResources(s, act.target.cost);
+          buildSafeRoad(act.target.fromId, act.target.toId, s.name);
+        }
+        clearSurvivorAction(s);
+        s.idleTimer = 0.6;
+      }
+    } else if (act.type === 'barricade') {
+      if (s.inventory.wood <= 0) {
+        clearSurvivorAction(s);
+      } else {
+        s.workTimer += dt;
+        animateSurvivorRig(s, 'work', dt);
+        if (s.workTimer >= 1.35) {
+          s.inventory.wood--;
+          const bonus = homeBase ? (homeBase.baseLevel - 1) * 40 : 0;
+          createOrRepairBarricade(act.target.obj, act.target.kind, bonus);
+          const bName = buildings[act.target.obj.buildingId].name;
+          logEvent(`${s.name} barricaded a ${act.target.kind} at ${bName}.`, 'build');
+          playSound('hammer');
+          clearSurvivorAction(s);
+          s.idleTimer = 0.65;
+        }
+      }
+    } else if (act.type === 'upgrade') {
+      s.workTimer += dt;
+      animateSurvivorRig(s, 'work', dt);
+      if (s.workTimer >= 1.15) {
+        if (act.target.structureId !== undefined) {
+          const st = structures[act.target.structureId];
+          if (st && st.hp > 0 && hasResources(s, act.target.cost)) {
+            consumeResources(s, act.target.cost);
+            upgradeStructure(st, s.name);
+          }
+        } else if (act.target.kind === 'armor' && s.inventory.armor > 0) {
+          s.inventory.armor--;
+          s.armor = clamp(s.armor + 48, 0, 100);
+          s.rig.armorGroup.visible = true;
+          logEvent(`${s.name} strapped on armor scraps (${Math.round(s.armor)} armor).`, 'build');
+          playSound('upgrade');
+        } else if (act.target.kind === 'weapon' && s.inventory.tools > 0 && s.weaponLevel < 3) {
+          s.inventory.tools--;
+          s.weaponLevel++;
+          s.rig.gunBarrel.scale.y = 1 + (s.weaponLevel - 1) * 0.45;
+          s.rig.gunBarrel.position.z = 0.28 + (s.weaponLevel - 1) * 0.06;
+          logEvent(`${s.name} upgraded their gun to Lv.${s.weaponLevel}!`, 'build');
+          playSound('upgrade');
+        } else if (act.target.kind === 'base' && homeBase && homeBase.baseLevel < 4) {
+          if (s.inventory.wood >= 2) s.inventory.wood -= 2;
+          else if (s.inventory.tools >= 1) s.inventory.tools--;
+          else if (s.inventory.fuel >= 1) s.inventory.fuel--;
+          upgradeHomeBase(s.name);
+        }
+        clearSurvivorAction(s);
+        s.idleTimer = 0.7;
+      }
+    } else if (act.type === 'sleep') {
+      const bed = act.target;
+      if (s.sleepingBed === null) {
+        if (bed.occupantId !== -1 && bed.occupantId !== s.id) {
+          clearSurvivorAction(s);
+          continue;
+        }
+        bed.occupantId = s.id;
+        s.sleepingBed = bed;
+        logEvent(`${s.name} went to sleep at ${buildings[bed.buildingId].name} (${bed.quality} bed).`);
+      }
+      const bPos = tileToWorld(bed.tx, bed.tz);
+      s.rig.root.position.set(bPos.x, 0.56, bPos.z + 0.55);
+      s.rig.root.rotation.y = 0;
+      animateSurvivorRig(s, 'sleep', dt);
+
+      const recoverRate = bed.quality === 'hotel' ? 6.8 : 3.3;
+      const healRate = bed.quality === 'hotel' ? 2.2 : 0.9;
+      s.energy = clamp(s.energy + dt * recoverRate, 0, 100);
+      if (s.hunger > 25 && s.thirst > 25) s.health = clamp(s.health + dt * healRate, 0, 100);
+
+      // Wake up ONLY for real inside threats, dawn, or severe hunger/thirst — NEVER bounce out at 100% energy during the night!
+      const intruder = findZombieInsideBuilding(bed.buildingId);
+      const baseAttacked = s.role === 'defender' && s.ammo > 4 && homeBase && bed.buildingId === homeBase.id && findZombieAttackingBase();
+      const dawnRested = !isNight && s.energy >= 82;
+      const daytimeFull = !isNight && s.energy >= 99;
+      const urgentNeed = s.hunger < 16 || s.thirst < 16;
+      const wakeUp = Boolean(intruder || baseAttacked || dawnRested || daytimeFull || urgentNeed);
+      if (wakeUp) {
+        s.rig.zzzSprite.visible = false;
+        s.rig.body.rotation.x = 0;
+        s.rig.body.position.y = 0;
+        s.rig.root.position.set(s.x, 0.06, s.z);
+        clearSurvivorAction(s);
+        s.sleepCooldown = (intruder || baseAttacked) ? 6.0 : 2.0;
+        s.idleTimer = 0.25;
+      }
+    } else if (act.type === 'shoot') {
+      const z = act.target;
+      const gunRange = 10 + s.weaponLevel * 2.5;
+      const zDist = z ? Math.hypot(z.x - s.x, z.z - s.z) : Infinity;
+      if (!z || z.dead || (s.ammo <= 0 && zDist > 2.2) || zDist > gunRange + 2 || !hasLineOfSight(s.x, s.z, z.x, z.z, false)) {
+        clearSurvivorAction(s);
+      } else if (s.ammo <= 0 && zDist <= 2.2) {
+        // Emergency close-quarters melee bash so cornered blobs fight back when out of ammo!
+        s.facing = Math.atan2(z.x - s.x, z.z - s.z);
+        s.rig.root.rotation.y = s.facing;
+        animateSurvivorRig(s, 'shoot', dt);
+        if (s.shootCooldown <= 0) {
+          s.shootCooldown = 0.85;
+          s.shootAnim = 0.22;
+          damageZombie(z, 26, s);
+          playSound('thud');
+          clearSurvivorAction(s);
+        }
+      } else {
+        s.facing = Math.atan2(z.x - s.x, z.z - s.z);
+        s.rig.root.rotation.y = s.facing;
+        animateSurvivorRig(s, 'shoot', dt);
+        if (s.shootCooldown <= 0) {
+          s.ammo--;
+          s.shootCooldown = Math.max(0.42, 0.92 - (s.weaponLevel - 1) * 0.2);
+          s.shootAnim = 0.22;
+          const dmg = 38 + (s.weaponLevel - 1) * 20;
+          spawnProjectile(s.x, s.z, z.x, z.z, dmg, s);
+          playSound('shot');
+          // Gunshots attract zombies from a wide radius!
+          alertZombiesToNoise(s.x, s.z, 32, false);
+          const nearZCount = zombies.filter((zm) => !zm.dead && Math.hypot(zm.x - s.x, zm.z - s.z) < 12).length;
+          reportDirectorEvent('combat', 72, { subject: s, other: z, captionTitle: s.name, captionSub: s.ammo <= 2 ? `nearly out of ammo · ${nearZCount} zombies` : `fighting ${nearZCount} zombie${nearZCount === 1 ? '' : 's'}` });
+          clearSurvivorAction(s);
+        }
+      }
+    }
+  }
+}
+
+export { damp, findBestAvailableBed, findNearestSupply, findNearestZombie, findTeammateNeedingHeal, findZombieAttackingBase, findZombieInsideBuilding, getInventoryCount, hurtSurvivor, isSurvivorInSafeBase, survivorHasSurplusForBase, survivorNeedsFromBaseStash, survivors, updateProjectiles, updateSurvivors };
