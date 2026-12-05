@@ -9,6 +9,40 @@ import { reportDirectorEvent, triggerSlowMo } from './cinematics.js';
 
 // === BARRICADES & BASE ===
 const barricades = [];
+// === FIX_V097_4_BASE_DEFENSE_AND_REPAIR === (Tracks recent base breaches & damaged defenses for PRIORITIES prompt!)
+const recentBaseBreaches = []; // { name, kind, timeMs }
+function recordBaseBreach(name, kind = 'structure') {
+  const clean = String(name || 'Base Defense');
+  if (!recentBaseBreaches.some((b) => b.name === clean)) {
+    recentBaseBreaches.push({ name: clean, kind, timeMs: performance.now() });
+    if (recentBaseBreaches.length > 6) recentBaseBreaches.shift();
+  }
+}
+function clearBaseBreach(name) {
+  const idx = recentBaseBreaches.findIndex((b) => b.name === name);
+  if (idx >= 0) recentBaseBreaches.splice(idx, 1);
+}
+function getBaseRepairTargets() {
+  const list = [];
+  for (const st of structures) {
+    if (st.hp > 0 && st.hp < st.maxHp * 0.85) {
+      list.push({ name: st.name, action: 'repair' });
+    }
+  }
+  if (homeBase) {
+    for (const dr of homeBase.doors) {
+      if (dr.barricade && dr.barricade.hp > 0 && dr.barricade.hp < dr.barricade.maxHp * 0.85) {
+        list.push({ name: `${homeBase.name} door barricade`, action: 'barricade' });
+      }
+    }
+  }
+  for (const br of recentBaseBreaches) {
+    if (!list.some((x) => x.name === br.name)) {
+      list.push({ name: br.name, action: br.kind === 'barricade' ? 'barricade' : 'build' });
+    }
+  }
+  return list;
+}
 const barricadeGrid = Array.from({ length: MAP_SIZE }, () => new Array(MAP_SIZE).fill(null));
 const lockedDoorGrid = Array.from({ length: MAP_SIZE }, () => new Array(MAP_SIZE).fill(null));
 for (const ldr of lockedDoors) {
@@ -122,6 +156,7 @@ function createOrRepairBarricade(target, kind, maxHpBonus = 0) {
   };
   redrawBarricadeBar(bObj);
   target.barricade = bObj;
+  if (homeBase && target.buildingId === homeBase.id) clearBaseBreach(`${buildings[target.buildingId].name} ${kind} barricade`);
   barricades.push(bObj);
   if (kind === 'door') barricadeGrid[target.tz][target.tx] = bObj;
   return bObj;
@@ -138,6 +173,7 @@ function damageBarricade(bObj, amount) {
     if (bObj.kind === 'door' && barricadeGrid[bObj.tz][bObj.tx] === bObj) {
       barricadeGrid[bObj.tz][bObj.tx] = null;
     }
+    if (homeBase && bObj.buildingId === homeBase.id) recordBaseBreach(`${buildings[bObj.buildingId].name} ${bObj.kind} barricade`, 'barricade');
     logEvent(`Zombies smashed a ${bObj.kind} barricade at ${buildings[bObj.buildingId].name}!`, 'warn');
     const bpW = tileToWorld(bObj.tx, bObj.tz);
     reportDirectorEvent('wall_break', 85, { targetPos: bpW, captionTitle: 'BARRICADE BROKEN', captionSub: `Zombies breached ${buildings[bObj.buildingId].name}!` });
@@ -456,6 +492,7 @@ function registerStructure(st) {
   updateStructureDamageVisuals(st);
   worldGroup.add(st.group);
   structures.push(st);
+  clearBaseBreach(st.name);
   if (st.blocksZombies) {
     structureGrid[st.tz][st.tx] = st;
   }
@@ -918,6 +955,7 @@ function repairStructure(st, builderName) {
   if (!st || st.hp <= 0) return false;
   st.hp = st.maxHp;
   updateStructureDamageVisuals(st);
+  clearBaseBreach(st.name);
   logEvent(`${builderName} repaired ${st.name}.`, 'build');
   playSound('hammer');
   return true;
@@ -935,6 +973,7 @@ function damageStructure(st, amount) {
     if (st === baseFarm) baseFarm = null;
     const { x, z } = tileToWorld(st.tx, st.tz);
     spawnArmorDebris(x, z, 0x8a6a4a, 6);
+    if (homeBase && st.buildingId === homeBase.id) recordBaseBreach(st.name, st.type);
     logEvent(`${st.name} destroyed by zombies!`, 'warn');
     reportDirectorEvent('wall_break', 85, { targetPos: { x, z }, captionTitle: 'PERIMETER BREACH', captionSub: `${st.name} smashed by zombies!` });
     triggerSlowMo(1.4);
@@ -1100,6 +1139,19 @@ function getAdjacentWalkableTile(tx, tz, fromTx, fromTz, respectBarricades = fal
     { tx: tx + 1, tz }, { tx: tx - 1, tz },
     { tx, tz: tz + 1 }, { tx, tz: tz - 1 }
   ].filter((c) => isWalkable(c.tx, c.tz, respectBarricades));
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => Math.hypot(a.tx - fromTx, a.tz - fromTz) - Math.hypot(b.tx - fromTx, b.tz - fromTz));
+  return candidates[0];
+}
+
+// === FIX_V097_3_INDOOR_BED_SLEEP === (Strictly picks a walkable tile INSIDE the same building as the bed!)
+function getIndoorAdjacentWalkableTile(tx, tz, buildingId, fromTx, fromTz) {
+  const candidates = [
+    { tx: tx + 1, tz }, { tx: tx - 1, tz },
+    { tx, tz: tz + 1 }, { tx, tz: tz - 1 },
+    { tx: tx + 1, tz: tz + 1 }, { tx: tx - 1, tz: tz + 1 },
+    { tx: tx + 1, tz: tz - 1 }, { tx: tx - 1, tz: tz - 1 }
+  ].filter((c) => isWalkable(c.tx, c.tz, false) && (buildingId < 0 || buildingGrid[c.tz][c.tx] === buildingId));
   if (!candidates.length) return null;
   candidates.sort((a, b) => Math.hypot(a.tx - fromTx, a.tz - fromTz) - Math.hypot(b.tx - fromTx, b.tz - fromTz));
   return candidates[0];
@@ -1379,4 +1431,4 @@ function updateFlares(dt) {
   }
 }
 
-export { ARMOR_TIERS, breakInDoor, lockedDoorGrid, activeFlares, barricades, baseBlueprints, baseCrateTile, baseStash, baseWorkbench, buildBarricade, buildFarmAndWater, buildGate, buildSafeRoad, buildSpikeTrap, buildTyreWall, buildWatchtower, buildWorkbench, claimHomeBase, consumeResources, createOrRepairBarricade, damageBarricade, damageStructure, findPath, getAdjacentWalkableTile, getMissingMaterial, getWatchtowerVisionBonus, hasLineOfSight, hasResources, homeBase, isWalkable, raycastWalls, repairStructure, safeRoadGrid, securedRoutes, setBaseSignVisible, spawnArmorDebris, spawnImpactSpark, structures, syncSurvivorArmorVisual, throwFlare, updateArmorDebris, updateFlares, updateSparks, updateStructures, upgradeHomeBase, upgradeStructure };
+export { ARMOR_TIERS, breakInDoor, lockedDoorGrid, activeFlares, barricades, baseBlueprints, baseCrateTile, baseStash, baseWorkbench, buildBarricade, buildFarmAndWater, buildGate, buildSafeRoad, buildSpikeTrap, buildTyreWall, buildWatchtower, buildWorkbench, claimHomeBase, consumeResources, createOrRepairBarricade, damageBarricade, damageStructure, findPath, getAdjacentWalkableTile, getBaseRepairTargets, getIndoorAdjacentWalkableTile, getMissingMaterial, getWatchtowerVisionBonus, hasLineOfSight, hasResources, homeBase, isWalkable, raycastWalls, repairStructure, safeRoadGrid, securedRoutes, setBaseSignVisible, spawnArmorDebris, spawnImpactSpark, structures, syncSurvivorArmorVisual, throwFlare, updateArmorDebris, updateFlares, updateSparks, updateStructures, upgradeHomeBase, upgradeStructure };

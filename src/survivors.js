@@ -4,7 +4,7 @@ import { playSound, scene } from './engine.js';
 import { bedSpots, buildingGrid, buildings, chopTreeAt, farmWaterPumpTile, makeContactShadow } from './world.js';
 import { ITEM_META, supplies, takeSupplyItem } from './supplies.js';
 import { WEAPONS, computeWeaponShot, consumeWeaponAmmo, getAmmoForWeapon, getBestAvailableWeapon, getCombatRange, getEquippedWeapon, getTotalAmmo, isGunWeapon, syncSurvivorWeaponVisual } from './weapons.js';
-import { ARMOR_TIERS, baseStash, breakInDoor, buildBarricade, buildFarmAndWater, buildGate, buildSafeRoad, buildSpikeTrap, buildTyreWall, buildWatchtower, buildWorkbench, claimHomeBase, consumeResources, createOrRepairBarricade, getAdjacentWalkableTile, hasLineOfSight, hasResources, homeBase, raycastWalls, repairStructure, spawnArmorDebris, spawnImpactSpark, structures, syncSurvivorArmorVisual, upgradeHomeBase, upgradeStructure } from './base.js';
+import { ARMOR_TIERS, baseStash, breakInDoor, buildBarricade, buildFarmAndWater, buildGate, buildSafeRoad, buildSpikeTrap, buildTyreWall, buildWatchtower, buildWorkbench, claimHomeBase, consumeResources, createOrRepairBarricade, getAdjacentWalkableTile, getIndoorAdjacentWalkableTile, hasLineOfSight, hasResources, homeBase, raycastWalls, repairStructure, spawnArmorDebris, spawnImpactSpark, structures, syncSurvivorArmorVisual, upgradeHomeBase, upgradeStructure } from './base.js';
 import { assignActionPath, chooseAction, clearSurvivorAction, interruptSurvivorAI } from './ai.js';
 import { runCloseRangeVerbNow } from './actions.js';
 import { discoverNearbyPlaces, hasGrudgeAgainst, initSurvivorMemory, markPlaceLooted, recordMemoryEvent } from './memory.js';
@@ -670,6 +670,7 @@ function createSurvivorFromDef(def, idx) {
   s.recentVerbs = [];
   s.exhaustionCollapseAccum = 0;
   s.exhaustedCollapseTimer = 0;
+  s.collapsedAsleep = false;
   initSurvivorMemory(s);
   initInfectionState(s);
   syncSurvivorWeaponVisual(s);
@@ -734,7 +735,12 @@ function hurtSurvivor(s, rawDamage, sourceLabel = 'damage') {
     reportDirectorEvent('near_death', 88, { subject: s, captionTitle: s.name, captionSub: `critically wounded (${Math.round(s.health)} HP)!` });
   }
 
-  // Wake up if attacked while sleeping!
+  // Wake up if attacked while sleeping or collapsed!
+  if (s.collapsedAsleep) {
+    s.collapsedAsleep = false;
+    s.exhaustionCollapseAccum = 0;
+    s.rig.zzzSprite.visible = false;
+  }
   if (s.sleepingBed) {
     s.sleepingBed.occupantId = -1;
     s.sleepingBed = null;
@@ -816,22 +822,37 @@ function findUnbarricadedBaseOpening() {
   return null;
 }
 
-function findBestAvailableBed(s) {
-  let best = null;
-  let bestScore = -Infinity;
-  for (const bed of bedSpots) {
-    if (bed.occupantId !== -1 && bed.occupantId !== s.id) continue;
-    const bPos = tileToWorld(bed.tx, bed.tz);
-    const dist = Math.hypot(bPos.x - s.x, bPos.z - s.z);
-    const isBase = homeBase && bed.buildingId === homeBase.id ? 60 : 0;
-    const qualityBonus = bed.quality === 'hotel' ? 30 : 0;
-    const score = isBase + qualityBonus - dist * 0.8;
-    if (score > bestScore) {
-      bestScore = score;
-      best = bed;
+// === FIX_V097_1_SLEEP_REFLEX & FIX_V097_3_INDOOR_BED_SLEEP === (Prefer free indoor beds in known buildings!)
+function findBestAvailableBed(s, knownOnly = false) {
+  const cur = worldToTile(s.x, s.z);
+  const kp = s.memory?.knownPlaces || {};
+  const disc = s.memory?.discoveredBuildingIds;
+  const pickFrom = (restrictKnown) => {
+    let best = null;
+    let bestScore = -Infinity;
+    for (const bed of bedSpots) {
+      if (bed.occupantId !== -1 && bed.occupantId !== s.id) continue;
+      if (bed.buildingId < 0) continue;
+      const b = buildings[bed.buildingId];
+      if (!b) continue;
+      if (restrictKnown) {
+        const isKnown = (homeBase && bed.buildingId === homeBase.id) || Boolean(kp[b.name]) || (disc && disc.has(bed.buildingId));
+        if (!isKnown) continue;
+      }
+      if (!getIndoorAdjacentWalkableTile(bed.tx, bed.tz, bed.buildingId, cur.tx, cur.tz)) continue;
+      const bPos = tileToWorld(bed.tx, bed.tz);
+      const dist = Math.hypot(bPos.x - s.x, bPos.z - s.z);
+      const isBase = homeBase && bed.buildingId === homeBase.id ? 60 : 0;
+      const qualityBonus = bed.quality === 'hotel' ? 24 : 0;
+      const score = isBase + qualityBonus - dist * 0.85;
+      if (score > bestScore) {
+        bestScore = score;
+        best = bed;
+      }
     }
-  }
-  return best;
+    return best;
+  };
+  return pickFrom(knownOnly) || (knownOnly ? pickFrom(false) : null);
 }
 
 function findNearestZombie(x, z, maxRange, requireLOS = true) {
@@ -1110,21 +1131,26 @@ function updateSurvivors(dt, worldState) {
     if (s.thirst <= 0) hurtSurvivor(s, dt * 1.8, 'dehydration');
     if (s.dead) continue;
 
-    // === FIX_V096_EXHAUSTION_STAKES === (At 0 energy for 12s while awake -> involuntary 5s collapse micro-rest!)
-    if (s.exhaustedCollapseTimer > 0) {
-      s.exhaustedCollapseTimer = Math.max(0, s.exhaustedCollapseTimer - dt);
-      s.energy = clamp(s.energy + dt * 2.8, 0, 100);
+    // === FIX_V097_1_SLEEP_REFLEX === (0-energy collapse turns into REAL vulnerable sleep on the spot until energy >= 35 or attacked!)
+    if (s.collapsedAsleep) {
+      s.energy = clamp(s.energy + dt * 2.2, 0, 100);
       animateSurvivorRig(s, 'sleep', dt);
+      if (s.energy >= 35) {
+        s.collapsedAsleep = false;
+        s.rig.zzzSprite.visible = false;
+        logEvent(`${s.name} staggered back up after collapsing (Energy ${Math.round(s.energy)}%).`, 'warn');
+      }
       continue;
     }
-    if (!sleeping && s.energy <= 1) {
+    if (!sleeping && s.energy <= 0.5) {
       s.exhaustionCollapseAccum += dt;
-      if (s.exhaustionCollapseAccum >= 12) {
+      if (s.exhaustionCollapseAccum >= 4) {
         s.exhaustionCollapseAccum = 0;
-        s.exhaustedCollapseTimer = 5.0;
+        s.collapsedAsleep = true;
         clearSurvivorAction(s);
-        logEvent(`${s.name} collapsed from exhaustion! (5s micro-rest)`, 'warn');
-        recordMemoryEvent(s, 'Collapsed from exhaustion (0% energy)! Must sleep in a bed soon!');
+        s.actionQueue = [];
+        logEvent(`${s.name} collapsed asleep on the spot from 0% energy (vulnerable)!`, 'warn');
+        recordMemoryEvent(s, 'Passed out on the ground from 0% energy! Must find a bed indoors.');
         animateSurvivorRig(s, 'sleep', dt);
         continue;
       }
@@ -1709,35 +1735,53 @@ function updateSurvivors(dt, worldState) {
         clearSurvivorAction(s);
         s.idleTimer = 0.7;
       }
+    // === FIX_V097_3_INDOOR_BED_SLEEP === (NEVER start sleeping outdoors — must be indoors beside a free bed; stay asleep until energy >= 70!)
     } else if (act.type === 'sleep') {
       const bed = act.target;
+      const bPos = bed ? tileToWorld(bed.tx, bed.tz) : null;
+      if (!bed || !bPos || bed.buildingId < 0) {
+        clearSurvivorAction(s);
+        continue;
+      }
       if (s.sleepingBed === null) {
         if (bed.occupantId !== -1 && bed.occupantId !== s.id) {
+          const altBed = findBestAvailableBed(s, true);
           clearSurvivorAction(s);
+          if (altBed) assignActionPath(s, { type: 'sleep', target: altBed });
+          continue;
+        }
+        const curT = worldToTile(s.x, s.z);
+        const insideSameBuilding = buildingGrid[curT.tz][curT.tx] === bed.buildingId;
+        const distToBed = Math.hypot(bPos.x - s.x, (bPos.z + 0.5) - s.z);
+        if (!insideSameBuilding || distToBed > 2.6) {
+          // Not actually at the indoor bed yet -> re-path indoors to the bed; never sleep outdoors!
+          if (!assignActionPath(s, { type: 'sleep', target: bed })) {
+            clearSurvivorAction(s);
+            s.idleTimer = 0.6;
+          }
           continue;
         }
         bed.occupantId = s.id;
         s.sleepingBed = bed;
         s.conversationAwakeTimer = 0;
-        logEvent(`${s.name} went to sleep at ${buildings[bed.buildingId].name} (${bed.quality} bed).`);
+        logEvent(`${s.name} went to sleep indoors at ${buildings[bed.buildingId].name} (${bed.quality} bed).`);
       }
-      const bPos = tileToWorld(bed.tx, bed.tz);
       s.rig.root.position.set(bPos.x, 0.56, bPos.z + 0.55);
       s.rig.root.rotation.y = 0;
       animateSurvivorRig(s, 'sleep', dt);
 
-      const recoverRate = bed.quality === 'hotel' ? 6.8 : 3.3;
-      const healRate = bed.quality === 'hotel' ? 2.2 : 0.9;
+      const recoverRate = bed.quality === 'hotel' ? 6.8 : 3.8;
+      const healRate = bed.quality === 'hotel' ? 2.2 : 1.0;
       s.energy = clamp(s.energy + dt * recoverRate, 0, 100);
       if (s.hunger > 25 && s.thirst > 25) s.health = clamp(s.health + dt * healRate, 0, 100);
 
-      // === FIX_V096_SLEEP_KICK & FIX_V096_EDGE_CASES === (Never bounce out of bed from own thinking timer; rested sleepers wake if zombies smash base barricades!)
+      // === FIX_V097_1_SLEEP_REFLEX === (Sleep in bed until energy >= 70 unless an intruder is inside, base is breached while rested, or starving/dehydrating!)
       const intruder = findZombieInsideBuilding(bed.buildingId);
-      const baseAttacked = Boolean(homeBase && bed.buildingId === homeBase.id && s.energy >= 35 && findZombieAttackingBase());
-      const dawnRested = !isNight && s.energy >= 82;
-      const daytimeFull = !isNight && s.energy >= 99;
-      const urgentNeed = s.hunger < 16 || s.thirst < 16;
-      const wakeUp = Boolean(intruder || baseAttacked || dawnRested || daytimeFull || urgentNeed);
+      const baseAttacked = Boolean(homeBase && bed.buildingId === homeBase.id && s.energy >= 50 && findZombieAttackingBase());
+      const restedForDay = !isNight && s.energy >= 70;
+      const fullyRestedNight = isNight && s.energy >= 95;
+      const urgentNeed = s.hunger < 12 || s.thirst < 12;
+      const wakeUp = Boolean(intruder || baseAttacked || restedForDay || fullyRestedNight || urgentNeed);
       if (wakeUp) {
         s.rig.zzzSprite.visible = false;
         s.rig.body.rotation.x = 0;

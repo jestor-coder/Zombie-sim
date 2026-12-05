@@ -168,6 +168,7 @@ const directorState = {
   lastCutawayBId: -1,
   lastFightMid: new THREE.Vector3(-46.5, 0.95, 44.5),
   lastFightDist: 6.0,
+  lastFightIndoors: false,
   pendingEvent: null,
   rotationCursor: 0,
   followYaw: Math.PI / 4,
@@ -312,9 +313,10 @@ function shotFightMidLow(ctx) {
     const dx = zx - sx;
     const dz = zz - sz;
     const gap = Math.hypot(dx, dz);
+    // === FIX_V097_7_OUTDOOR_FIGHT_13M === (Check fight midpoint ONLY — if midpoint is outdoors, ALWAYS use mid-low 1.3m!)
     const mt = worldToTile(midX, midZ);
-    const st = worldToTile(sx, sz);
-    const indoors = buildingGrid[mt.tz][mt.tx] >= 0 || buildingGrid[st.tz][st.tx] >= 0;
+    const indoors = buildingGrid[mt.tz][mt.tx] >= 0;
+    ctx.lastFightIndoors = indoors;
 
     ctx.lastFightMid.set(midX, 0.95, midZ);
 
@@ -359,8 +361,7 @@ function shotFightMidLow(ctx) {
     };
   }
   const p = getSubjectPos(s, ctx.lastFightMid);
-  const pt = worldToTile(p.x, p.z);
-  const indoors = buildingGrid[pt.tz][pt.tx] >= 0;
+  const indoors = Boolean(ctx.lastFightIndoors);
   const dist = clamp(ctx.lastFightDist, 4.4, 8.2);
   return {
     pos: new THREE.Vector3(p.x + Math.sin(ctx.fightYaw) * dist, indoors ? 5.8 : 1.3, p.z + Math.cos(ctx.fightYaw) * dist),

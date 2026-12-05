@@ -425,16 +425,18 @@ function spawnSiegeZombieAtEdge(forceHeavy = false) {
   return z;
 }
 
-// === WEEKLY_HORDE_ESCALATION_AND_FINAL_5_DAY_SIEGE ===
+// === WEEKLY_HORDE_ESCALATION_AND_FINAL_5_DAY_SIEGE + FIX_V097_6_NIGHT_WAVE_LABEL ===
 function updateZombieSpawns(hour) {
+  // Waves after midnight (00:00-05:59) belong to the night that started at 20:00 the previous day!
+  const nightNum = hour < 12 ? Math.max(1, dayCount - 1) : dayCount;
   const daysUntilRescue = Math.max(0, RUN_LENGTH_DAYS - dayCount);
   const isFinalSiege = daysUntilRescue <= 4; // Final 5 days (Days 26-30 on a 30-day run!)
-  const isWeeklySurge = dayCount > 0 && (dayCount % 7 === 0);
+  const isWeeklySurge = nightNum > 0 && (nightNum % 7 === 0);
 
   let slot = '';
-  if (hour >= 20 && hour < 20.5) slot = `d${dayCount}_dusk`;
-  else if (hour >= 0.5 && hour < 1.0 && (dayCount >= 4 || isFinalSiege)) slot = `d${dayCount}_mid`;
-  else if (hour >= 3.5 && hour < 4.0 && (isFinalSiege || isWeeklySurge)) slot = `d${dayCount}_predawn`;
+  if (hour >= 20 && hour < 20.5) slot = `n${nightNum}_dusk`;
+  else if (hour >= 0.5 && hour < 1.0 && (nightNum >= 3 || isFinalSiege)) slot = `n${nightNum}_mid`;
+  else if (hour >= 3.5 && hour < 4.0 && (isFinalSiege || isWeeklySurge)) slot = `n${nightNum}_predawn`;
 
   if (slot && slot !== lastWaveKey) {
     lastWaveKey = slot;
@@ -464,7 +466,7 @@ function updateZombieSpawns(hour) {
       if (z) spawned++;
     }
     if (spawned > 0) {
-      const tag = isFinalSiege ? 'FINAL SIEGE' : isWeeklySurge ? `WEEK ${Math.ceil(dayCount / 7)} SURGE` : `NIGHT ${dayCount}`;
+      const tag = isFinalSiege ? 'FINAL SIEGE' : isWeeklySurge ? `WEEK ${Math.ceil(nightNum / 7)} SURGE` : `NIGHT ${nightNum}`;
       logEvent(`${tag}: ${spawned} zombies swarming in from the town edges!`, 'warn');
       reportDirectorEvent('horde_wall', isFinalSiege ? 84 : 56, {
         captionTitle: tag,

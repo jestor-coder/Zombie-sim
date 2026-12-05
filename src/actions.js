@@ -37,16 +37,18 @@ function findBuildingByQuery(placeStr) {
   return null;
 }
 
+// === FIX_V097_5_AXE_CHOP_TREE === (Find nearest choppable tree that actually has a walkable adjacent tile!)
 function findNearestChoppableTree(s) {
+  const cur = worldToTile(s.x, s.z);
   let best = null;
   let bestD = Infinity;
   for (const t of treeSpots) {
     if (t.chopped) continue;
     const d = Math.hypot(t.wx - s.x, t.wz - s.z);
-    if (d < bestD) {
-      bestD = d;
-      best = t;
-    }
+    if (d >= bestD) continue;
+    if (!getAdjacentWalkableTile(t.tx, t.tz, cur.tx, cur.tz, false)) continue;
+    bestD = d;
+    best = t;
   }
   return best;
 }
@@ -306,8 +308,8 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     return { status: 'done' };
   }
 
-  // --- Axe Tree-Chopping Verb (yields +3 wood, makes noise 14!) ---
-  if (verb === 'chop_tree') {
+  // === FIX_V097_5_AXE_CHOP_TREE === (Accept chop_tree & common LLM aliases: chop, chop_wood, cut_tree, cut_wood, fell_tree, harvest_wood!)
+  if (verb === 'chop_tree' || verb === 'chop' || verb === 'chop_wood' || verb === 'cut_tree' || verb === 'cut_wood' || verb === 'fell_tree' || verb === 'harvest_wood') {
     if (!s.weapons || !s.weapons.includes('axe')) {
       return { status: 'invalid', reason: 'You need a Fire Axe (found at Hardware Store, Small Mall, or Red Barn) to chop trees' };
     }
@@ -414,10 +416,16 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     recordMemoryEvent(s, `Dropped ${item}`);
     return { status: 'done' };
   }
-  // === FIX_V096_ANTI_LOOP_AND_OVERUSE === (Prevent drinking/eating above 90% or burning bandages at full HP!)
-  if (verb === 'use') {
-    let item = String(args.item || '').toLowerCase();
-    if (item === 'medkit') item = 'bandage';
+  // === FIX_V097_2_ANTIBIOTICS_CURE & FIX_V096_ANTI_LOOP_AND_OVERUSE === (Accept use / use_item / take_meds / take / take_antibiotics / cure!)
+  if (verb === 'use' || verb === 'use_item' || verb === 'take_meds' || verb === 'take' || verb === 'take_antibiotics' || verb === 'cure') {
+    let item = String(args.item || args.med || args.medicine || args.name || '').toLowerCase().trim();
+    if (verb === 'take_antibiotics' || verb === 'cure' || /antibiot|cure|pill/.test(item) || ((verb === 'take_meds' || item === 'meds' || !item) && s.infected && (s.inventory.antibiotics || 0) > 0)) {
+      item = 'antibiotics';
+    } else if (item === 'medkit' || item === 'bandages' || (verb === 'take_meds' && !item)) {
+      item = 'bandage';
+    } else if (item === 'axe' || item === 'fire axe') {
+      return executeVerbAction(s, { verb: 'chop_tree', args: {} }, worldState, onHeardInterruptFn);
+    }
     const who = args.target ? String(args.target).toLowerCase() : 'self';
     if (item === 'antibiotics') {
       if (cureInfectionWithAntibiotics(s)) {
@@ -586,10 +594,10 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     const dest = pick(b.interiorTiles) || b.centerTile;
     return { status: 'action', action: { type: 'hide', target: { tx: dest.tx, tz: dest.tz, buildingId: b.id } } };
   }
-  // === FIX_V096_SLEEP_KICK === (Intentional sleep clears conversationAwakeTimer so survivor stays asleep!)
-  if (verb === 'sleep') {
-    const bed = findBestAvailableBed(s);
-    if (!bed) return { status: 'invalid', reason: 'No free bed available' };
+  // === FIX_V097_3_INDOOR_BED_SLEEP === (Sleep ONLY in a free indoor bed — auto-paths to nearest house/hotel bed first!)
+  if (verb === 'sleep' || verb === 'rest') {
+    const bed = findBestAvailableBed(s, true);
+    if (!bed) return { status: 'invalid', reason: 'No free indoor bed available' };
     s.conversationAwakeTimer = 0;
     s.aiNeedsThink = false;
     return { status: 'action', action: { type: 'sleep', target: bed } };
@@ -630,17 +638,28 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     const dr = homeBase.doors[0] || homeBase.centerTile;
     return { status: 'action', action: { type: 'secureRoad', target: { fromId: homeBase.id, toId: destB.id, tx: dr.tx, tz: dr.tz, buildingId: homeBase.id, cost: roadCost } } };
   }
+  // === FIX_V097_4_BASE_DEFENSE_AND_REPAIR === (Repair damaged structures OR re-barricade breached doors/windows!)
   if (verb === 'repair') {
-    const dmg = structures.find((st) => st.hp > 0 && st.hp < st.maxHp * 0.9);
-    if (!dmg) return { status: 'invalid', reason: 'No damaged structures to repair' };
-    if (!hasResources(s, { wood: 1 })) return { status: 'invalid', reason: 'Need 1 wood to repair' };
-    return { status: 'action', action: { type: 'repair', target: { structureId: dmg.id, buildingId: homeBase ? homeBase.id : -1 } } };
+    const dmg = structures.find((st) => st.hp > 0 && st.hp < st.maxHp * 0.92);
+    if (dmg) {
+      if (!hasResources(s, { wood: 1 })) return { status: 'invalid', reason: 'Need 1 wood to repair' };
+      return { status: 'action', action: { type: 'repair', target: { structureId: dmg.id, buildingId: homeBase ? homeBase.id : -1 } } };
+    }
+    if (homeBase && hasResources(s, { wood: 1 })) {
+      const dr = homeBase.doors.find((d) => !d.barricade || d.barricade.hp < d.barricade.maxHp);
+      if (dr) return { status: 'action', action: { type: 'barricade', target: { kind: 'door', obj: dr } } };
+      const wn = homeBase.windows.find((w) => !w.barricade || w.barricade.hp < w.barricade.maxHp);
+      if (wn) return { status: 'action', action: { type: 'barricade', target: { kind: 'window', obj: wn } } };
+    }
+    return { status: 'invalid', reason: 'No damaged structures or open base doors/windows to repair' };
   }
   if (verb === 'barricade') {
-    if (!homeBase || !hasResources(s, { wood: 1 })) return { status: 'invalid', reason: 'Need 1 wood to barricade base door' };
+    if (!homeBase || !hasResources(s, { wood: 1 })) return { status: 'invalid', reason: 'Need 1 wood to barricade Maple House' };
     const dr = homeBase.doors.find((d) => !d.barricade || d.barricade.hp < d.barricade.maxHp);
-    if (!dr) return { status: 'invalid', reason: 'All base doors already barricaded' };
-    return { status: 'action', action: { type: 'barricade', target: { kind: 'door', obj: dr } } };
+    if (dr) return { status: 'action', action: { type: 'barricade', target: { kind: 'door', obj: dr } } };
+    const wn = homeBase.windows.find((w) => !w.barricade || w.barricade.hp < w.barricade.maxHp);
+    if (wn) return { status: 'action', action: { type: 'barricade', target: { kind: 'window', obj: wn } } };
+    return { status: 'invalid', reason: 'All Maple House doors and windows are already barricaded' };
   }
   if (verb === 'craft') {
     // No Workbench needed! Craft Wood Armour (2 wood) or Steel Armour (2 steel) directly!

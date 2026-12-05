@@ -23,6 +23,7 @@ function initInfectionState(s) {
   s.witnessedBiteBy = new Set(); // survivor IDs who directly saw a nasty bite/scratch happen
   s.knownInfectedBy = new Set(); // survivor IDs who confirmed infection (via inspect or confession)
   s.checkedCleanBy = new Map();  // inspectorId -> { clearedAtHour } (clears false suspicion unless symptoms later appear!)
+  s.antibioticsHoldGameSec = 0;  // FIX_V097_2_ANTIBIOTICS_CURE: tracks how long infected survivor carried unused antibiotics
 }
 
 function clearWitnessSuspicion(inspector, target, nowGameHours = 0) {
@@ -77,6 +78,7 @@ function cureInfectionWithAntibiotics(s) {
     s.infectionGameSec = 0;
     s.infectionHours = 0;
     s.hasSymptoms = false;
+    s.antibioticsHoldGameSec = 0;
     if (s.witnessedBiteBy) s.witnessedBiteBy.clear();
     if (s.knownInfectedBy) s.knownInfectedBy.clear();
     if (s.rig && s.rig.jellyMat && s.def) {
@@ -131,6 +133,17 @@ function updateInfections(dt, allSurvivors, spawnTurnedZombieFn, onTurnedFn) {
 
     s.infectionGameSec += dt * GAME_SECONDS_PER_REAL_SEC;
     s.infectionHours = s.infectionGameSec / 3600;
+
+    // === FIX_V097_2_ANTIBIOTICS_CURE === (If infected survivor holds antibiotics for >= 1 game hour without AI using them, reflex uses them!)
+    if ((s.inventory?.antibiotics || 0) > 0) {
+      s.antibioticsHoldGameSec = (s.antibioticsHoldGameSec || 0) + dt * GAME_SECONDS_PER_REAL_SEC;
+      if (s.antibioticsHoldGameSec >= 3600) {
+        cureInfectionWithAntibiotics(s);
+        continue;
+      }
+    } else {
+      s.antibioticsHoldGameSec = 0;
+    }
 
     if (!s.hasSymptoms && s.infectionHours >= SYMPTOM_HOURS) {
       s.hasSymptoms = true;

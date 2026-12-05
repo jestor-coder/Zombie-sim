@@ -4,7 +4,7 @@ import {
 } from './config.js';
 import { POLICE_ARMOURY_DOOR, STARTER_BASE_NAME, buildings, farmWaterPumpTile } from './world.js';
 import { MATERIAL_KEYS } from './supplies.js';
-import { ARMOR_TIERS, activeFlares, baseBlueprints, baseCrateTile, baseStash, findPath, getAdjacentWalkableTile, getWatchtowerVisionBonus, hasLineOfSight, hasResources, homeBase, isWalkable, securedRoutes, structures, throwFlare } from './base.js';
+import { ARMOR_TIERS, activeFlares, baseBlueprints, baseCrateTile, baseStash, findPath, getAdjacentWalkableTile, getIndoorAdjacentWalkableTile, getWatchtowerVisionBonus, hasLineOfSight, hasResources, homeBase, isWalkable, securedRoutes, structures, throwFlare } from './base.js';
 import { findBestAvailableBed, findNearestSupply, findNearestZombie, findTeammateNeedingHeal, findZombieAttackingBase, findZombieInsideBuilding, getInventoryCount, isSurvivorInSafeBase, survivorHasSurplusForBase, survivorNeedsFromBaseStash, survivors } from './survivors.js';
 import { getBestAvailableWeapon, getCombatRange, isGunWeapon } from './weapons.js';
 import { dayCount } from './environment.js';
@@ -89,6 +89,56 @@ function getBucketWaitMs(bucket, now) {
     if (capEnd > now) waitMs = Math.max(waitMs, capEnd - now);
   }
   return waitMs;
+}
+
+// === FIX_V097_8_GROQ_429_GEMINI_FALLBACK === (When Groq hits 429, route survivor's next call to Gemini until Groq cools down!)
+function resolveEffectiveAIConfig(survivorName) {
+  const sCfg = getSurvivorAIConfig(survivorName);
+  if (!sCfg.enabled) return sCfg;
+  if (sCfg.provider === 'groq') {
+    const gBucket = getProviderBucket('groq');
+    if (gBucket.pausedUntilMs > Date.now()) {
+      const gemKey = getAISettings().providerKeys?.gemini || '';
+      if (gemKey.length >= 8) {
+        return {
+          ...sCfg,
+          provider: 'gemini',
+          model: 'gemini-flash-lite-latest',
+          apiKey: gemKey,
+          shortLabel: 'GEM*'
+        };
+      }
+    }
+  }
+  return sCfg;
+}
+
+function migratePausedGroqJobsToGemini(failedJob = null) {
+  const gemKey = getAISettings().providerKeys?.gemini || '';
+  if (gemKey.length < 8) return;
+  const gBucket = getProviderBucket('groq');
+  const gemBucket = getProviderBucket('gemini');
+  const toMove = [];
+  if (failedJob && failedJob.kind === 'think' && failedJob.survivor && !failedJob.survivor.dead) {
+    toMove.push(failedJob);
+  }
+  while (gBucket.jobs.length > 0) {
+    const j = gBucket.jobs.shift();
+    if (j && j.survivor && !j.survivor.dead) toMove.push(j);
+  }
+  for (const j of toMove) {
+    if (gemBucket.jobs.some((x) => x.kind === j.kind && x.survivor.id === j.survivor.id)) continue;
+    j.sCfg = {
+      ...j.sCfg,
+      provider: 'gemini',
+      model: 'gemini-flash-lite-latest',
+      apiKey: gemKey,
+      shortLabel: 'GEM*'
+    };
+    if (j.urgent) gemBucket.jobs.unshift(j);
+    else gemBucket.jobs.push(j);
+    appendDebugLog(`429 FALLBACK → ${j.survivor.name} [GEM*:gemini-flash-lite-latest]`, 'Groq cooling — routed to Gemini queue');
+  }
 }
 
 function updateAIStatusHUD() {
@@ -280,7 +330,7 @@ function parseAIJsonReply(rawText) {
 
 function enqueueSurvivorThink(s, worldState, urgent = false, reason = '') {
   if (!s || s.dead || s.extracted) return false;
-  const sCfg = getSurvivorAIConfig(s.name);
+  const sCfg = resolveEffectiveAIConfig(s.name);
   if (!sCfg.enabled) return false;
 
   const bucket = getProviderBucket(sCfg.provider);
@@ -335,7 +385,7 @@ function processAllProviderQueues(worldState) {
 
     const job = bucket.jobs.shift();
     const s = job.survivor;
-    const sCfg = getSurvivorAIConfig(s.name);
+    const sCfg = job.sCfg && job.sCfg.apiKey ? job.sCfg : resolveEffectiveAIConfig(s.name);
     if (!sCfg.enabled) continue;
 
     const cooldownMs = Math.max(6000, (sCfg.cooldownSec || AI_DEFAULT_COOLDOWN_SEC) * 1000);
@@ -389,7 +439,9 @@ function processAllProviderQueues(worldState) {
           }
         })
         .catch((err) => {
-          if (err?.status !== 429) {
+          if (err?.status === 429 && sCfg.provider === 'groq') {
+            migratePausedGroqJobsToGemini(job);
+          } else if (err?.status !== 429) {
             appendDebugLog(`ERR ← ${s.name} [${sCfg.shortLabel}]`, err?.message || 'Network error');
           }
         })
@@ -501,6 +553,24 @@ function choosePureReflexAction(s, worldState = null) {
   if (s.pendingEquipArmorTier > s.armorTier) {
     return { type: 'equip', target: { item: `armor_t${s.pendingEquipArmorTier}`, tier: s.pendingEquipArmorTier } };
   }
+  // === FIX_V097_1_SLEEP_REFLEX === (Night 21:00-05:00 with energy <60, OR energy <15 anytime -> walk to nearest known free bed and sleep until >=70 unless zombie <8m!)
+  if (worldState && s.sleepCooldown <= 0 && !s.sleepingBed && !s.collapsedAsleep) {
+    const h = worldState.hour;
+    const isSleepWindow = h >= 21 || h < 5;
+    const mustSleep = (isSleepWindow && s.energy < 60) || s.energy < 15;
+    if (mustSleep && !findNearestZombie(s.x, s.z, 8, false)) {
+      const bed = findBestAvailableBed(s, true);
+      if (bed) {
+        s.conversationAwakeTimer = 0;
+        return { type: 'sleep', target: bed };
+      }
+    }
+    // === FIX_V097_4_BASE_DEFENSE_AND_REPAIR === (Gather inside Maple House base at dusk 19:00-21:00 if idle outdoors!)
+    if (h >= 19 && h < 21 && homeBase && !isSurvivorInSafeBase(s) && !findNearestZombie(s.x, s.z, 8, false)) {
+      const dest = pick(homeBase.interiorTiles);
+      if (dest) return { type: 'goto', target: { tx: dest.tx, tz: dest.tz, buildingId: homeBase.id, label: homeBase.name } };
+    }
+  }
   // === FIX_1_RESCUE_LZ_PATHING === (If chopper has been landed >= 30 game-minutes and AI hasn't gone to LZ yet, reflex-route them!)
   const chopper = getRescueChopperState();
   if (chopper.state === 'landed' && chopper.landedAtGameSec >= 0 && worldState) {
@@ -604,6 +674,24 @@ function tickAIBrain(_dt, worldState) {
     }
 
     if (s.sleepingBed && !s.aiNeedsThink) continue;
+    if (s.collapsedAsleep) continue;
+
+    // === FIX_V097_1_SLEEP_REFLEX === (Override AI to head to a free known indoor bed at night 21:00-05:00 if energy <60, or anytime energy <15, unless zombie <8m!)
+    const hNow = worldState.hour;
+    const mustSleepNow = ((hNow >= 21 || hNow < 5) && s.energy < 60) || s.energy < 15;
+    if (mustSleepNow && s.sleepCooldown <= 0 && !s.sleepingBed && !(s.action && (s.action.type === 'sleep' || s.action.type === 'shoot'))) {
+      if (!findNearestZombie(s.x, s.z, 8, false)) {
+        const bed = findBestAvailableBed(s, true);
+        if (bed) {
+          clearSurvivorAction(s);
+          s.actionQueue = [];
+          s.conversationAwakeTimer = 0;
+          s.aiNeedsThink = false;
+          assignActionPath(s, { type: 'sleep', target: bed });
+          continue;
+        }
+      }
+    }
 
     if (aiActive && (!s.action || s.aiNeedsThink) && (!s.actionQueue || s.actionQueue.length === 0)) {
       const isUrgent = Boolean(s.aiInterruptedReason);
@@ -925,7 +1013,8 @@ function assignActionPath(s, act) {
       ? { tx: itm.tx, tz: itm.tz }
       : getAdjacentWalkableTile(itm.tx, itm.tz, cur.tx, cur.tz, false);
   } else if (act.type === 'sleep') {
-    goal = getAdjacentWalkableTile(act.target.tx, act.target.tz, cur.tx, cur.tz, false);
+    // === FIX_V097_3_INDOOR_BED_SLEEP === (Strictly route to an INDOOR tile inside the bed's building!)
+    goal = getIndoorAdjacentWalkableTile(act.target.tx, act.target.tz, act.target.buildingId, cur.tx, cur.tz);
   } else if (act.type === 'break_in') {
     goal = getAdjacentWalkableTile(act.target.tx, act.target.tz, cur.tx, cur.tz, false);
   } else if (act.type === 'barricade') {

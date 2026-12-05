@@ -1,6 +1,6 @@
 import { clamp, tileToWorld, worldToTile } from './config.js';
 import { DISTRICTS, buildingGrid, buildings, getDistrictAtTile, treeSpots } from './world.js';
-import { ARMOR_TIERS, baseBlueprints, baseStash, hasLineOfSight, hasResources, homeBase, structures } from './base.js';
+import { ARMOR_TIERS, baseBlueprints, baseStash, getBaseRepairTargets, hasLineOfSight, hasResources, homeBase, structures } from './base.js';
 import { getInventoryCount, survivors } from './survivors.js';
 import { getEquippedWeapon } from './weapons.js';
 import { compassDirection, getHeardNoisesFor } from './noise.js';
@@ -18,7 +18,7 @@ function formatCarriedItems(s) {
 }
 
 
-// === FIX_7_AXE_AND_CHOP_TREE ===
+// === FIX_V097_5_AXE_CHOP_TREE === (Always show exact chop_tree command & nearest tree distance when holding Fire Axe!)
 function buildAxeAndTreeLine(s) {
   const hasAxe = Boolean(s.weapons && s.weapons.includes('axe'));
   let nearestTreeDist = Infinity;
@@ -28,9 +28,8 @@ function buildAxeAndTreeLine(s) {
     if (d < nearestTreeDist) nearestTreeDist = d;
   }
   if (hasAxe) {
-    return nearestTreeDist <= 10
-      ? `CHOP_TREE AVAILABLE NOW: you hold Fire Axe and a tree is ${Math.round(nearestTreeDist)}m away — use chop_tree (+3 wood)!`
-      : `AXE READY: you hold Fire Axe (nearest tree ${Number.isFinite(nearestTreeDist) ? Math.round(nearestTreeDist) + 'm' : 'far'} away — move outdoors and use chop_tree for +3 wood).`;
+    const distTxt = Number.isFinite(nearestTreeDist) ? `${Math.round(nearestTreeDist)}m` : 'nearby';
+    return `chop_tree available (nearest tree ${distTxt}) — send action {"verb":"chop_tree","args":{}} to chop it for +3 wood!`;
   }
   const kp = s.memory?.knownPlaces || {};
   const axePlaces = ['Hardware Store', 'Small Mall', 'Red Barn'].filter((n) => kp[n]);
@@ -88,14 +87,15 @@ function buildPriorityWeightsLine(s, worldState, visZ, closestZ, closestZD, chop
     pressures.push({ w: 98, text: `CRITICAL (98): ${closestZ.zType} zombie ${Math.round(closestZD)}m away — fight or flee!` });
   }
 
-  // 3. Critical Infection (< 8h left)
+  // === FIX_V097_2_ANTIBIOTICS_CURE === (Always warn loudly if infected and holding unused antibiotics!)
   if (s.infected) {
     const remH = Math.max(0, 24 - (s.infectionHours || 0));
-    const infW = remH < 6 ? 97 : remH < 12 ? 86 : 70;
-    const abNote = (s.inventory.antibiotics || 0) > 0
-      ? 'use("antibiotics") NOW!'
-      : 'find antibiotics at St. Jude Hospital!';
-    pressures.push({ w: infW, text: `${infW >= 90 ? 'CRITICAL' : 'HIGH'} (${infW}): INFECTED (${remH.toFixed(0)}h until turning) — ${abNote}` });
+    if ((s.inventory.antibiotics || 0) > 0) {
+      pressures.push({ w: 99, text: `CRITICAL (99): YOU ARE INFECTED — antibiotics in bag NOT used yet! Call use("antibiotics") NOW!` });
+    } else {
+      const infW = remH < 6 ? 97 : remH < 12 ? 86 : 72;
+      pressures.push({ w: infW, text: `${infW >= 90 ? 'CRITICAL' : 'HIGH'} (${infW}): INFECTED (${remH.toFixed(0)}h until turning) — find antibiotics at St. Jude Hospital!` });
+    }
   }
 
   // 4. Dehydration (with explicit HP-drain cause-and-effect!)
@@ -145,6 +145,24 @@ function buildPriorityWeightsLine(s, worldState, visZ, closestZ, closestZD, chop
     }
   }
 
+  // === FIX_V097_4_BASE_DEFENSE_AND_REPAIR === (Day 1 16:00 barricade push, post-breach REPAIR priority, and dusk gather at base!)
+  const repairList = getBaseRepairTargets();
+  if (repairList.length > 0) {
+    const rep = repairList[0];
+    pressures.push({ w: 85, text: `HIGH (85): REPAIR ${rep.name} (base breached/damaged — use ${rep.action}!)` });
+  }
+  if (homeBase && dayCount === 1 && hour >= 16 && hour < 21) {
+    const openDoorOrWin = homeBase.doors.some((d) => !d.barricade) || homeBase.windows.some((w) => !w.barricade);
+    if (openDoorOrWin) {
+      pressures.push({ w: 84, text: `HIGH (84): Before dusk: barricade Maple House doors/windows (use barricade / build wall)!` });
+    }
+  }
+  const curT = worldToTile(s.x, s.z);
+  const inHomeBase = Boolean(homeBase && buildingGrid[curT.tz][curT.tx] === homeBase.id);
+  if (homeBase && !inHomeBase && (hour >= 18.0 || hour < 5.0)) {
+    pressures.push({ w: 83, text: `HIGH (83): Dusk/Night — gather inside Maple House base and prepare to sleep!` });
+  }
+
   // 8. Base Defense / Gear / Exploration baseline (rises to 75 during Final 5 Days!)
   const prepW = daysLeft <= 4 ? 75 : 42;
   pressures.push({
@@ -184,7 +202,9 @@ function buildObservationReport(s, worldState) {
 
   const injuries = s.health < 35 ? 'critical wounds' : s.health < 70 ? 'wounded' : 'none';
   const infectLine = s.infected
-    ? `YES (${s.infectionHours.toFixed(1)}h since bite! Turns at 24h without antibiotics!)`
+    ? ((s.inventory.antibiotics || 0) > 0
+      ? `YES (${s.infectionHours.toFixed(1)}h) — YOU ARE INFECTED — antibiotics in bag NOT used yet!`
+      : `YES (${s.infectionHours.toFixed(1)}h since bite! Turns at 24h without antibiotics!)`)
     : 'no';
   const wDef = getEquippedWeapon(s);
   const ammoStr = `pistol:${s.ammoByType?.pistol || 0}, shotgun:${s.ammoByType?.shotgun || 0}, rifle:${s.ammoByType?.rifle || 0}`;
