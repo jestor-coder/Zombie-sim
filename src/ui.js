@@ -18,7 +18,6 @@ muteBtnEl.addEventListener('click', () => {
 
 // === FULLSCREEN_TOGGLE === (Enters & exits true browser fullscreen on phone & desktop!)
 const fsBtnEl = document.getElementById('fs-btn');
-const storyFsBtnEl = document.getElementById('story-fs-btn');
 
 function isFullscreenActive() {
   return Boolean(document.fullscreenElement || document.webkitFullscreenElement);
@@ -27,7 +26,6 @@ function isFullscreenActive() {
 function syncFullscreenButtons() {
   const active = isFullscreenActive();
   if (fsBtnEl) fsBtnEl.textContent = active ? '✕ FS' : '⛶';
-  if (storyFsBtnEl) storyFsBtnEl.textContent = active ? '✕ FS' : '⛶';
 }
 
 function toggleFullscreen() {
@@ -46,7 +44,6 @@ function toggleFullscreen() {
 }
 
 if (fsBtnEl) fsBtnEl.addEventListener('click', toggleFullscreen);
-if (storyFsBtnEl) storyFsBtnEl.addEventListener('click', toggleFullscreen);
 document.addEventListener('fullscreenchange', syncFullscreenButtons);
 document.addEventListener('webkitfullscreenchange', syncFullscreenButtons);
 
@@ -216,52 +213,6 @@ function saveAISettings(next) {
     window.localStorage.setItem(AI_STORAGE_KEY, JSON.stringify(cachedAISettings));
   } catch { /* ignore private browsing quota errors */ }
   
-async function fetchLiveModelsForProvider(prov, apiKey) {
-  if (prov === 'gemini') {
-    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
-      headers: { 'x-goog-api-key': apiKey }
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    return (data.models || [])
-      .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
-      .map((m) => String(m.name || '').replace(/^models\//, ''))
-      .filter(Boolean);
-  }
-  const pMeta = AI_PROVIDERS[prov];
-  const baseEndpoint = pMeta?.endpoint || 'https://api.openai.com/v1/chat/completions';
-  const modelsUrl = baseEndpoint.replace(/\/chat\/completions$/, '/models');
-  const res = await fetch(modelsUrl, {
-    headers: { Authorization: `Bearer ${apiKey}` }
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const data = await res.json();
-  return (data.data || []).map((m) => m.id).filter(Boolean);
-}
-
-if (aiListModelsBtnEl) {
-  aiListModelsBtnEl.addEventListener('click', async () => {
-    const prov = aiProviderEl ? aiProviderEl.value : 'gemini';
-    const apiKey = (aiKeyInputEl ? aiKeyInputEl.value : '').trim();
-    if (apiKey.length < 8) {
-      if (aiTestMsgEl) aiTestMsgEl.textContent = `Paste a ${AI_PROVIDERS[prov].label} key first.`;
-      return;
-    }
-    if (aiTestMsgEl) aiTestMsgEl.textContent = `Fetching live ${AI_PROVIDERS[prov].short} models...`;
-    try {
-      const ids = await fetchLiveModelsForProvider(prov, apiKey);
-      const preview = ids.slice(0, 10).join(', ');
-      if (aiTestMsgEl) {
-        aiTestMsgEl.textContent = ids.length
-          ? `${AI_PROVIDERS[prov].short} (${ids.length}): ${preview}${ids.length > 10 ? ' ...' : ''}`
-          : `${AI_PROVIDERS[prov].short}: 0 models returned.`;
-      }
-      playSound('loot');
-    } catch (err) {
-      if (aiTestMsgEl) aiTestMsgEl.textContent = `List failed (${err.message || 'network'}).`;
-    }
-  });
-}
 
 syncAIKeyUI();
 }
@@ -275,7 +226,6 @@ function clearAISettings() {
 }
 
 const aiKeyBtnEl = document.getElementById('ai-key-btn');
-const storyAiBtnEl = document.getElementById('story-ai-btn');
 const aiBackdropEl = document.getElementById('ai-modal-backdrop');
 const aiCloseXEl = document.getElementById('ai-close-x');
 const aiStatusPillEl = document.getElementById('ai-status-pill');
@@ -313,10 +263,6 @@ function syncAIKeyUI() {
   if (aiKeyBtnEl) {
     aiKeyBtnEl.textContent = liveActive ? '🔑 AI:ON' : '🔑 AI';
     aiKeyBtnEl.classList.toggle('ai-on', liveActive);
-  }
-  if (storyAiBtnEl) {
-    storyAiBtnEl.textContent = liveActive ? '🔑 AI:ON' : '🔑 AI';
-    storyAiBtnEl.classList.toggle('ai-on', liveActive);
   }
   if (aiStatusPillEl) {
     const activeProviders = Object.keys(AI_PROVIDERS).filter((p) => (cfg.providerKeys?.[p] || '').length >= 8);
@@ -358,6 +304,8 @@ function openAIModal() {
   }
   renderSavedKeyBadges();
   syncAIKeyUI();
+  if (controlsDrawerEl) controlsDrawerEl.classList.remove('open');
+  if (menuToggleBtnEl) menuToggleBtnEl.textContent = '☰';
   if (aiBackdropEl) aiBackdropEl.classList.add('open');
 }
 
@@ -366,7 +314,6 @@ function closeAIModal() {
 }
 
 if (aiKeyBtnEl) aiKeyBtnEl.addEventListener('click', openAIModal);
-if (storyAiBtnEl) storyAiBtnEl.addEventListener('click', openAIModal);
 if (aiCloseXEl) aiCloseXEl.addEventListener('click', closeAIModal);
 if (aiBackdropEl) {
   aiBackdropEl.addEventListener('click', (e) => {
@@ -523,7 +470,75 @@ if (aiTestBtnEl) {
   });
 }
 
+
+async function fetchLiveModelsForProvider(prov, apiKey) {
+  if (prov === 'gemini') {
+    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
+      headers: { 'x-goog-api-key': apiKey }
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    return (data.models || [])
+      .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+      .map((m) => String(m.name || '').replace(/^models\//, ''))
+      .filter(Boolean);
+  }
+  const pMeta = AI_PROVIDERS[prov];
+  const baseEndpoint = pMeta?.endpoint || 'https://api.openai.com/v1/chat/completions';
+  const modelsUrl = baseEndpoint.replace(/\/chat\/completions$/, '/models');
+  const res = await fetch(modelsUrl, {
+    headers: { Authorization: `Bearer ${apiKey}` }
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  return (data.data || []).map((m) => m.id).filter(Boolean);
+}
+
+if (aiListModelsBtnEl) {
+  aiListModelsBtnEl.addEventListener('click', async () => {
+    const prov = aiProviderEl ? aiProviderEl.value : 'gemini';
+    const apiKey = (aiKeyInputEl ? aiKeyInputEl.value : '').trim();
+    if (apiKey.length < 8) {
+      if (aiTestMsgEl) aiTestMsgEl.textContent = `Paste a ${AI_PROVIDERS[prov].label} key first.`;
+      return;
+    }
+    if (aiTestMsgEl) aiTestMsgEl.textContent = `Fetching live ${AI_PROVIDERS[prov].short} models...`;
+    try {
+      const ids = await fetchLiveModelsForProvider(prov, apiKey);
+      const preview = ids.slice(0, 10).join(', ');
+      if (aiTestMsgEl) {
+        aiTestMsgEl.textContent = ids.length
+          ? `${AI_PROVIDERS[prov].short} (${ids.length}): ${preview}${ids.length > 10 ? ' ...' : ''}`
+          : `${AI_PROVIDERS[prov].short}: 0 models returned.`;
+      }
+      playSound('loot');
+    } catch (err) {
+      if (aiTestMsgEl) aiTestMsgEl.textContent = `List failed (${err.message || 'network'}).`;
+    }
+  });
+}
+
 syncAIKeyUI();
+
+// === CLEAN_HAMBURGER_MENU === (All secondary buttons tucked behind a single ☰ toggle!)
+const menuToggleBtnEl = document.getElementById('menu-toggle-btn');
+const controlsDrawerEl = document.getElementById('controls-drawer');
+if (menuToggleBtnEl && controlsDrawerEl) {
+  menuToggleBtnEl.addEventListener('click', (e) => {
+    e.stopPropagation();
+    ensureAudio();
+    const isOpen = controlsDrawerEl.classList.toggle('open');
+    menuToggleBtnEl.textContent = isOpen ? '✕' : '☰';
+  });
+  document.addEventListener('pointerdown', (e) => {
+    if (!controlsDrawerEl.classList.contains('open')) return;
+    if (!controlsDrawerEl.contains(e.target) && e.target !== menuToggleBtnEl) {
+      controlsDrawerEl.classList.remove('open');
+      menuToggleBtnEl.textContent = '☰';
+    }
+  });
+}
+
 syncFullscreenButtons();
 
 export { clockTextEl, countsPillEl, formatTimestamp, getAISettings, getSurvivorAIConfig, hasAnySavedAIKey, logEvent, phaseDotEl };

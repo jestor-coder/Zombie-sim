@@ -1,19 +1,38 @@
 import * as THREE from 'three';
 import { pick, randInt, rng, tileToWorld } from './config.js';
-import { playSound, scene } from './engine.js';
+import { playSound } from './engine.js';
 import { worldGroup } from './world.js';
 import { spawnSupplyDropAt } from './supplies.js';
+import { clearSurvivorAction, interruptSurvivorAI } from './ai.js';
 import { spawnStrangerSurvivor, survivors } from './survivors.js';
 import { spawnZombieAtWorld } from './zombies.js';
 import { logEvent } from './ui.js';
 import { reportDirectorEvent } from './cinematics.js';
-import { recordMemoryEvent } from './memory.js';
+import { recordKnownPlace, recordMemoryEvent } from './memory.js';
 import { emitNoise } from './noise.js';
+import { RUN_LENGTH_DAYS } from './overlay.js';
 
-// === RANDOM_WORLD_EVENTS === (One random event every 2-4 days to shake things up!)
+// === RANDOM_WORLD_EVENTS + DAY_30_RESCUE_HELICOPTER ===
 let nextEventDay = randInt(2, 4);
 let activeEventSummary = '';
 const airdropBeacons = [];
+
+const RESCUE_LZ_TILE = { tx: 96, tz: 103, label: 'Downtown Park LZ' };
+const rescueChopper = {
+  state: 'waiting', // 'waiting' | 'descending' | 'landed' | 'departing' | 'departed'
+  group: null,
+  mainRotor: null,
+  tailRotor: null,
+  beaconMesh: null,
+  pos: tileToWorld(RESCUE_LZ_TILE.tx, RESCUE_LZ_TILE.tz),
+  alt: 36,
+  departTimer: 0,
+  boardedNames: []
+};
+
+function getRescueChopperState() {
+  return rescueChopper;
+}
 
 function getActiveEventSummary() {
   return activeEventSummary;
@@ -22,8 +41,102 @@ function getActiveEventSummary() {
 function broadcastEventToAllSurvivors(summary) {
   activeEventSummary = summary;
   for (const s of survivors) {
-    if (!s.dead) recordMemoryEvent(s, `WORLD EVENT: ${summary}`);
+    if (!s.dead && !s.extracted) recordMemoryEvent(s, `WORLD EVENT: ${summary}`);
   }
+}
+
+function buildRescueChopperMesh() {
+  const g = new THREE.Group();
+  const hullMat = new THREE.MeshStandardMaterial({ color: 0x3b5239, roughness: 0.52, metalness: 0.35 });
+  const accentMat = new THREE.MeshStandardMaterial({ color: 0xf4b942, roughness: 0.4 });
+  const glassMat = new THREE.MeshStandardMaterial({ color: 0x7ac7f0, roughness: 0.18, metalness: 0.2 });
+  const darkMat = new THREE.MeshLambertMaterial({ color: 0x1d2229 });
+
+  const body = new THREE.Mesh(new THREE.BoxGeometry(2.1, 1.45, 4.4), hullMat);
+  body.position.y = 1.35;
+  const nose = new THREE.Mesh(new THREE.BoxGeometry(1.75, 1.05, 1.15), glassMat);
+  nose.position.set(0, 1.25, 2.45);
+  const stripe = new THREE.Mesh(new THREE.BoxGeometry(2.18, 0.24, 4.46), accentMat);
+  stripe.position.y = 1.2;
+  const tailBoom = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.52, 3.6), hullMat);
+  tailBoom.position.set(0, 1.55, -3.6);
+  const tailFin = new THREE.Mesh(new THREE.BoxGeometry(0.18, 1.35, 0.85), accentMat);
+  tailFin.position.set(0, 2.05, -5.2);
+
+  // Skids
+  for (const sx of [-0.92, 0.92]) {
+    const skid = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.12, 3.6), darkMat);
+    skid.position.set(sx, 0.16, 0.2);
+    const strutA = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.65, 0.1), darkMat);
+    strutA.position.set(sx * 0.82, 0.48, 1.1);
+    const strutB = strutA.clone();
+    strutB.position.z = -0.8;
+    g.add(skid, strutA, strutB);
+  }
+
+  // Spinning Main Rotor
+  const mainRotor = new THREE.Group();
+  mainRotor.position.set(0, 2.38, 0.1);
+  const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.14, 0.52, 8), darkMat);
+  mast.position.y = -0.18;
+  const b1 = new THREE.Mesh(new THREE.BoxGeometry(7.2, 0.06, 0.28), darkMat);
+  const b2 = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.06, 7.2), darkMat);
+  mainRotor.add(mast, b1, b2);
+
+  // Tail Rotor
+  const tailRotor = new THREE.Group();
+  tailRotor.position.set(0.22, 2.05, -5.25);
+  const tb = new THREE.Mesh(new THREE.BoxGeometry(0.06, 1.35, 0.14), darkMat);
+  tailRotor.add(tb);
+
+  // Glowing green landing beacon on the ground
+  const lzRing = new THREE.Mesh(
+    new THREE.RingGeometry(3.4, 4.1, 24),
+    new THREE.MeshBasicMaterial({ color: 0x52f29c, side: THREE.DoubleSide, transparent: true, opacity: 0.72, depthWrite: false })
+  );
+  lzRing.rotation.x = -Math.PI / 2;
+  lzRing.position.set(rescueChopper.pos.x, 0.12, rescueChopper.pos.z);
+  worldGroup.add(lzRing);
+
+  const beaconMesh = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.22, 0.55, 11, 10, 1, true),
+    new THREE.MeshBasicMaterial({ color: 0x52f29c, transparent: true, opacity: 0.26, side: THREE.DoubleSide, depthWrite: false })
+  );
+  beaconMesh.position.set(rescueChopper.pos.x, 5.5, rescueChopper.pos.z);
+  worldGroup.add(beaconMesh);
+
+  g.add(body, nose, stripe, tailBoom, tailFin, mainRotor, tailRotor);
+  g.position.set(rescueChopper.pos.x, rescueChopper.alt, rescueChopper.pos.z);
+  worldGroup.add(g);
+
+  rescueChopper.group = g;
+  rescueChopper.mainRotor = mainRotor;
+  rescueChopper.tailRotor = tailRotor;
+  rescueChopper.beaconMesh = beaconMesh;
+}
+
+function triggerRescueHelicopterArrival() {
+  if (rescueChopper.state !== 'waiting') return;
+  rescueChopper.state = 'descending';
+  rescueChopper.alt = 32;
+  buildRescueChopperMesh();
+
+  const msg = `RESCUE HELICOPTER ARRIVING at ${RESCUE_LZ_TILE.label} (tile ${RESCUE_LZ_TILE.tx},${RESCUE_LZ_TILE.tz})! Reach the LZ before 18:00 to escape!`;
+  broadcastEventToAllSurvivors(msg);
+  for (const s of survivors) {
+    if (!s.dead && !s.extracted) {
+      recordKnownPlace(s, 'Rescue Helicopter', `${RESCUE_LZ_TILE.label} (tile ${RESCUE_LZ_TILE.tx},${RESCUE_LZ_TILE.tz}) — BOARD BEFORE 18:00 TO ESCAPE!`);
+      interruptSurvivorAI(s, 'RESCUE HELICOPTER landed at Downtown Park LZ!', { keepPath: false });
+    }
+  }
+  emitNoise(rescueChopper.pos.x, rescueChopper.pos.z, 'airdrop', 65, 'rescue helicopter rotors');
+  playSound('flare');
+  logEvent(`🚁 ${msg}`, 'flare');
+  reportDirectorEvent('build_done', 98, {
+    targetPos: rescueChopper.pos,
+    captionTitle: '🚁 RESCUE HELICOPTER',
+    captionSub: 'Landing at Downtown Park LZ — reach it before 18:00!'
+  });
 }
 
 function triggerSupplyAirdrop() {
@@ -36,7 +149,6 @@ function triggerSupplyAirdrop() {
   const spot = pick(dropSpots);
   const pos = tileToWorld(spot.tx, spot.tz);
 
-  // Visible military airdrop crate + glowing orange smoke flare beacon
   const g = new THREE.Group();
   g.position.set(pos.x, 0.06, pos.z);
   const crate = new THREE.Mesh(
@@ -58,15 +170,14 @@ function triggerSupplyAirdrop() {
   worldGroup.add(g);
   airdropBeacons.push({ group: g, life: 95 });
 
-  // Spawn rich loot around the airdrop!
-  spawnSupplyDropAt(spot.tx, spot.tz, 'food', 'Supply Airdrop');
+  spawnSupplyDropAt(spot.tx, spot.tz, 'steel', 'Supply Airdrop');
   spawnSupplyDropAt(spot.tx + 1, spot.tz, 'antibiotics', 'Supply Airdrop');
   spawnSupplyDropAt(spot.tx - 1, spot.tz, 'ammo_rifle', 'Supply Airdrop');
   spawnSupplyDropAt(spot.tx, spot.tz + 1, rng() < 0.5 ? 'shotgun' : 'rifle', 'Supply Airdrop');
 
   emitNoise(pos.x, pos.z, 'airdrop', 55, `loud supply airdrop at ${spot.label}`);
   playSound('flare');
-  const msg = `Supply Airdrop landed at ${spot.label} (tile ${spot.tx},${spot.tz}) — loud crash attracting zombies!`;
+  const msg = `Supply Airdrop landed at ${spot.label} (tile ${spot.tx},${spot.tz}) — Steel, Antibiotics & weapons inside (loud)!`;
   broadcastEventToAllSurvivors(msg);
   logEvent(`EVENT: ${msg}`, 'flare');
   reportDirectorEvent('build_done', 86, { targetPos: pos, captionTitle: 'SUPPLY AIRDROP', captionSub: `Crate landed at ${spot.label} — loud!` });
@@ -74,9 +185,10 @@ function triggerSupplyAirdrop() {
 
 function triggerRadioMessage() {
   const hints = [
-    'Emergency Radio: "St. Jude Hospital NW lab still holds ANTIBIOTICS — the only cure for bites!"',
-    'Military Radio: "Fort Echo Army Base in the far NE has rifles, shotguns & military armour — heavy soldier horde!"',
-    'Police Dispatch: "Precinct armoury near Maple Suburb still sealed — pistols & vests inside."'
+    'Emergency Radio: "St. Jude Hospital in the northwest still holds ANTIBIOTICS — the only cure for zombie bites."',
+    'Military Radio: "Fort Echo Army Base far northeast holds STEEL plates, rifles, shotguns & military armour — heavy soldier horde!"',
+    'Police Dispatch: "Police Precinct northeast of Maple Suburb has pistols, vests & steel inside a locked armoury."',
+    'Town Broadcast: "Hardware Store & Town Mall downtown have Fire Axes for chopping trees and Concrete Bags for heavy walls."'
   ];
   const msg = pick(hints);
   broadcastEventToAllSurvivors(msg);
@@ -91,11 +203,11 @@ function triggerStrangerArrives() {
     triggerRadioMessage();
     return;
   }
-  const msg = `A stranger named ${stranger.name} arrived near Maple Suburb asking to join the group!`;
+  const msg = `A stranger named ${stranger.name} arrived near Maple Suburb!`;
   broadcastEventToAllSurvivors(msg);
   logEvent(`EVENT: ${msg}`, 'loot');
   playSound('upgrade');
-  reportDirectorEvent('social_chat', 84, { subject: stranger, captionTitle: 'STRANGER ARRIVES', captionSub: `${stranger.name} enters town asking to join!` });
+  reportDirectorEvent('social_chat', 84, { subject: stranger, captionTitle: 'STRANGER ARRIVES', captionSub: `${stranger.name} enters Maple Suburb!` });
 }
 
 function triggerHordeMigration() {
@@ -117,6 +229,10 @@ function triggerHordeMigration() {
 }
 
 function checkRandomDayEvent(dayNum) {
+  if (dayNum === RUN_LENGTH_DAYS) {
+    triggerRescueHelicopterArrival();
+    return;
+  }
   if (dayNum < nextEventDay) return;
   nextEventDay = dayNum + randInt(2, 4);
   const roll = randInt(0, 3);
@@ -126,7 +242,7 @@ function checkRandomDayEvent(dayNum) {
   else triggerHordeMigration();
 }
 
-function updateEvents(dt) {
+function updateEvents(dt, dayNum = 1, hour = 8) {
   for (let i = airdropBeacons.length - 1; i >= 0; i--) {
     airdropBeacons[i].life -= dt;
     if (airdropBeacons[i].life <= 0) {
@@ -134,6 +250,60 @@ function updateEvents(dt) {
       airdropBeacons.splice(i, 1);
     }
   }
+
+  // Trigger Rescue Helicopter automatically if starting directly on Day 30 (e.g. ?day=30)
+  if (dayNum >= RUN_LENGTH_DAYS && hour >= 6 && rescueChopper.state === 'waiting') {
+    triggerRescueHelicopterArrival();
+  }
+
+  if (rescueChopper.group) {
+    if (rescueChopper.mainRotor) rescueChopper.mainRotor.rotation.y += dt * 18;
+    if (rescueChopper.tailRotor) rescueChopper.tailRotor.rotation.x += dt * 24;
+
+    if (rescueChopper.state === 'descending') {
+      rescueChopper.alt = Math.max(0.08, rescueChopper.alt - dt * 5.2);
+      rescueChopper.group.position.y = rescueChopper.alt;
+      if (rescueChopper.alt <= 0.1) {
+        rescueChopper.state = 'landed';
+        logEvent('🚁 Rescue Helicopter has TOUCHED DOWN at Downtown Park LZ! Boarding now!', 'flare');
+      }
+    } else if (rescueChopper.state === 'landed') {
+      // Check if any alive un-extracted survivor reaches the chopper LZ!
+      for (const s of survivors) {
+        if (s.dead || s.extracted) continue;
+        const d = Math.hypot(s.x - rescueChopper.pos.x, s.z - rescueChopper.pos.z);
+        if (d <= 5.0) {
+          s.extracted = true;
+          clearSurvivorAction(s);
+          if (s.rig?.root) s.rig.root.visible = false;
+          rescueChopper.boardedNames.push(s.name);
+          logEvent(`🚁 ${s.name} BOARDED THE RESCUE HELICOPTER!`, 'build');
+          playSound('upgrade');
+          reportDirectorEvent('build_done', 99, {
+            targetPos: rescueChopper.pos,
+            captionTitle: `🚁 ${s.name} ESCAPED!`,
+            captionSub: `${rescueChopper.boardedNames.length} survivor(s) aboard the Rescue Chopper!`
+          });
+        }
+      }
+
+      const aliveRemaining = survivors.filter((s) => !s.dead && !s.extracted);
+      if (aliveRemaining.length === 0 || hour >= 18.0 || dayNum > RUN_LENGTH_DAYS) {
+        rescueChopper.state = 'departing';
+        rescueChopper.departTimer = 3.2;
+        if (rescueChopper.beaconMesh) rescueChopper.beaconMesh.visible = false;
+        logEvent(`🚁 Rescue Helicopter LIFTING OFF with ${rescueChopper.boardedNames.length} survivor(s)!`, 'flare');
+        playSound('flare');
+      }
+    } else if (rescueChopper.state === 'departing') {
+      rescueChopper.alt += dt * 7.5;
+      rescueChopper.group.position.y = rescueChopper.alt;
+      rescueChopper.departTimer -= dt;
+      if (rescueChopper.departTimer <= 0) {
+        rescueChopper.state = 'departed';
+      }
+    }
+  }
 }
 
-export { checkRandomDayEvent, getActiveEventSummary, updateEvents };
+export { RESCUE_LZ_TILE, checkRandomDayEvent, getActiveEventSummary, getRescueChopperState, updateEvents };

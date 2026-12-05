@@ -13,16 +13,24 @@ function isEpisodeEnded() {
 
 function showEpisodeDawnCard(dayNum, aliveCount, showDayCardFn) {
   const quote = getLatestDiaryQuote();
-  const sub = `SURVIVORS LEFT: ${aliveCount} · DAY ${dayNum} OF ${RUN_LENGTH_DAYS}`;
+  const daysLeft = Math.max(0, RUN_LENGTH_DAYS - dayNum);
+  const siegeNote = dayNum === RUN_LENGTH_DAYS
+    ? ' · 🚁 RESCUE CHOPPER ARRIVING!'
+    : daysLeft <= 4
+      ? ` · FINAL SIEGE (${daysLeft}d LEFT)`
+      : '';
+  const sub = `SURVIVORS LEFT: ${aliveCount} · DAY ${dayNum} OF ${RUN_LENGTH_DAYS}${siegeNote}`;
   if (showDayCardFn) {
     showDayCardFn(`DAY ${dayNum}`, sub, quote);
   }
 }
 
-function checkEpisodeEnd(dayNum, allSurvivors, totalKills) {
+function checkEpisodeEnd(dayNum, allSurvivors, totalKills, chopperDeparted = false) {
   if (episodeEnded) return true;
   const alive = allSurvivors.filter((s) => !s.dead);
-  const reachedEnd = dayNum > RUN_LENGTH_DAYS || alive.length === 0;
+  const extracted = allSurvivors.filter((s) => s.extracted);
+  const leftBehind = allSurvivors.filter((s) => !s.dead && !s.extracted);
+  const reachedEnd = chopperDeparted || dayNum > RUN_LENGTH_DAYS || alive.length === 0;
   if (!reachedEnd) return false;
 
   episodeEnded = true;
@@ -34,15 +42,21 @@ function checkEpisodeEnd(dayNum, allSurvivors, totalKills) {
   const restartBtn = document.getElementById('end-restart-btn');
 
   if (titleEl) {
-    titleEl.textContent = alive.length > 0
-      ? `EPISODE COMPLETE — DAY ${RUN_LENGTH_DAYS} SURVIVED!`
-      : `ALL SURVIVORS LOST — DAY ${dayNum}`;
+    if (extracted.length > 0) {
+      titleEl.textContent = `🚁 EXTRACTION COMPLETE — ${extracted.length} ESCAPED!`;
+    } else if (alive.length > 0) {
+      titleEl.textContent = `DAY ${RUN_LENGTH_DAYS} ENDED — CHOPPER DEPARTED`;
+    } else {
+      titleEl.textContent = `ALL SURVIVORS LOST — DAY ${dayNum}`;
+    }
   }
   if (statsEl) {
-    const names = alive.length ? alive.map((s) => s.name).join(', ') : 'None';
+    const extNames = extracted.length ? extracted.map((s) => s.name).join(', ') : 'None';
+    const leftNames = leftBehind.length ? leftBehind.map((s) => s.name).join(', ') : 'None';
     statsEl.innerHTML =
-      `<div><b>Survived:</b> ${names} (${alive.length}/${allSurvivors.length})</div>` +
-      `<div><b>Days Lived:</b> ${Math.min(dayNum, RUN_LENGTH_DAYS)} / ${RUN_LENGTH_DAYS}</div>` +
+      `<div><b>🚁 Escaped on Helicopter:</b> ${extNames} (${extracted.length}/${allSurvivors.length})</div>` +
+      (leftBehind.length ? `<div><b>Left Behind Alive:</b> ${leftNames}</div>` : '') +
+      `<div><b>Days Reached:</b> ${Math.min(dayNum, RUN_LENGTH_DAYS)} / ${RUN_LENGTH_DAYS}</div>` +
       `<div><b>Zombies Eliminated:</b> ${totalKills}</div>`;
   }
   const diaries = getAllDiaries();

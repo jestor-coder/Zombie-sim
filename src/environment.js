@@ -6,8 +6,8 @@ import { getAmmoForWeapon, getEquippedWeapon } from './weapons.js';
 import { baseStash, homeBase } from './base.js';
 import { damp, getInventoryCount, survivors } from './survivors.js';
 import { zombies } from './zombies.js';
-import { clockTextEl, countsPillEl, getSurvivorAIConfig, logEvent, phaseDotEl } from './ui.js';
-import { reportDirectorEvent, resolveCameraObstruction, showDayTitleCard, storyMode } from './cinematics.js';
+import { clockTextEl, countsPillEl, logEvent, phaseDotEl } from './ui.js';
+import { formatSurvivorTag, reportDirectorEvent, resolveCameraObstruction, showDayTitleCard, storyMode } from './cinematics.js';
 
 // === DAY/NIGHT ===
 const hemiLight = new THREE.HemisphereLight(0xbbe0ff, 0x3b4a33, 0.75);
@@ -159,13 +159,12 @@ const spFerEl = document.getElementById('sp-fer');
 const spGearEl = document.getElementById('sp-gear');
 const spBagEl = document.getElementById('sp-bag');
 const spMatsEl = document.getElementById('sp-mats');
+const spThoughtEl = document.getElementById('sp-thought');
 
 function refreshStatsPanelFor(s) {
   if (!s) return;
-  const actName = s.dead ? 'DECEASED' : (s.action ? s.action.type.toUpperCase() : 'SCOUT');
-  const sAi = getSurvivorAIConfig(s.name);
-  const provTag = (sAi.enabled || sAi.apiKey.length >= 8) ? ` · ${sAi.shortLabel}` : '';
-  spNameEl.textContent = `${s.name} [${s.roleLabel}${provTag}]`;
+  const actName = s.extracted ? 'ESCAPED 🚁' : s.dead ? 'DECEASED' : (s.action ? s.action.type.toUpperCase() : 'IDLE');
+  spNameEl.textContent = formatSurvivorTag(s);
   spHpEl.style.width = `${Math.round(clamp(s.health, 0, 100))}%`;
   spHngEl.style.width = `${Math.round(clamp(s.hunger, 0, 100))}%`;
   spThrEl.style.width = `${Math.round(clamp(s.thirst, 0, 100))}%`;
@@ -178,8 +177,12 @@ function refreshStatsPanelFor(s) {
   const infFlag = s.infected ? ` · ☣${s.infectionHours.toFixed(0)}h` : '';
   spGearEl.textContent = `${eqW.id.toUpperCase()}(${eqAm}) ARM:T${s.armorTier}${infFlag}`;
   spActEl.textContent = `${actName} · ${dObj ? dObj.id.toUpperCase() : ''}`;
-  spMatsEl.textContent = `W:${s.inventory.wood} S:${s.inventory.scrap} N:${s.inventory.nails} C:${s.inventory.concrete} CL:${s.inventory.cloth} T:${s.inventory.tyres}`;
+  spMatsEl.textContent = `🪵${s.inventory.wood || 0}  🧱${s.inventory.concrete || 0}  🔩${s.inventory.steel || 0}  🩹${s.inventory.bandage || 0}  💊${s.inventory.antibiotics || 0}`;
   spBagEl.textContent = `BAG:${getInventoryCount(s)}/${s.capacity} BAT:${Math.round(s.battery)}%`;
+  if (spThoughtEl) {
+    spThoughtEl.textContent = s.lastThought ? `💭 ${s.lastThought}` : '';
+    spThoughtEl.style.display = s.lastThought ? 'block' : 'none';
+  }
 }
 
 function setFollowMode(index) {

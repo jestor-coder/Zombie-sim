@@ -20,35 +20,48 @@ function initInfectionState(s) {
   s.infectionHours = 0;
   s.hasSymptoms = false;
   s.coughTimer = 8 + rng() * 10;
-  s.witnessedBiteBy = new Set(); // survivor IDs who directly saw the bite happen
-  s.knownInfectedBy = new Set(); // survivor IDs who know (via inspect or confession)
+  s.witnessedBiteBy = new Set(); // survivor IDs who directly saw a nasty bite/scratch happen
+  s.knownInfectedBy = new Set(); // survivor IDs who confirmed infection (via inspect or confession)
+  s.checkedCleanBy = new Map();  // inspectorId -> { clearedAtHour } (clears false suspicion unless symptoms later appear!)
+}
+
+function clearWitnessSuspicion(inspector, target, nowGameHours = 0) {
+  if (!inspector || !target) return;
+  if (target.witnessedBiteBy) target.witnessedBiteBy.delete(inspector.id);
+  if (!target.checkedCleanBy) target.checkedCleanBy = new Map();
+  target.checkedCleanBy.set(inspector.id, nowGameHours);
 }
 
 function tryInfectFromBite(victim, allSurvivors) {
   if (!victim || victim.dead || victim.infected) return false;
-  // Armour reduces bite infection risk
   let chance = 0.30;
   if (victim.armor > 0 && victim.armorTier === 1) chance = 0.18;
   else if (victim.armor > 0 && victim.armorTier === 2) chance = 0.10;
   else if (victim.armor > 0 && victim.armorTier >= 3) chance = 0.04;
 
-  // Nearby survivors with clear line of sight witness the bite!
-  for (const other of allSurvivors) {
-    if (other.dead || other.id === victim.id) continue;
-    const d = Math.hypot(other.x - victim.x, other.z - victim.z);
-    if (d < 14 && hasLineOfSight(other.x, other.z, victim.x, victim.z, false)) {
-      if (!victim.witnessedBiteBy) victim.witnessedBiteBy = new Set();
-      victim.witnessedBiteBy.add(other.id);
+  const didInfect = rng() < chance;
+  // Flag nearby witnesses ONLY when actually bitten badly (infected) OR on an occasional 22% bloody close-call scratch
+  // (which can be permanently cleared by inspect() so nobody gets stuck screaming forever!)
+  const looksLikeBite = didInfect || rng() < 0.22;
+  if (looksLikeBite) {
+    for (const other of allSurvivors) {
+      if (other.dead || other.id === victim.id) continue;
+      const d = Math.hypot(other.x - victim.x, other.z - victim.z);
+      if (d < 14 && hasLineOfSight(other.x, other.z, victim.x, victim.z, false)) {
+        if (!victim.witnessedBiteBy) victim.witnessedBiteBy = new Set();
+        victim.witnessedBiteBy.add(other.id);
+        if (victim.checkedCleanBy) victim.checkedCleanBy.delete(other.id);
+      }
     }
   }
 
-  if (rng() < chance) {
+  if (didInfect) {
     victim.infected = true;
     victim.infectionGameSec = 0;
     victim.infectionHours = 0;
     victim.hasSymptoms = false;
     victim.coughTimer = 6;
-    // Notice: we DO NOT broadcast to all survivors! Only victim knows (and debug/event log hints subtly).
+    if (victim.checkedCleanBy) victim.checkedCleanBy.clear();
     logEvent(`${victim.name} was bitten badly... (secretly infected!)`, 'warn');
     return true;
   }
@@ -64,6 +77,8 @@ function cureInfectionWithAntibiotics(s) {
     s.infectionGameSec = 0;
     s.infectionHours = 0;
     s.hasSymptoms = false;
+    if (s.witnessedBiteBy) s.witnessedBiteBy.clear();
+    if (s.knownInfectedBy) s.knownInfectedBy.clear();
     if (s.rig && s.rig.jellyMat && s.def) {
       s.rig.jellyMat.color.setHex(s.def.pastel);
     }
@@ -77,17 +92,31 @@ function cureInfectionWithAntibiotics(s) {
   return true;
 }
 
-function inspectSurvivorForInfection(inspector, target) {
-  if (!inspector || !target || target.dead) return 'Nothing unusual.';
+function inspectSurvivorForInfection(inspector, target, nowGameHours = 0) {
+  if (!inspector || !target || target.dead) return { text: 'Nothing unusual.', infectedConfirmed: false, cleared: false };
   const d = Math.hypot(inspector.x - target.x, inspector.z - target.z);
-  if (d > 4.5) return `${target.name} is too far away to inspect closely.`;
+  if (d > 4.5) return { text: `${target.name} is too far away to inspect closely.`, infectedConfirmed: false, cleared: false };
+
   if (target.infected && (target.hasSymptoms || target.infectionHours >= 4)) {
     if (!target.knownInfectedBy) target.knownInfectedBy = new Set();
     target.knownInfectedBy.add(inspector.id);
+    if (target.checkedCleanBy) target.checkedCleanBy.delete(inspector.id);
     logEvent(`${inspector.name} inspected ${target.name} and spotted a fresh bite mark!`, 'warn');
-    return `You spotted a nasty bite mark and fever on ${target.name} — they are INFECTED!`;
+    return {
+      text: `You spotted a nasty bite mark and fever on ${target.name} — they are INFECTED!`,
+      infectedConfirmed: true,
+      cleared: false
+    };
   }
-  return `${target.name} looks clean — no obvious bite marks found.`;
+
+  // Clean inspection immediately clears inspector's suspicion so [bitten?/coughing] disappears!
+  clearWitnessSuspicion(inspector, target, nowGameHours);
+  logEvent(`${inspector.name} inspected ${target.name} — clean, no bite marks found.`, 'loot');
+  return {
+    text: `You checked ${target.name} closely: CLEAN — no bite marks or fever found. Suspicion cleared.`,
+    infectedConfirmed: false,
+    cleared: true
+  };
 }
 
 function getInfectionSpeedMultiplier(s) {
@@ -102,14 +131,13 @@ function updateInfections(dt, allSurvivors, spawnTurnedZombieFn, onTurnedFn) {
     s.infectionGameSec += dt * GAME_SECONDS_PER_REAL_SEC;
     s.infectionHours = s.infectionGameSec / 3600;
 
-    // Symptoms appear after ~12 in-game hours
     if (!s.hasSymptoms && s.infectionHours >= SYMPTOM_HOURS) {
       s.hasSymptoms = true;
+      if (s.checkedCleanBy) s.checkedCleanBy.clear(); // real symptoms override earlier pre-symptom checks!
       logEvent(`${s.name} started coughing and looks pale...`, 'warn');
     }
 
     if (s.hasSymptoms) {
-      // Periodic coughing sound (draws tiny attention & gives clue up close)
       s.coughTimer -= dt;
       if (s.coughTimer <= 0) {
         s.coughTimer = 9 + rng() * 11;
@@ -117,7 +145,6 @@ function updateInfections(dt, allSurvivors, spawnTurnedZombieFn, onTurnedFn) {
         emitNoise(s.x, s.z, 'walk', 8, `${s.name} coughing`, false, s.id);
       }
 
-      // Slight green tint ONLY visible when camera is close (< 14m)!
       if (s.rig && s.rig.jellyMat && s.def) {
         const camDist = Math.hypot(camPos.x - s.x, camPos.z - s.z);
         const closeFactor = clamp(1 - (camDist - 5) / 10, 0, 1);
@@ -127,7 +154,6 @@ function updateInfections(dt, allSurvivors, spawnTurnedZombieFn, onTurnedFn) {
       }
     }
 
-    // Turn into a zombie at 24 in-game hours!
     if (s.infectionHours >= TURN_HOURS) {
       const tx = s.x;
       const tz = s.z;
@@ -155,7 +181,7 @@ function updateInfections(dt, allSurvivors, spawnTurnedZombieFn, onTurnedFn) {
 }
 
 export {
-  SYMPTOM_HOURS, TURN_HOURS, cureInfectionWithAntibiotics,
+  SYMPTOM_HOURS, TURN_HOURS, clearWitnessSuspicion, cureInfectionWithAntibiotics,
   getInfectionSpeedMultiplier, initInfectionState,
   inspectSurvivorForInfection, tryInfectFromBite, updateInfections
 };

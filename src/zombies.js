@@ -5,6 +5,7 @@ import { buildingGrid, buildings, makeContactShadow } from './world.js';
 import { activeFlares, damageBarricade, damageStructure, findPath, getAdjacentWalkableTile, hasLineOfSight, homeBase, isWalkable, safeRoadGrid, structures } from './base.js';
 import { damp, hurtSurvivor, survivors } from './survivors.js';
 import { dayCount } from './environment.js';
+import { RUN_LENGTH_DAYS } from './overlay.js';
 import { logEvent } from './ui.js';
 import { playEntityClip, tryAttachZombieModel } from './modelLoader.js';
 import { reportDirectorEvent, triggerSlowMo } from './cinematics.js';
@@ -392,23 +393,78 @@ function damageZombie(z, amount, shooter) {
 
 let lastWaveKey = '';
 
+function spawnSiegeZombieAtEdge(forceHeavy = false) {
+  const aliveCount = zombies.filter((z) => !z.dead).length;
+  if (aliveCount >= MAX_ZOMBIES) return null;
+  let tx = 1;
+  let tz = 1;
+  for (let tries = 0; tries < 25; tries++) {
+    const side = randInt(0, 3);
+    if (side === 0) { tx = randInt(2, MAP_SIZE - 3); tz = 1; }
+    else if (side === 1) { tx = randInt(2, MAP_SIZE - 3); tz = MAP_SIZE - 2; }
+    else if (side === 2) { tx = 1; tz = randInt(2, MAP_SIZE - 3); }
+    else { tx = MAP_SIZE - 2; tz = randInt(2, MAP_SIZE - 3); }
+    if (isWalkable(tx, tz, false)) break;
+  }
+  const pos = tileToWorld(tx, tz);
+  let zType = null;
+  if (forceHeavy) {
+    const r = rng();
+    zType = r < 0.35 ? 'brute' : r < 0.72 ? 'fast' : 'soldier';
+  }
+  const z = createZombieEntityAt(pos.x, pos.z, zType);
+  // Siege soldiers actively rush the base instead of guarding Army Base!
+  if (z && forceHeavy) z.homeGuardPos = null;
+  return z;
+}
+
+// === WEEKLY_HORDE_ESCALATION_AND_FINAL_5_DAY_SIEGE ===
 function updateZombieSpawns(hour) {
-  // Spawn waves at 20:00 and 00:30 each night, scaling up with days
+  const daysUntilRescue = Math.max(0, RUN_LENGTH_DAYS - dayCount);
+  const isFinalSiege = daysUntilRescue <= 4; // Final 5 days (Days 26-30 on a 30-day run!)
+  const isWeeklySurge = dayCount > 0 && (dayCount % 7 === 0);
+
   let slot = '';
   if (hour >= 20 && hour < 20.5) slot = `d${dayCount}_dusk`;
-  else if (hour >= 0.5 && hour < 1.0 && dayCount >= 3) slot = `d${dayCount}_mid`;
+  else if (hour >= 0.5 && hour < 1.0 && (dayCount >= 4 || isFinalSiege)) slot = `d${dayCount}_mid`;
+  else if (hour >= 3.5 && hour < 4.0 && (isFinalSiege || isWeeklySurge)) slot = `d${dayCount}_predawn`;
 
   if (slot && slot !== lastWaveKey) {
     lastWaveKey = slot;
     const isMid = slot.endsWith('_mid');
-    const waveSize = isMid ? Math.min(8, dayCount * 2) : Math.min(14, 2 + dayCount * 2);
+    const isPreDawn = slot.endsWith('_predawn');
+
+    let waveSize = 4;
+    let heavyChance = 0;
+    if (isFinalSiege) {
+      waveSize = isPreDawn ? 12 : isMid ? 14 : 20;
+      heavyChance = 0.65;
+    } else if (dayCount >= 19) {
+      waveSize = isMid ? 10 : 16;
+      heavyChance = 0.40;
+    } else if (dayCount >= 8) {
+      waveSize = isMid ? 6 : 11;
+      heavyChance = 0.20;
+    } else {
+      waveSize = isMid ? 4 : Math.min(8, 2 + dayCount);
+      heavyChance = isWeeklySurge ? 0.25 : 0.0;
+    }
+    if (isWeeklySurge && !isFinalSiege) waveSize += 4;
+
     let spawned = 0;
     for (let i = 0; i < waveSize; i++) {
-      if (spawnZombieAtEdge()) spawned++;
+      const z = rng() < heavyChance ? spawnSiegeZombieAtEdge(true) : spawnZombieAtEdge();
+      if (z) spawned++;
     }
     if (spawned > 0) {
-      logEvent(`Nightfall: ${spawned} zombies emerged from the town edges!`, 'warn');
-      reportDirectorEvent('dawn_dusk', 52, { captionTitle: `NIGHT ${dayCount}`, captionSub: `${spawned} zombies closing in` });
+      const tag = isFinalSiege ? 'FINAL SIEGE' : isWeeklySurge ? `WEEK ${Math.ceil(dayCount / 7)} SURGE` : `NIGHT ${dayCount}`;
+      logEvent(`${tag}: ${spawned} zombies swarming in from the town edges!`, 'warn');
+      reportDirectorEvent('horde_wall', isFinalSiege ? 84 : 56, {
+        captionTitle: tag,
+        captionSub: isFinalSiege
+          ? `${spawned} heavy zombies — ${daysUntilRescue} days until Rescue Chopper!`
+          : `${spawned} zombies closing in`
+      });
       playSound('groan');
     }
   }
@@ -622,7 +678,7 @@ function updateZombies(dt, worldState) {
       } else {
         // === FIX_8_ZOMBIE_DRIFT_AND_BASE_RUSH ===
         // Day: slowly drift inward toward town center; Night: actively rush Home Base & test walls/gates!
-        if (isNight && homeBase && !z.isSoldier) {
+        if (isNight && homeBase && (!z.isSoldier || !z.homeGuardPos)) {
           const goalTile = homeBase.centerTile;
           const rushPath = findPath(cur.tx, cur.tz, goalTile.tx, goalTile.tz, true, 1200);
           if (rushPath) {

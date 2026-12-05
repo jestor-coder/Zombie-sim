@@ -1,24 +1,26 @@
 import { MAP_SIZE, clamp, pick, tileToWorld, worldToTile } from './config.js';
 import { playSound } from './engine.js';
-import { DISTRICTS, POLICE_ARMOURY_DOOR, buildings, doors, farmWaterPumpTile } from './world.js';
+import { DISTRICTS, POLICE_ARMOURY_DOOR, buildingGrid, buildings, doors, farmWaterPumpTile, treeSpots } from './world.js';
 import { ITEM_META, supplies } from './supplies.js';
-import { ARMOR_TIERS, baseBlueprints, baseWorkbench, getAdjacentWalkableTile, hasLineOfSight, hasResources, homeBase, isWalkable, structures } from './base.js';
+import { ARMOR_TIERS, baseBlueprints, baseCrateTile, baseStash, getAdjacentWalkableTile, hasLineOfSight, hasResources, homeBase, isWalkable, securedRoutes, structures } from './base.js';
 import { findBestAvailableBed, findNearestSupply, findNearestZombie, hurtSurvivor, survivors } from './survivors.js';
 import { WEAPONS, getBestAvailableWeapon, syncSurvivorWeaponVisual } from './weapons.js';
-import { logEvent } from './ui.js';
+import { dayCount, timeOfDaySec } from './environment.js';
+import { formatTimestamp, logEvent } from './ui.js';
 import { reportDirectorEvent } from './cinematics.js';
 import { showSpeechBubble } from './bubbles.js';
-import { addDiaryEntry, markPlaceLooted, recordHeardSpeech, recordMemoryEvent, recordPermanentMemory, recordWitnessedCrime, setSurvivorOpinion } from './memory.js';
+import { addDiaryEntry, markPlaceLooted, recordHeardSpeech, recordKnownPlace, recordMemoryEvent, recordPermanentMemory, recordWitnessedCrime, setSurvivorOpinion } from './memory.js';
 import { emitNoise } from './noise.js';
-import { cureInfectionWithAntibiotics, inspectSurvivorForInfection } from './infection.js';
+import { clearWitnessSuspicion, cureInfectionWithAntibiotics, inspectSurvivorForInfection } from './infection.js';
+import { RESCUE_LZ_TILE } from './events.js';
 
 // === FREE_VERB_ACTIONS ===
-// Physics checks ONLY — never morals! Betrayal, stealing, lying, refusing help, teaming up against someone, and PvP attacks are all allowed.
+// Physics checks ONLY — never morals! Betrayal, stealing, lying, hoarding, refusing help, teaming up, scouting, tree-chopping, and PvP are all allowed.
 
 function findSurvivorByName(name, excludeId = -1) {
   if (!name) return null;
   const low = String(name).trim().toLowerCase();
-  return survivors.find((x) => !x.dead && x.id !== excludeId && x.name.toLowerCase().includes(low)) || null;
+  return survivors.find((x) => !x.dead && !x.extracted && x.id !== excludeId && x.name.toLowerCase().includes(low)) || null;
 }
 
 function findBuildingByQuery(placeStr) {
@@ -35,10 +37,29 @@ function findBuildingByQuery(placeStr) {
   return null;
 }
 
-// === PROXIMITY_SPEECH === (say = 10m local area, shout = 28m wide circle + 25m loud noise; matches actual addressee!)
-function deliverSpeech(speaker, text, isShout, targetName, onHeardInterruptFn) {
+function findNearestChoppableTree(s) {
+  let best = null;
+  let bestD = Infinity;
+  for (const t of treeSpots) {
+    if (t.chopped) continue;
+    const d = Math.hypot(t.wx - s.x, t.wz - s.z);
+    if (d < bestD) {
+      bestD = d;
+      best = t;
+    }
+  }
+  return best;
+}
+
+// === PROXIMITY_SPEECH + WALK_WHILE_TALKING + THOUGHT_VS_SPOKEN ===
+function deliverSpeech(speaker, text, isShout, targetName, onHeardInterruptFn, thoughtText = '') {
   const clean = String(text || '').trim().slice(0, 96);
   if (!clean) return;
+  const thought = String(thoughtText || speaker.lastThought || '').trim().slice(0, 120);
+  const nowGameSec = dayCount * 86400 + timeOfDaySec;
+  const stampStr = formatTimestamp();
+
+  speaker.conversationAwakeTimer = Math.max(speaker.conversationAwakeTimer || 0, 30);
   showSpeechBubble(speaker, clean, isShout);
   recordMemoryEvent(speaker, `${isShout ? 'Shouted' : 'Said'}: "${clean}"`);
   logEvent(`${speaker.name}${isShout ? ' SHOUTED' : ''}: "${clean}"`);
@@ -46,22 +67,32 @@ function deliverSpeech(speaker, text, isShout, targetName, onHeardInterruptFn) {
   const radius = isShout ? 28 : 10.5;
   if (isShout) emitNoise(speaker.x, speaker.z, 'shout', 25, `${speaker.name} shouting`, false, speaker.id);
 
-  // Detect explicit addressee by args.to OR by name mentioned in the spoken text!
   const textLow = clean.toLowerCase();
   const explicitTarget = findSurvivorByName(targetName, speaker.id)
-    || survivors.find((o) => !o.dead && o.id !== speaker.id && textLow.includes(o.name.toLowerCase()))
+    || survivors.find((o) => !o.dead && !o.extracted && o.id !== speaker.id && textLow.includes(o.name.toLowerCase()))
     || null;
+
+  const mentionedBuilding = buildings.find((b) => b.type !== 'house' && textLow.includes(b.name.toLowerCase().split(' ')[0]));
+  const announcingClean = /\b(clean|not bitten|no bite|clear|fine|uninfected)\b/.test(textLow);
 
   let listenerObj = null;
   let closestD = Infinity;
   for (const other of survivors) {
-    if (other.dead || other.id === speaker.id) continue;
+    if (other.dead || other.extracted || other.id === speaker.id) continue;
     const dist = Math.hypot(other.x - speaker.x, other.z - speaker.z);
     if (dist <= radius) {
-      recordHeardSpeech(other, speaker.name, clean);
-      // Pin accusations/warnings about betrayals or bites into listener's memory so rumors stick!
+      other.conversationAwakeTimer = Math.max(other.conversationAwakeTimer || 0, 30);
+      recordHeardSpeech(other, speaker.name, clean, nowGameSec, stampStr);
       if (/betray|stole|thief|bitten|infected|kill|team up|don't trust|dont trust|exile/.test(textLow)) {
         recordMemoryEvent(other, `${speaker.name} warned: "${clean}"`);
+      }
+      if (mentionedBuilding && !other.memory?.knownPlaces?.[mentionedBuilding.name]) {
+        recordKnownPlace(other, mentionedBuilding.name, `Heard about it from ${speaker.name}.`);
+      }
+      if (announcingClean && explicitTarget && other.id !== explicitTarget.id) {
+        if (explicitTarget.witnessedBiteBy && explicitTarget.witnessedBiteBy.has(other.id) && !explicitTarget.hasSymptoms) {
+          clearWitnessSuspicion(other, explicitTarget, nowGameSec / 3600);
+        }
       }
       if (explicitTarget && other.id === explicitTarget.id) {
         listenerObj = other;
@@ -69,44 +100,66 @@ function deliverSpeech(speaker, text, isShout, targetName, onHeardInterruptFn) {
         closestD = dist;
         listenerObj = other;
       }
-      // Interrupt direct addressee (or anyone hearing a shout) for natural back-and-forth conversation!
       const shouldReply = isShout || (explicitTarget && other.id === explicitTarget.id) || dist <= 7.5;
       if (shouldReply && onHeardInterruptFn) {
-        onHeardInterruptFn(other, `${speaker.name} ${isShout ? 'shouted' : 'said to you'}: "${clean.slice(0, 50)}"`);
+        onHeardInterruptFn(
+          other,
+          `${speaker.name} ${isShout ? 'shouted' : 'said to you'}: "${clean.slice(0, 50)}"`,
+          { keepPath: !isShout }
+        );
       }
     }
   }
 
-  // Story Director frames the speaker & actual addressee cleanly in a two-shot!
   if (listenerObj) {
     reportDirectorEvent('conversation', 68, {
       subject: speaker,
       other: listenerObj,
       captionTitle: `${speaker.name} → ${listenerObj.name}`,
-      captionSub: `"${clean.slice(0, 64)}"`
+      captionThought: thought,
+      captionSub: `💬 "${clean.slice(0, 74)}"`
+    });
+  } else if (thought) {
+    reportDirectorEvent('conversation', 62, {
+      subject: speaker,
+      captionTitle: speaker.name,
+      captionThought: thought,
+      captionSub: `💬 "${clean.slice(0, 74)}"`
     });
   }
 }
 
-// Executes close-range targeted verbs once survivor is standing next to the target!
 function runCloseRangeVerbNow(s, verb, target, args, worldState, onHeardInterruptFn) {
-  if (!target || target.dead) return { status: 'invalid', reason: 'Target survivor is no longer alive' };
+  if (!target || target.dead || target.extracted) return { status: 'invalid', reason: 'Target survivor is not here' };
   const dayNum = worldState.dayCount || 1;
+  const nowHours = dayNum * 24 + (worldState.hour || 8);
 
   if (verb === 'inspect') {
-    const result = inspectSurvivorForInfection(s, target);
-    recordMemoryEvent(s, result);
-    if (result.includes('INFECTED')) {
+    const res = inspectSurvivorForInfection(s, target, nowHours);
+    recordMemoryEvent(s, res.text);
+    if (res.infectedConfirmed) {
       recordPermanentMemory(s, `Inspected ${target.name} and CONFIRMED they are INFECTED!`, dayNum);
       setSurvivorOpinion(s, target.name, { text: 'Confirmed infected!', mood: 'fear' });
+    } else if (res.cleared) {
+      recordPermanentMemory(s, `Inspected ${target.name} — CLEAN, no bite marks.`, dayNum);
+      if (s.memory?.opinions?.[target.name]?.mood === 'fear') {
+        setSurvivorOpinion(s, target.name, { text: 'Checked clean, no bite marks', mood: 'neutral' });
+      }
     }
-    if (onHeardInterruptFn) onHeardInterruptFn(target, `${s.name} checked you for bite marks!`);
-    reportDirectorEvent('conversation', 74, { subject: s, other: target, captionTitle: `${s.name} INSPECTS ${target.name}`, captionSub: result.slice(0, 64) });
+    if (onHeardInterruptFn) onHeardInterruptFn(target, `${s.name} checked you for bite marks!`, { keepPath: true });
+    reportDirectorEvent('conversation', 74, {
+      subject: s,
+      other: target,
+      captionTitle: `${s.name} INSPECTS ${target.name}`,
+      captionThought: s.lastThought || '',
+      captionSub: res.text.slice(0, 70)
+    });
     return { status: 'done' };
   }
 
   if (verb === 'give' || verb === 'trade') {
-    const item = String(args.item || args.offer || '').toLowerCase();
+    let item = String(args.item || args.offer || '').toLowerCase();
+    if (item === 'medkit') item = 'bandage';
     if (!item || !(s.inventory[item] > 0)) return { status: 'invalid', reason: `You do not have ${item}` };
     s.inventory[item]--;
     target.inventory[item] = (target.inventory[item] || 0) + 1;
@@ -119,7 +172,8 @@ function runCloseRangeVerbNow(s, verb, target, args, worldState, onHeardInterrup
   }
 
   if (verb === 'steal') {
-    const item = String(args.item || '').toLowerCase();
+    let item = String(args.item || '').toLowerCase();
+    if (item === 'medkit') item = 'bandage';
     let stolenKey = item;
     if (!stolenKey || !(target.inventory[stolenKey] > 0)) {
       stolenKey = Object.keys(target.inventory).find((k) => target.inventory[k] > 0) || '';
@@ -131,11 +185,17 @@ function runCloseRangeVerbNow(s, verb, target, args, worldState, onHeardInterrup
     if (!target.sleepingBed) {
       recordPermanentMemory(target, `BETRAYAL: ${s.name} STOLE my ${stolenKey}!`, dayNum);
       setSurvivorOpinion(target, s.name, { text: `Betrayed me & stole my ${stolenKey}!`, mood: 'grudge' });
-      if (onHeardInterruptFn) onHeardInterruptFn(target, `${s.name} just STOLE your ${stolenKey}!`);
+      if (onHeardInterruptFn) onHeardInterruptFn(target, `${s.name} just STOLE your ${stolenKey}!`, { keepPath: false });
     }
     recordWitnessedCrime(s, target, `stole ${stolenKey} from`, survivors, dayNum, hasLineOfSight);
     logEvent(`BETRAYAL: ${s.name} STOLE ${ITEM_META[stolenKey]?.label || stolenKey} from ${target.name}!`, 'warn');
-    reportDirectorEvent('dispute', 92, { subject: s, other: target, captionTitle: 'BETRAYAL · THEFT!', captionSub: `${s.name} stole ${stolenKey} from ${target.name}!` });
+    reportDirectorEvent('dispute', 92, {
+      subject: s,
+      other: target,
+      captionTitle: 'BETRAYAL · THEFT!',
+      captionThought: s.lastThought || '',
+      captionSub: `${s.name} stole ${stolenKey} from ${target.name}!`
+    });
     return { status: 'done' };
   }
 
@@ -151,14 +211,52 @@ function runCloseRangeVerbNow(s, verb, target, args, worldState, onHeardInterrup
     recordWitnessedCrime(s, target, `attacked`, survivors, dayNum, hasLineOfSight);
     emitNoise(s.x, s.z, wDef.kind === 'gun' ? wDef.id : 'melee', wDef.noise, `${s.name} attacking ${target.name}`, false, s.id);
     logEvent(`CONFLICT: ${s.name} attacked ${target.name} with ${wDef.name}!`, 'warn');
-    reportDirectorEvent('dispute', 96, { subject: s, other: target, captionTitle: 'BETRAYAL!', captionSub: `${s.name} attacked ${target.name}!` });
-    if (onHeardInterruptFn) onHeardInterruptFn(target, `${s.name} attacked you!`);
+    reportDirectorEvent('dispute', 96, {
+      subject: s,
+      other: target,
+      captionTitle: 'BETRAYAL!',
+      captionThought: s.lastThought || '',
+      captionSub: `${s.name} attacked ${target.name}!`
+    });
+    if (onHeardInterruptFn) onHeardInterruptFn(target, `${s.name} attacked you!`, { keepPath: false });
     return { status: 'done' };
   }
   return { status: 'invalid', reason: `Unsupported close-range verb ${verb}` };
 }
 
-// Executes an instantaneous verb OR returns a physical sim action for assignActionPath()!
+function pickScoutDestination(s, dirStr) {
+  const cur = worldToTile(s.x, s.z);
+  const d = String(dirStr || 'north').toLowerCase().trim();
+  const vecMap = {
+    north: [0, -1], n: [0, -1],
+    south: [0, 1],  s: [0, 1],
+    east:  [1, 0],  e: [1, 0],
+    west:  [-1, 0], w: [-1, 0],
+    northeast: [1, -1], ne: [1, -1],
+    northwest: [-1, -1], nw: [-1, -1],
+    southeast: [1, 1], se: [1, 1],
+    southwest: [-1, 1], sw: [-1, 1]
+  };
+  const vec = vecMap[d] || pick([[0, -1], [1, 0], [1, -1], [-1, -1], [1, 1]]);
+  const normDir = Object.keys(vecMap).find((k) => k.length > 2 && vecMap[k][0] === vec[0] && vecMap[k][1] === vec[1]) || d;
+  if (s.memory?.exploredDirs) s.memory.exploredDirs.add(normDir);
+
+  for (const dist of [32, 26, 20, 14]) {
+    const baseTx = clamp(Math.round(cur.tx + vec[0] * dist), 6, MAP_SIZE - 7);
+    const baseTz = clamp(Math.round(cur.tz + vec[1] * dist), 6, MAP_SIZE - 7);
+    for (let rad = 0; rad <= 5; rad++) {
+      for (const [ox, oz] of [[0, 0], [rad, 0], [-rad, 0], [0, rad], [0, -rad], [rad, rad], [-rad, -rad]]) {
+        const tx = clamp(baseTx + ox, 4, MAP_SIZE - 5);
+        const tz = clamp(baseTz + oz, 4, MAP_SIZE - 5);
+        if (isWalkable(tx, tz, false) && buildingGrid[tz][tx] < 0) {
+          return { tx, tz, dirLabel: normDir };
+        }
+      }
+    }
+  }
+  return null;
+}
+
 function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
   if (!verbObj || typeof verbObj.verb !== 'string') return { status: 'invalid', reason: 'Missing verb' };
   const verb = verbObj.verb.trim().toLowerCase();
@@ -168,7 +266,7 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
   if (verb === 'say' || verb === 'shout') {
     const text = args.text || args.message || args.msg;
     if (!text) return { status: 'invalid', reason: `${verb} needs text` };
-    deliverSpeech(s, text, verb === 'shout', args.to, onHeardInterruptFn);
+    deliverSpeech(s, text, verb === 'shout', args.to, onHeardInterruptFn, s.lastThought);
     return { status: 'done' };
   }
   if (verb === 'set_plan') {
@@ -190,11 +288,70 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     return { status: 'done' };
   }
   if (verb === 'wait') {
-    s.idleTimer = 1.6;
+    s.idleTimer = 1.8;
     return { status: 'done' };
   }
 
-  // --- Targeted survivor verbs (walk right up to execute the AI's OWN chosen verb — inspect, steal, give, trade, or attack!) ---
+  // --- Axe Tree-Chopping Verb (yields +3 wood, makes noise 14!) ---
+  if (verb === 'chop_tree') {
+    if (!s.weapons || !s.weapons.includes('axe')) {
+      return { status: 'invalid', reason: 'You need a Fire Axe (found at Hardware Store, Small Mall, or Red Barn) to chop trees' };
+    }
+    const tree = findNearestChoppableTree(s);
+    if (!tree) return { status: 'invalid', reason: 'No choppable trees left nearby' };
+    const cur = worldToTile(s.x, s.z);
+    const adj = getAdjacentWalkableTile(tree.tx, tree.tz, cur.tx, cur.tz, false);
+    if (!adj) return { status: 'invalid', reason: 'Cannot reach nearest tree' };
+    return {
+      status: 'action',
+      action: { type: 'chop_tree', target: { tx: adj.tx, tz: adj.tz, tree, buildingId: -1, label: 'chop tree' } }
+    };
+  }
+
+  // --- Fog-of-War Exploration Verb ---
+  if (verb === 'scout') {
+    const dest = pickScoutDestination(s, args.direction || args.dir || args.where);
+    if (!dest) return { status: 'invalid', reason: 'Could not find open scout path in that direction' };
+    recordMemoryEvent(s, `Scouting ${dest.dirLabel} for new buildings and loot.`);
+    return { status: 'action', action: { type: 'goto', target: { tx: dest.tx, tz: dest.tz, buildingId: -1, label: `scout ${dest.dirLabel}` } } };
+  }
+
+  // --- Base Crate Stash / Take Verbs ---
+  if (verb === 'stash') {
+    if (!homeBase || !baseCrateTile) return { status: 'invalid', reason: 'No Home Base Crate yet' };
+    let wantItem = String(args.item || '').toLowerCase();
+    if (wantItem === 'medkit') wantItem = 'bandage';
+    return {
+      status: 'action',
+      action: { type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, depositStash: true, depositItem: wantItem || null, label: 'Base Crate (stash)' } }
+    };
+  }
+  if (verb === 'take_stash') {
+    if (!homeBase || !baseCrateTile) return { status: 'invalid', reason: 'No Home Base Crate yet' };
+    let wantItem = String(args.item || '').toLowerCase();
+    if (wantItem === 'medkit') wantItem = 'bandage';
+    if (!wantItem) return { status: 'invalid', reason: 'take_stash needs an item name' };
+    const hasStock = wantItem === 'ammo' ? ((baseStash.ammo_pistol || baseStash.ammo || 0) > 0) : ((baseStash[wantItem] || 0) > 0);
+    if (!hasStock) return { status: 'invalid', reason: `No ${wantItem} in Base Crate` };
+    return {
+      status: 'action',
+      action: { type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, takeStash: wantItem, label: `Base Crate (${wantItem})` } }
+    };
+  }
+
+  // --- Sticky Bodyguard Follow Verb ---
+  if (verb === 'follow') {
+    const other = findSurvivorByName(args.survivor || args.target, s.id);
+    if (!other) return { status: 'invalid', reason: 'Survivor to follow not found' };
+    const ot = worldToTile(other.x, other.z);
+    const adj = getAdjacentWalkableTile(ot.tx, ot.tz, worldToTile(s.x, s.z).tx, worldToTile(s.x, s.z).tz, false) || ot;
+    return {
+      status: 'action',
+      action: { type: 'follow_bodyguard', target: { tx: adj.tx, tz: adj.tz, targetId: other.id, timer: 24, repathCd: 0, buildingId: -1, label: `guard ${other.name}` } }
+    };
+  }
+
+  // --- Targeted close-range survivor verbs ---
   if (verb === 'inspect' || verb === 'give' || verb === 'trade' || verb === 'steal') {
     const targetName = args.survivor || args.target || args.to || args.with || args.from;
     const target = findSurvivorByName(targetName, s.id);
@@ -223,7 +380,6 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
       if (inRange) {
         return runCloseRangeVerbNow(s, verb, otherSurv, args, worldState, onHeardInterruptFn);
       }
-      // Walk into range to carry out the betrayal/attack!
       const ot = worldToTile(otherSurv.x, otherSurv.z);
       const adj = getAdjacentWalkableTile(ot.tx, ot.tz, worldToTile(s.x, s.z).tx, worldToTile(s.x, s.z).tz, false) || ot;
       return {
@@ -237,14 +393,17 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
   }
 
   if (verb === 'drop') {
-    const item = String(args.item || '').toLowerCase();
+    let item = String(args.item || '').toLowerCase();
+    if (item === 'medkit') item = 'bandage';
     if (!item || !(s.inventory[item] > 0)) return { status: 'invalid', reason: `You do not have ${item} to drop` };
     s.inventory[item]--;
     recordMemoryEvent(s, `Dropped ${item}`);
     return { status: 'done' };
   }
   if (verb === 'use') {
-    const item = String(args.item || '').toLowerCase();
+    let item = String(args.item || '').toLowerCase();
+    if (item === 'medkit') item = 'bandage';
+    const who = args.target ? String(args.target).toLowerCase() : 'self';
     if (item === 'antibiotics') {
       if (cureInfectionWithAntibiotics(s)) {
         recordPermanentMemory(s, 'Took antibiotics and cured my infection!', worldState.dayCount);
@@ -252,9 +411,15 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
       }
       return { status: 'invalid', reason: 'No antibiotics in bag' };
     }
-    if (item === 'medkit' || item === 'bandage') {
-      if ((s.inventory[item] || 0) <= 0) return { status: 'invalid', reason: `No ${item} in bag` };
-      return { status: 'action', action: { type: 'eat', target: { item } } };
+    if (item === 'bandage') {
+      if ((s.inventory.bandage || 0) <= 0) return { status: 'invalid', reason: 'No bandages in bag' };
+      if (who !== 'self' && who !== s.name.toLowerCase()) {
+        const patient = findSurvivorByName(who, s.id);
+        if (!patient) return { status: 'invalid', reason: 'Patient not found' };
+        const pt = worldToTile(patient.x, patient.z);
+        return { status: 'action', action: { type: 'goto', target: { tx: pt.tx, tz: pt.tz, buildingId: -1, healTargetId: patient.id, healItem: 'bandage', label: patient.name } } };
+      }
+      return { status: 'action', action: { type: 'eat', target: { item: 'bandage' } } };
     }
     if (item === 'food') return (s.inventory.food > 0) ? { status: 'action', action: { type: 'eat', target: { item: 'food' } } } : { status: 'invalid', reason: 'No food in bag' };
     if (item === 'water') return (s.inventory.water > 0) ? { status: 'action', action: { type: 'drink', target: { item: 'water' } } } : { status: 'invalid', reason: 'No water in bag' };
@@ -262,14 +427,15 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
   }
   if (verb === 'eat') {
     if (s.inventory.food > 0) return { status: 'action', action: { type: 'eat', target: { item: 'food' } } };
-    return { status: 'invalid', reason: 'No food in bag — go to Grocery Store or Farm' };
+    return { status: 'invalid', reason: 'No food in bag' };
   }
   if (verb === 'drink') {
     if (s.inventory.water > 0) return { status: 'action', action: { type: 'drink', target: { item: 'water' } } };
-    // If out of water, automatically route to the Farm Water Pump!
-    const pAdj = getAdjacentWalkableTile(farmWaterPumpTile.tx, farmWaterPumpTile.tz, worldToTile(s.x, s.z).tx, worldToTile(s.x, s.z).tz, false);
-    if (pAdj) return { status: 'action', action: { type: 'drink_pump', target: { tx: pAdj.tx, tz: pAdj.tz, buildingId: -1 } } };
-    return { status: 'invalid', reason: 'No water in bag — go to Grocery Store or Edgewater Farm Water Pump' };
+    if (s.memory?.knownPlaces?.['Edgewater Farm Water Pump']) {
+      const pAdj = getAdjacentWalkableTile(farmWaterPumpTile.tx, farmWaterPumpTile.tz, worldToTile(s.x, s.z).tx, worldToTile(s.x, s.z).tz, false);
+      if (pAdj) return { status: 'action', action: { type: 'drink_pump', target: { tx: pAdj.tx, tz: pAdj.tz, buildingId: -1 } } };
+    }
+    return { status: 'invalid', reason: 'No water in bag — check Base Crate or search buildings for water' };
   }
   if (verb === 'heal') {
     const who = String(args.target || args.who || 'self').toLowerCase();
@@ -278,15 +444,14 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
         cureInfectionWithAntibiotics(s);
         return { status: 'done' };
       }
-      if (s.inventory.medkit > 0) return { status: 'action', action: { type: 'eat', target: { item: 'medkit' } } };
       if (s.inventory.bandage > 0) return { status: 'action', action: { type: 'eat', target: { item: 'bandage' } } };
-      return { status: 'invalid', reason: 'No medkit or bandage to heal self' };
+      return { status: 'invalid', reason: 'No bandages to heal self' };
     }
     const patient = findSurvivorByName(who, s.id);
     if (!patient) return { status: 'invalid', reason: 'Patient not found' };
-    if ((s.inventory.medkit || 0) <= 0) return { status: 'invalid', reason: 'Need a medkit to heal teammate' };
+    if ((s.inventory.bandage || 0) <= 0) return { status: 'invalid', reason: 'Need bandages to heal teammate' };
     const pt = worldToTile(patient.x, patient.z);
-    return { status: 'action', action: { type: 'goto', target: { tx: pt.tx, tz: pt.tz, buildingId: -1, healTargetId: patient.id, label: patient.name } } };
+    return { status: 'action', action: { type: 'goto', target: { tx: pt.tx, tz: pt.tz, buildingId: -1, healTargetId: patient.id, healItem: 'bandage', label: patient.name } } };
   }
   if (verb === 'equip') {
     const item = String(args.item || '').toLowerCase();
@@ -305,9 +470,15 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
   // --- Movement & world-interaction verbs ---
   if (verb === 'move_to' || verb === 'search') {
     const place = args.place || args.building || args.to || args.survivor;
-    if (typeof place === 'string' && place.toLowerCase().includes('pump')) {
-      const pAdj = getAdjacentWalkableTile(farmWaterPumpTile.tx, farmWaterPumpTile.tz, worldToTile(s.x, s.z).tx, worldToTile(s.x, s.z).tz, false);
-      if (pAdj) return { status: 'action', action: { type: 'drink_pump', target: { tx: pAdj.tx, tz: pAdj.tz, buildingId: -1 } } };
+    if (typeof place === 'string') {
+      const pLow = place.toLowerCase();
+      if (pLow.includes('helicopter') || pLow.includes('chopper') || pLow.includes('rescue') || pLow.includes('lz') || pLow.includes('park')) {
+        return { status: 'action', action: { type: 'goto', target: { tx: RESCUE_LZ_TILE.tx, tz: RESCUE_LZ_TILE.tz, buildingId: -1, label: 'Rescue Helicopter LZ' } } };
+      }
+      if (pLow.includes('pump')) {
+        const pAdj = getAdjacentWalkableTile(farmWaterPumpTile.tx, farmWaterPumpTile.tz, worldToTile(s.x, s.z).tx, worldToTile(s.x, s.z).tz, false);
+        if (pAdj) return { status: 'action', action: { type: 'drink_pump', target: { tx: pAdj.tx, tz: pAdj.tz, buildingId: -1 } } };
+      }
     }
     if (typeof args.x === 'number' && typeof args.z === 'number') {
       const tx = clamp(Math.round(args.x), 2, MAP_SIZE - 3);
@@ -322,7 +493,7 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
       return { status: 'action', action: { type: 'goto', target: { tx: adj.tx, tz: adj.tz, buildingId: -1, label: other.name } } };
     }
     const b = findBuildingByQuery(place);
-    if (!b) return { status: 'invalid', reason: `Unknown place "${place}"` };
+    if (!b) return { status: 'invalid', reason: `Unknown place "${place}" — use scout(north|east|northeast|...) to discover new places` };
     if (verb === 'search') {
       const itemInB = supplies.find((it) => !it.taken && it.buildingId === b.id && (it.reservedBy === -1 || it.reservedBy === s.id));
       if (itemInB) return { status: 'action', action: { type: 'loot', target: itemInB } };
@@ -332,15 +503,9 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     const dest = pick(b.interiorTiles) || b.centerTile;
     return { status: 'action', action: { type: 'goto', target: { tx: dest.tx, tz: dest.tz, buildingId: b.id, label: b.name } } };
   }
-  if (verb === 'follow') {
-    const other = findSurvivorByName(args.survivor || args.target, s.id);
-    if (!other) return { status: 'invalid', reason: 'Survivor to follow not found' };
-    const ot = worldToTile(other.x, other.z);
-    const adj = getAdjacentWalkableTile(ot.tx, ot.tz, worldToTile(s.x, s.z).tx, worldToTile(s.x, s.z).tz, false) || ot;
-    return { status: 'action', action: { type: 'goto', target: { tx: adj.tx, tz: adj.tz, buildingId: -1, label: `follow ${other.name}` } } };
-  }
   if (verb === 'pick_up') {
-    const want = String(args.item || '').toLowerCase();
+    let want = String(args.item || '').toLowerCase();
+    if (want === 'medkit') want = 'bandage';
     const list = want && ITEM_META[want] ? [want] : Object.keys(ITEM_META);
     const itm = findNearestSupply(s, list, []);
     if (!itm) return { status: 'invalid', reason: `No ${want || 'item'} available nearby` };
@@ -368,9 +533,34 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
       if (exists) return false;
       return !wantType || x.structureType.includes(wantType);
     });
-    if (!bp) return { status: 'invalid', reason: `No blueprint slot for "${wantType || 'structure'}"` };
-    if (!hasResources(s, bp.cost)) return { status: 'invalid', reason: `Missing materials to build ${bp.label}` };
+    if (!bp) return { status: 'invalid', reason: `No open blueprint slot for "${wantType || 'structure'}"` };
+    if (!hasResources(s, bp.cost)) return { status: 'invalid', reason: `Need ${Object.entries(bp.cost).map(([k, v]) => `${v} ${k}`).join(', ')} to build ${bp.label}` };
     return { status: 'action', action: { type: 'build', target: { ...bp } } };
+  }
+  if (verb === 'upgrade') {
+    const wantType = String(args.type || '').toLowerCase();
+    for (const st of structures) {
+      if (st.hp <= 0 || st.tier >= st.maxTier) continue;
+      if (wantType && !st.type.includes(wantType)) continue;
+      let cost = null;
+      if ((st.type === 'wall' || st.type === 'gate') && st.tier === 1) cost = { concrete: 2 };
+      else if ((st.type === 'wall' || st.type === 'gate') && st.tier === 2) cost = { steel: 2 };
+      else if (st.type === 'watchtower' && st.tier === 1) cost = { steel: 2 };
+      if (cost && hasResources(s, cost)) {
+        return { status: 'action', action: { type: 'upgrade', target: { structureId: st.id, cost, buildingId: homeBase ? homeBase.id : -1 } } };
+      }
+    }
+    return { status: 'invalid', reason: `Need 2 concrete (for Tier 2) or 2 steel (for Tier 3) to upgrade ${wantType || 'structure'}` };
+  }
+  if (verb === 'build_road') {
+    if (!homeBase) return { status: 'invalid', reason: 'No Home Base to connect road from' };
+    const destB = findBuildingByQuery(args.place || args.to || args.building) || buildings.find((b) => ['police', 'grocery', 'hardware', 'pharmacy'].includes(b.type) && !securedRoutes.has(`${homeBase.id}->${b.id}`));
+    if (!destB || destB.id === homeBase.id) return { status: 'invalid', reason: 'Need a valid destination landmark for Safe Road' };
+    if (securedRoutes.has(`${homeBase.id}->${destB.id}`)) return { status: 'invalid', reason: `Safe Road to ${destB.name} is already built` };
+    const roadCost = { wood: 3 };
+    if (!hasResources(s, roadCost)) return { status: 'invalid', reason: 'Need 3 wood to build Safe Road' };
+    const dr = homeBase.doors[0] || homeBase.centerTile;
+    return { status: 'action', action: { type: 'secureRoad', target: { fromId: homeBase.id, toId: destB.id, tx: dr.tx, tz: dr.tz, buildingId: homeBase.id, cost: roadCost } } };
   }
   if (verb === 'repair') {
     const dmg = structures.find((st) => st.hp > 0 && st.hp < st.maxHp * 0.9);
@@ -379,26 +569,31 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     return { status: 'action', action: { type: 'repair', target: { structureId: dmg.id, buildingId: homeBase ? homeBase.id : -1 } } };
   }
   if (verb === 'barricade') {
-    if (!homeBase || (s.inventory.wood || 0) <= 0) return { status: 'invalid', reason: 'Need wood and a home base to barricade' };
+    if (!homeBase || !hasResources(s, { wood: 1 })) return { status: 'invalid', reason: 'Need 1 wood to barricade base door' };
     const dr = homeBase.doors.find((d) => !d.barricade || d.barricade.hp < d.barricade.maxHp);
     if (!dr) return { status: 'invalid', reason: 'All base doors already barricaded' };
     return { status: 'action', action: { type: 'barricade', target: { kind: 'door', obj: dr } } };
   }
   if (verb === 'craft') {
-    if (!baseWorkbench || baseWorkbench.hp <= 0) return { status: 'invalid', reason: 'Build a Base Workbench first' };
+    // No Workbench needed! Craft Wood Armour (2 wood) or Steel Armour (2 steel) directly!
     const want = String(args.item || 'armor').toLowerCase();
-    if (want.includes('weapon') && s.inventory.tools > 0 && s.weaponLevel < 3) {
-      return { status: 'action', action: { type: 'craft', target: { item: 'weapon', tx: baseWorkbench.tx, tz: baseWorkbench.tz, buildingId: homeBase.id } } };
+    const cur = worldToTile(s.x, s.z);
+    if ((want.includes('steel') || s.armorTier >= 2) && s.armorTier < 3) {
+      if (hasResources(s, ARMOR_TIERS[3].cost)) {
+        return { status: 'action', action: { type: 'craft', target: { item: 'armor_t3', tier: 3, tx: cur.tx, tz: cur.tz, buildingId: -1 } } };
+      }
+      return { status: 'invalid', reason: 'Need 2 steel to craft Tier 3 Steel Armour' };
     }
-    const nextTier = Math.min(3, s.armorTier + 1);
-    const rec = ARMOR_TIERS[nextTier];
-    if (rec && hasResources(s, rec.cost)) {
-      return { status: 'action', action: { type: 'craft', target: { item: `armor_t${nextTier}`, tier: nextTier, tx: baseWorkbench.tx, tz: baseWorkbench.tz, buildingId: homeBase.id } } };
+    if (s.armorTier < 1) {
+      if (hasResources(s, ARMOR_TIERS[1].cost)) {
+        return { status: 'action', action: { type: 'craft', target: { item: 'armor_t1', tier: 1, tx: cur.tx, tz: cur.tz, buildingId: -1 } } };
+      }
+      return { status: 'invalid', reason: 'Need 2 wood to craft Tier 1 Wood Armour' };
     }
-    return { status: 'invalid', reason: `Missing materials to craft ${want}` };
+    return { status: 'invalid', reason: 'Already wearing Tier 1+ armour — loot a Police Vest (Tier 2) or craft Steel Armour (2 steel)' };
   }
 
   return { status: 'invalid', reason: `Unknown verb "${verb}"` };
 }
 
-export { deliverSpeech, executeVerbAction, runCloseRangeVerbNow };
+export { deliverSpeech, executeVerbAction, findNearestChoppableTree, runCloseRangeVerbNow };

@@ -14,26 +14,51 @@ import { updateSpeechBubbles } from './bubbles.js';
 import { initDiariesDrawerUI, updateOpinionIcons } from './memory.js';
 import { updateInfections } from './infection.js';
 import { checkEpisodeEnd, isEpisodeEnded, showEpisodeDawnCard } from './overlay.js';
-import { checkRandomDayEvent, getActiveEventSummary, updateEvents } from './events.js';
+import { checkRandomDayEvent, getActiveEventSummary, getRescueChopperState, updateEvents } from './events.js';
 
-// === FIX_7_SPEED_CONTROL === (1x / 2x / 4x simulation speed toggle)
+// === SPEED_CONTROL === (1x / 2x / 4x simulation speed toggle)
 const SPEED_STEPS = [1, 2, 4];
 let speedStepIdx = 0;
 let userSpeedMul = 1;
 const speedBtnEl = document.getElementById('speed-btn');
-const storySpeedBtnEl = document.getElementById('story-speed-btn');
 
 function cycleSimSpeed() {
   ensureAudio();
   speedStepIdx = (speedStepIdx + 1) % SPEED_STEPS.length;
   userSpeedMul = SPEED_STEPS[speedStepIdx];
-  const label = `${userSpeedMul}x`;
-  if (speedBtnEl) speedBtnEl.textContent = label;
-  if (storySpeedBtnEl) storySpeedBtnEl.textContent = label;
+  if (speedBtnEl) speedBtnEl.textContent = `Speed: ${userSpeedMul}x`;
   playSound('loot');
 }
 if (speedBtnEl) speedBtnEl.addEventListener('click', cycleSimSpeed);
-if (storySpeedBtnEl) storySpeedBtnEl.addEventListener('click', cycleSimSpeed);
+
+// === LIVE_MATERIALS_BAR === (Always-visible clean resource readout: Team Wood/Concrete/Steel + Active Survivor Bag!)
+const matTotalsEl = document.getElementById('mat-totals');
+const matCarryEl = document.getElementById('mat-carry');
+let matRefreshAccum = 0;
+
+function updateMaterialsBar(activeFollow) {
+  if (!matTotalsEl) return;
+  let wood = baseStash.wood || 0;
+  let concrete = baseStash.concrete || 0;
+  let steel = baseStash.steel || 0;
+  for (const s of survivors) {
+    if (s.dead || s.extracted) continue;
+    wood += s.inventory.wood || 0;
+    concrete += s.inventory.concrete || 0;
+    steel += s.inventory.steel || 0;
+  }
+  matTotalsEl.textContent = `🪵 ${wood}  ·  🧱 ${concrete}  ·  🔩 ${steel}`;
+  if (matCarryEl) {
+    if (activeFollow && !activeFollow.dead && !activeFollow.extracted) {
+      const inv = activeFollow.inventory;
+      const axeTag = activeFollow.weapons?.includes('axe') ? ' 🪓' : '';
+      matCarryEl.textContent = `${activeFollow.name}: 🪵${inv.wood || 0} 🧱${inv.concrete || 0} 🔩${inv.steel || 0} · 🩹${inv.bandage || 0} 💧${inv.water || 0}${axeTag}`;
+      matCarryEl.style.display = 'block';
+    } else {
+      matCarryEl.style.display = 'none';
+    }
+  }
+}
 
 // === DEBUG PANEL TOGGLE (?debug=1) ===
 if (DEBUG_MODE) {
@@ -41,11 +66,12 @@ if (DEBUG_MODE) {
   if (dbgPanel) dbgPanel.classList.add('open');
 }
 
-// === DAWN HOOK (Nightly diaries/memory summary, Episode Dawn Card, Random World Events!) ===
+// === DAWN HOOK (Nightly diaries/memory summary, Episode Dawn Card, Random Events & Day 30 Rescue Chopper!) ===
 setOnDawnCallback(async (newDay) => {
   await summarizeNightAllSurvivors(newDay - 1);
   const aliveCount = survivors.filter((s) => !s.dead).length;
-  if (!checkEpisodeEnd(newDay, survivors, getTotalZombieKills())) {
+  const chopperDeparted = getRescueChopperState().state === 'departed';
+  if (!checkEpisodeEnd(newDay, survivors, getTotalZombieKills(), chopperDeparted)) {
     showEpisodeDawnCard(newDay, aliveCount, showDayTitleCard);
     checkRandomDayEvent(newDay);
   }
@@ -72,11 +98,11 @@ function stepSim(dt) {
   updateSparks(dt);
   updateArmorDebris(dt);
   updateInfections(dt, survivors, spawnZombieAtWorld, (s) => clearSurvivorAction(s));
-  updateEvents(dt);
+  updateEvents(dt, dayCount, hour);
 
-  // Check if all survivors died mid-day
-  if (survivors.every((s) => s.dead)) {
-    checkEpisodeEnd(dayCount, survivors, getTotalZombieKills());
+  const chopperDeparted = getRescueChopperState().state === 'departed';
+  if (chopperDeparted || survivors.every((s) => s.dead)) {
+    checkEpisodeEnd(dayCount, survivors, getTotalZombieKills(), chopperDeparted);
   }
 }
 
@@ -85,7 +111,6 @@ function animate(nowMs) {
   const frameDt = Math.min(0.1, (nowMs - lastFrameMs) / 1000);
   lastFrameMs = nowMs;
 
-  // Slow-mo temporarily overrides userSpeedMul so dramatic 0.3x kills stay cinematic even at 4x!
   const effectiveSpeed = slowMoTimer > 0 ? simTimeScale : (simTimeScale * userSpeedMul);
   const simDt = frameDt * effectiveSpeed;
   accumulator = Math.min(accumulator + simDt, FIXED_DT * 6);
@@ -113,6 +138,13 @@ function animate(nowMs) {
   updateDistrictChunks(focusX, focusZ);
   updateBuildingRoofs(frameDt, viewState);
   updateGasCanopyFade(frameDt, viewState);
+
+  matRefreshAccum += frameDt;
+  if (matRefreshAccum >= 0.25) {
+    matRefreshAccum = 0;
+    updateMaterialsBar(activeFollow);
+  }
+
   renderer.render(scene, camera);
 }
 
@@ -120,18 +152,17 @@ async function startSimulation() {
   document.body.classList.add('story-mode');
   initDiariesDrawerUI();
   updateAIStatusHUD();
-  logEvent(`Zombie Survival Sim v0.9 — 160x160 Map + AI Brain (seed ${SEED}, Day ${START_DAY}).`);
-  logEvent('Starter Base: Maple House (Suburb). Police Station ~31m NE · Hospital NW · Army Base far NE.', 'build');
+  logEvent(`Zombie Survival Sim v0.9.4 — Pure AI Sandbox (seed ${SEED}, Day ${START_DAY}).`);
+  logEvent('Goal: Survive until Day 30 Rescue Helicopter! Wood → Concrete → Steel.', 'build');
 
-  // Await model preloading ONCE at startup before spawning entities!
   await preloadAllModels();
 
   const starterBase = buildings.find((b) => b.name === STARTER_BASE_NAME) || buildings[0];
   claimHomeBase(starterBase, 'Team', true);
 
-  // Garrison Army Base (Soldier Zombies +50% HP), Hospital, Police Station + edge roamers!
   spawnDistrictGarrisons();
   for (let i = 0; i < 4; i++) spawnZombieAtEdge();
+  updateMaterialsBar(survivors[0]);
 
   lastFrameMs = performance.now();
   requestAnimationFrame(animate);

@@ -107,7 +107,7 @@ const MAP_SIZE = 160;
 const HALF_MAP = MAP_SIZE / 2;
 const FIXED_DT = 1 / 30;
 const GAME_SECONDS_PER_REAL_SEC = 360;
-const MAX_ZOMBIES = HIGH_QUALITY ? 74 : 56;
+const MAX_ZOMBIES = HIGH_QUALITY ? 90 : 68;
 
 function createRng(seedValue) {
   let a = seedValue >>> 0;

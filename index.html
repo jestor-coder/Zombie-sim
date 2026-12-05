@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <link rel="manifest" href="./manifest.json" />
 <link rel="stylesheet" href="./styles/main.css" />
-<title>Zombie Survival Sim v0.9 — AI Brain, 160x160 Town & Infection</title>
+<title>Zombie Survival Sim v0.9.4 — Pure AI Sandbox</title>
 <script type="importmap">
 {
   "imports": {
@@ -19,35 +19,53 @@
 </script>
 </head>
 <body>
+  <!-- === CLEAN_MINIMAL_HUD === (Only Day/Alive, Materials Strip, and a single ☰ Menu button!) -->
   <div id="top-bar">
     <span id="phase-dot"></span>
     <span id="clock-text">Day 1 · 08:00</span>
     <span id="counts-pill">3 Alive · 0 Z</span>
   </div>
-  <!-- === PHONE_TOP_ROW_UI === (Single non-wrapping horizontal scrollable toolbar on phones) -->
-  <div id="free-toolbar">
-    <button id="cam-btn" type="button" aria-label="Switch camera view">Cam: Free</button>
-    <button id="diaries-btn" type="button" aria-label="Read survivor diaries">📖 0</button>
-    <button id="ai-key-btn" type="button" aria-label="AI API key settings">🔑 AI</button>
-    <button id="speed-btn" type="button" aria-label="Cycle simulation speed">1x</button>
-    <button id="mute-btn" type="button" aria-label="Toggle sound">Sound: ON</button>
-    <button id="fs-btn" type="button" aria-label="Toggle fullscreen">⛶</button>
+
+  <div id="materials-bar" aria-live="polite">
+    <div id="mat-totals">🪵 4  ·  🧱 0  ·  🔩 0</div>
+    <div id="mat-carry"></div>
   </div>
+
+  <button id="menu-toggle-btn" type="button" aria-label="Open controls menu" title="Controls Menu">☰</button>
+
+  <!-- All secondary controls neatly tucked behind ☰ -->
+  <div id="controls-drawer" role="menu">
+    <div class="cd-head"><span>Controls</span></div>
+    <div class="menu-grid">
+      <button id="mode-btn" class="m-btn active" type="button">Story Mode</button>
+      <button id="cam-btn" class="m-btn" type="button">Cam: Free</button>
+      <button id="speed-btn" class="m-btn" type="button">Speed: 1x</button>
+      <button id="fs-btn" class="m-btn" type="button">⛶</button>
+      <button id="ai-key-btn" class="m-btn" type="button">🔑 AI</button>
+      <button id="diaries-btn" class="m-btn" type="button">📖 0</button>
+      <button id="rec-story-btn" class="m-btn" type="button">● Rec</button>
+      <button id="clips-btn" class="m-btn" type="button">Clips (0)</button>
+      <button id="mute-btn" class="m-btn" type="button">Sound: ON</button>
+      <button id="clean-btn" class="m-btn" type="button">Clean HUD</button>
+    </div>
+  </div>
+
   <div id="stats-panel" aria-live="polite">
-    <div class="sp-head"><span id="sp-name">Rex [GUN]</span><span class="sp-act" id="sp-act">SCOUT</span></div>
+    <div class="sp-head"><span id="sp-name">Rex</span><span class="sp-act" id="sp-act">IDLE</span></div>
     <div class="sp-row"><span class="sp-lbl">HP</span><div class="sp-track"><div class="sp-fill" id="sp-hp" style="background:#f26b6b;width:100%"></div></div></div>
     <div class="sp-row"><span class="sp-lbl">FOOD</span><div class="sp-track"><div class="sp-fill" id="sp-hng" style="background:#f4a259;width:100%"></div></div></div>
     <div class="sp-row"><span class="sp-lbl">WATR</span><div class="sp-track"><div class="sp-fill" id="sp-thr" style="background:#4eb5f1;width:100%"></div></div></div>
     <div class="sp-row"><span class="sp-lbl">ENGY</span><div class="sp-track"><div class="sp-fill" id="sp-eng" style="background:#6ee09a;width:100%"></div></div></div>
     <div class="sp-row"><span class="sp-lbl">FEAR</span><div class="sp-track"><div class="sp-fill" id="sp-fer" style="background:#c689f2;width:10%"></div></div></div>
-    <div class="sp-meta"><span id="sp-gear">ARM:0 AM:14 W1</span><span id="sp-bag">BAG:2/4 BAT:100%</span></div>
-    <div class="sp-mats" id="sp-mats">W:0 S:0 N:0 C:0 CL:0 T:0</div>
+    <div class="sp-meta"><span id="sp-gear">BAT(∞) ARM:T0</span><span id="sp-bag">BAG:4/8 BAT:100%</span></div>
+    <div class="sp-mats" id="sp-mats">🪵1  🧱0  🔩0  🩹1  💊0</div>
+    <div class="sp-thought" id="sp-thought"></div>
   </div>
   <div id="event-log" aria-live="polite"></div>
 
   <div id="start-overlay">
     <h1>JELLY ZOMBIE SURVIVAL</h1>
-    <p>Watch pastel jelly survivors scavenge, build a fortified compound, craft armour, and fight growing zombie hordes.</p>
+    <p>Pure AI Sandbox: Equal start, zero preset roles, fog-of-war town. Survive the escalating hordes until the Day 30 Rescue Helicopter.</p>
     <div class="start-btns">
       <button id="start-story-btn" class="start-btn primary" type="button">🎬 STORY MODE (Auto Director)</button>
       <button id="start-free-btn" class="start-btn secondary" type="button">🖐 FREE CAM (Touch)</button>
@@ -59,7 +77,8 @@
 
   <div id="lower-third">
     <div id="lt-title">STORY MODE</div>
-    <div id="lt-sub">Pineview Hotel · Dawn</div>
+    <div id="lt-thought"></div>
+    <div id="lt-sub">Maple Suburb · Dawn</div>
   </div>
 
   <div id="day-title-card">
@@ -68,24 +87,14 @@
     <div id="day-title-quote"></div>
   </div>
 
-  <div id="story-controls">
-    <button id="mode-btn" class="sc-btn active" type="button" title="Switch Story Mode / Free Cam">Story Mode</button>
-    <button id="story-speed-btn" class="sc-btn" type="button" title="Cycle 1x / 2x / 4x speed">1x</button>
-    <button id="rec-story-btn" class="sc-btn" type="button" title="Record full Story Mode video">● Rec</button>
-    <button id="clips-btn" class="sc-btn" type="button" title="View auto-saved highlight clips">Clips (0)</button>
-    <button id="story-diaries-btn" class="sc-btn" type="button" title="Read & copy survivor diaries">Diaries (0)</button>
-    <button id="story-ai-btn" class="sc-btn" type="button" title="Local AI API key settings">🔑 AI</button>
-    <button id="story-fs-btn" class="sc-btn" type="button" title="Toggle fullscreen">⛶</button>
-    <button id="clean-btn" class="sc-btn" type="button" title="Hide all UI for clean recording">Clean</button>
-  </div>
-  <div id="clean-restore-hotspot" title="Tap to restore UI"></div>
+  <div id="clean-restore-hotspot" title="Tap top-right to restore HUD"></div>
 
   <div id="clips-drawer">
     <div class="cd-head">
       <span>Highlight Clips</span>
       <button id="dl-all-clips-btn" class="sc-btn" type="button">Download All</button>
     </div>
-    <div id="clips-list"><div style="font-size:11px;color:#9fb3cc;">High-action events auto-save here (5–12s .webm).</div></div>
+    <div id="clips-list"><div style="font-size:11px;color:#9fb3cc;">Key moments (fights, chopping, roads, betrayals) auto-save here.</div></div>
   </div>
   <div id="rec-toast"></div>
 
@@ -149,10 +158,10 @@
     </div>
   </div>
 
-  <!-- Tiny AI Status + Call Counter -->
-  <div id="ai-status-hud" class="ai-hud off">AI OFF (no key) · 0</div>
+  <!-- Tiny AI Status Pill -->
+  <div id="ai-status-hud" class="ai-hud off">DEMO AI</div>
 
-  <!-- Survivor Diaries Drawer (Readable & Copyable for Video Narration) -->
+  <!-- Survivor Diaries Drawer -->
   <div id="diaries-drawer">
     <div class="cd-head">
       <span>📖 Survivor Diaries</span>
@@ -161,13 +170,13 @@
     <div id="diaries-list"><div style="font-size:11px;color:#9fb3cc;">Survivor diary entries appear each night.</div></div>
   </div>
 
-  <!-- AI Debug Log Panel (Enabled via ?debug=1) -->
+  <!-- AI Debug Log Panel (?debug=1) -->
   <div id="ai-debug-panel">
     <div class="cd-head"><span>🐞 AI Prompt / Reply Log (?debug=1)</span></div>
     <div id="ai-debug-log"></div>
   </div>
 
-  <!-- Episode End Screen (Day 30 or All Dead) -->
+  <!-- Episode End Screen (Day 30 Rescue Helicopter or All Dead) -->
   <div id="episode-end-screen">
     <div class="end-card">
       <h2 id="end-title">EPISODE COMPLETE</h2>

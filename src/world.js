@@ -1283,7 +1283,11 @@ for (const t of treeSpots) {
     fb.add(c1, c2);
   }
   fb.scale.setScalar(t.scale);
-  registerPropSlot(t.isRound ? 'tree1' : 'tree2', x, z, rng() * Math.PI * 2, 2.8 * t.scale, 1.8 * t.scale, 1.9 * t.scale, 1.9 * t.scale, fb);
+  const treeGroup = registerPropSlot(t.isRound ? 'tree1' : 'tree2', x, z, rng() * Math.PI * 2, 2.8 * t.scale, 1.8 * t.scale, 1.9 * t.scale, 1.9 * t.scale, fb);
+  t.wx = x;
+  t.wz = z;
+  t.group = treeGroup;
+  t.chopped = false;
 }
 
 // 3. Farm Water Pump, Crop Rows & Wooden Fences
@@ -1585,14 +1589,31 @@ function updateIndoorCutaway(camX, camZ, focusX, focusZ, buildingId, force = fal
   }
 }
 
+function chopTreeAt(tree) {
+  if (!tree || tree.chopped) return false;
+  tree.chopped = true;
+  if (tree.group) tree.group.visible = false;
+  if (tree.tz >= 0 && tree.tz < MAP_SIZE && tree.tx >= 0 && tree.tx < MAP_SIZE) {
+    mapGrid[tree.tz][tree.tx] = TILE_GRASS;
+  }
+  // Leave a cute low tree stump behind!
+  const stump = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.18, 0.24, 0.24, 7),
+    new THREE.MeshLambertMaterial({ color: 0x785239 })
+  );
+  stump.position.set(tree.wx, 0.14, tree.wz);
+  getDistrictDetailGroup(tree.wx, tree.wz).add(stump);
+  return true;
+}
+
 export {
   DISTRICTS, POLICE_ARMOURY_DOOR, STARTER_BASE_NAME,
   TILE_DOOR, TILE_FLOOR, TILE_GRASS, TILE_PARK_PATH, TILE_ROAD, TILE_SIDEWALK, TILE_WALL,
   WALL_H, addEdgeOutline, armInst, bedSpots, bedsideLampMat, buildingGrid,
-  buildingRoomLights, buildings, bulbInst, bulbMat, carSpots, districtChunks,
+  buildingRoomLights, buildings, bulbInst, bulbMat, carSpots, chopTreeAt, districtChunks,
   doors, dummy, extWallSegments, farmWaterPumpTile, forestWoodSpots, getDistrictAtTile, getDistrictAtWorld,
   intersectionLights, lightPoolMat, lockedDoors, makeContactShadow, mapGrid,
-  poleInst, roomGlowMats, shelfSpots, swappableProps, tmpColor,
+  poleInst, roomGlowMats, shelfSpots, swappableProps, tmpColor, treeSpots,
   updateBuildingRoofs, updateDistrictChunks, updateGasCanopyFade, updateIndoorCutaway, validLights,
   windowMat, worldGroup
 };

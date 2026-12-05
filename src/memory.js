@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { tileToWorld } from './config.js';
 
 // === MEMORY_AND_DIARIES ===
 const allDiaries = []; // { day, author, text }
@@ -12,24 +13,41 @@ const MOOD_ICONS = {
   neutral: '😐'
 };
 
+const BUILDING_DISCOVERY_NOTES = {
+  police:       'Police Precinct — pistols, ammo, Police Vests & locked armoury with small STEEL stash.',
+  grocery:      'Grocery Store — food and water shelves.',
+  pharmacy:     'Pharmacy — bandages and flares.',
+  hardware:     'Hardware Store — Fire Axes (chop trees for wood!), CONCRETE bags & loose wood.',
+  gas:          'Gas Station — concrete bags, water, bandages & flares.',
+  hotel:        'Pineview Hotel — fast-recovery beds & backpacks.',
+  mall:         'Small Mall — Fire Axes, backpacks, loose wood, bandages, food & water.',
+  hospital:     'St. Jude Hospital — lab with ANTIBIOTICS (only infection cure!) & bandages — zombies inside!',
+  farmhouse:    'Edgewater Farmhouse — food & water.',
+  barn:         'Red Barn — Fire Axes, wood & concrete bags.',
+  army_armoury: 'Fort Echo Army Armoury — main STEEL supply, rifles, shotguns, military armour, grenades! HEAVY soldier zombies!',
+  army_barracks:'Fort Echo Barracks — STEEL plates, military armour, beds & ammo (soldier zombies nearby!).',
+  army_command: 'Fort Echo Command — STEEL plates, grenades & supplies (soldier zombies nearby!).',
+  house:        'Suburb house — scarce loose wood, food, water & bandages.'
+};
+
 function initSurvivorMemory(s) {
+  // === FOG_OF_WAR_START === Survivors start knowing ONLY Maple House — they must scout or hear about landmarks!
   s.memory = {
     events: [],          // rolling last ~30 routine event strings
     keyEvents: [],       // PERMANENT major events (betrayals, thefts, attacks, saves, witnesses) — never overwritten!
-    recentHeard: [],     // last 4 things spoken to them
-    knownPlaces: {},     // { 'Grocery Store': '...', ... }
+    recentHeard: [],     // { speaker, text, gameSec, stamp } — auto-expires after 2 in-game hours!
+    knownPlaces: {
+      'Maple House': 'Our starter shelter & Base Crate in Maple Suburb.'
+    },
+    discoveredBuildingIds: new Set(),
+    exploredDirs: new Set(),
     lootedPlaces: {},    // { 'Maple House': 1, ... }
-    longTerm: `${s.name} woke up in Maple Suburb after the outbreak began.`,
-    plan: 'Secure water and food, check the Police Station for pistols, and fortify Maple House.',
+    lastBaseStashNote: 'not checked yet (check Maple House Base Crate)',
+    longTerm: `${s.name} woke up in Maple House after the outbreak. Rescue helicopter arrives Day 30 dawn.`,
+    plan: 'Check supplies at Maple House, scout beyond the suburbs for better gear, and survive until Day 30.',
     opinions: {},        // { [otherName]: { text: '...', mood: 'neutral' } }
     diaries: []
   };
-  s.memory.knownPlaces['Maple House'] = 'Starter home base in Maple Suburb.';
-  s.memory.knownPlaces['Grocery Store'] = 'Downtown NW — best source of WATER and FOOD.';
-  s.memory.knownPlaces['Edgewater Farm Water Pump'] = 'SE Farm yard (tile 132,133) — UNLIMITED drinkable water pump + food.';
-  s.memory.knownPlaces['Police Station'] = 'Nearby (~31 tiles NE) — pistols, ammo, vests & locked armoury.';
-  s.memory.knownPlaces['St. Jude Hospital'] = 'NW district — medkits & ANTIBIOTICS (only infection cure, zombies inside).';
-  s.memory.knownPlaces['Fort Echo Army Base'] = 'Far NE behind fence — rifles, shotguns, military armour, tough soldier zombies.';
   s.lastActionError = '';
 }
 
@@ -76,15 +94,75 @@ function hasGrudgeAgainst(s, otherName) {
   return Boolean(op && (op.mood === 'grudge' || op.mood === 'fear'));
 }
 
-function recordHeardSpeech(s, speakerName, text) {
+// === EXPIRING_RECENT_HEARD === (Timestamped so hours-old shouts expire after 2 in-game hours!)
+function recordHeardSpeech(s, speakerName, text, gameSec = 0, stampStr = '') {
   if (!s || !s.memory || !text) return;
-  s.memory.recentHeard.push(`${speakerName} said: "${String(text).trim().slice(0, 95)}"`);
-  if (s.memory.recentHeard.length > 4) s.memory.recentHeard.shift();
+  s.memory.recentHeard.push({
+    speaker: speakerName,
+    text: String(text).trim().slice(0, 95),
+    gameSec,
+    stamp: stampStr
+  });
+  if (s.memory.recentHeard.length > 5) s.memory.recentHeard.shift();
+}
+
+function getRecentHeardLines(s, nowGameSec, maxAgeGameSec = 7200) {
+  if (!s || !s.memory || !Array.isArray(s.memory.recentHeard)) return [];
+  const fresh = s.memory.recentHeard.filter((item) => {
+    if (typeof item === 'string') return true;
+    return nowGameSec <= 0 || (nowGameSec - item.gameSec) <= maxAgeGameSec;
+  });
+  s.memory.recentHeard = fresh;
+  return fresh.slice(-4).map((item) => {
+    if (typeof item === 'string') return item;
+    return `${item.stamp ? `[${item.stamp}] ` : ''}${item.speaker}: "${item.text}"`;
+  });
 }
 
 function recordKnownPlace(s, placeName, note) {
   if (!s || !s.memory || !placeName) return;
-  s.memory.knownPlaces[placeName] = String(note).slice(0, 90);
+  s.memory.knownPlaces[placeName] = String(note).slice(0, 110);
+}
+
+// === FOG_OF_WAR_DISCOVERY === (Called every ~1.2s per survivor; discovers buildings & Farm Water Pump within 24m!)
+function discoverNearbyPlaces(s, buildings, zombies, farmWaterPumpTile) {
+  if (!s || s.dead || !s.memory) return [];
+  const newlyFound = [];
+  if (!s.memory.discoveredBuildingIds) s.memory.discoveredBuildingIds = new Set();
+
+  for (const b of buildings) {
+    if (s.memory.discoveredBuildingIds.has(b.id)) continue;
+    const cPos = tileToWorld(b.centerTile.tx, b.centerTile.tz);
+    const dist = Math.hypot(cPos.x - s.x, cPos.z - s.z);
+    if (dist <= 24) {
+      s.memory.discoveredBuildingIds.add(b.id);
+      if (b.type === 'house' && b.name !== 'Maple House') {
+        // Don't flood knownPlaces with all 11 identical houses; only note major landmarks unless close
+        if (dist <= 11) recordKnownPlace(s, b.name, BUILDING_DISCOVERY_NOTES.house);
+        continue;
+      }
+      // Count visible danger around major landmarks (e.g., Army Base soldiers, Hospital wards)
+      let nearZ = 0;
+      for (const z of zombies) {
+        if (!z.dead && Math.hypot(z.x - cPos.x, z.z - cPos.z) <= 18) nearZ++;
+      }
+      const baseNote = BUILDING_DISCOVERY_NOTES[b.type] || `${b.name} (${b.district})`;
+      const dangerNote = nearZ >= 5 ? ` [DANGER: ~${nearZ} zombies seen!]` : (nearZ > 0 ? ` [${nearZ} zombies nearby]` : '');
+      recordKnownPlace(s, b.name, `${baseNote}${dangerNote}`);
+      recordMemoryEvent(s, `Discovered ${b.name}!${dangerNote}`);
+      newlyFound.push(b.name);
+    }
+  }
+
+  if (farmWaterPumpTile && !s.memory.knownPlaces['Edgewater Farm Water Pump']) {
+    const pPos = tileToWorld(farmWaterPumpTile.tx, farmWaterPumpTile.tz);
+    if (Math.hypot(pPos.x - s.x, pPos.z - s.z) <= 24) {
+      recordKnownPlace(s, 'Edgewater Farm Water Pump', 'SE Farm yard — UNLIMITED fresh drinking water pump!');
+      recordMemoryEvent(s, 'Discovered Edgewater Farm Water Pump (unlimited water!).');
+      newlyFound.push('Edgewater Farm Water Pump');
+    }
+  }
+  return newlyFound;
 }
 
 // === LOOTED_PLACES_MEMORY ===
@@ -156,10 +234,10 @@ function writeFallbackNightDiary(s, dayNum) {
     : `Day ${dayNum}: Kept my head down and survived another day.`;
   s.memory.longTerm = `${s.memory.longTerm.slice(-260)} ${summary}`.trim().slice(-420);
   const moodLine = s.infected
-    ? `I'm hiding this bite... I desperately need antibiotics from the hospital.`
+    ? `I'm hiding this bite... I desperately need antibiotics.`
     : s.health < 50
       ? `Hurt and tired, barely held together today.`
-      : `Day ${dayNum} survived. ${recent[recent.length - 1] || 'Still holding the line at base.'}`;
+      : `Day ${dayNum} survived. ${recent[recent.length - 1] || 'Still holding out until Day 30.'}`;
   addDiaryEntry(s, dayNum, moodLine);
   if (s.memory.events.length > 12) {
     s.memory.events = s.memory.events.slice(-10);
@@ -218,9 +296,7 @@ function updateOpinionIcons(allSurvivors, activeFocusSurvivor) {
 function renderDiariesDrawer() {
   const listEl = document.getElementById('diaries-list');
   const btnFree = document.getElementById('diaries-btn');
-  const btnStory = document.getElementById('story-diaries-btn');
   if (btnFree) btnFree.textContent = `📖 ${allDiaries.length}`;
-  if (btnStory) btnStory.textContent = `Diaries (${allDiaries.length})`;
   if (!listEl) return;
 
   if (!allDiaries.length) {
@@ -239,11 +315,15 @@ function renderDiariesDrawer() {
 function initDiariesDrawerUI() {
   const drawerEl = document.getElementById('diaries-drawer');
   const btnFree = document.getElementById('diaries-btn');
-  const btnStory = document.getElementById('story-diaries-btn');
   const copyBtn = document.getElementById('copy-diaries-btn');
-  const toggle = () => { if (drawerEl) drawerEl.classList.toggle('open'); };
+  const toggle = () => {
+    const cd = document.getElementById('controls-drawer');
+    const mb = document.getElementById('menu-toggle-btn');
+    if (cd) cd.classList.remove('open');
+    if (mb) mb.textContent = '☰';
+    if (drawerEl) drawerEl.classList.toggle('open');
+  };
   if (btnFree) btnFree.addEventListener('click', toggle);
-  if (btnStory) btnStory.addEventListener('click', toggle);
   if (copyBtn) {
     copyBtn.addEventListener('click', () => {
       const txt = allDiaries.slice().reverse().map((d) => `[Day ${d.day} - ${d.author}] ${d.text}`).join('\n');
@@ -259,9 +339,9 @@ function initDiariesDrawerUI() {
 }
 
 export {
-  MOOD_ICONS, addDiaryEntry, getAllDiaries, getLatestDiaryQuote, getLootedPlacesList,
-  hasGrudgeAgainst, initDiariesDrawerUI, initSurvivorMemory, markPlaceLooted,
-  recordHeardSpeech, recordKnownPlace, recordMemoryEvent, recordPermanentMemory,
-  recordWitnessedCrime, renderDiariesDrawer, setSurvivorOpinion,
-  updateOpinionIcons, writeFallbackNightDiary
+  MOOD_ICONS, addDiaryEntry, discoverNearbyPlaces, getAllDiaries, getLatestDiaryQuote,
+  getLootedPlacesList, getRecentHeardLines, hasGrudgeAgainst, initDiariesDrawerUI,
+  initSurvivorMemory, markPlaceLooted, recordHeardSpeech, recordKnownPlace,
+  recordMemoryEvent, recordPermanentMemory, recordWitnessedCrime, renderDiariesDrawer,
+  setSurvivorOpinion, updateOpinionIcons, writeFallbackNightDiary
 };

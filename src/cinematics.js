@@ -21,6 +21,7 @@ const cleanBtnEl = document.getElementById('clean-btn');
 const cleanRestoreEl = document.getElementById('clean-restore-hotspot');
 const lowerThirdEl = document.getElementById('lower-third');
 const ltTitleEl = document.getElementById('lt-title');
+const ltThoughtEl = document.getElementById('lt-thought');
 const ltSubEl = document.getElementById('lt-sub');
 const dayTitleCardEl = document.getElementById('day-title-card');
 const dayTitleMainEl = document.getElementById('day-title-main');
@@ -93,6 +94,8 @@ modeBtnEl.addEventListener('click', () => {
 });
 cleanBtnEl.addEventListener('click', () => {
   document.body.classList.add('clean-record');
+  const dr = document.getElementById('controls-drawer');
+  if (dr) dr.classList.remove('open');
 });
 cleanRestoreEl.addEventListener('click', () => {
   document.body.classList.remove('clean-record');
@@ -170,7 +173,7 @@ const directorState = {
 };
 
 function isSurvivorAwake(s) {
-  return Boolean(s && !s.dead && !s.sleepingBed && !(s.action && s.action.type === 'sleep'));
+  return Boolean(s && !s.dead && !s.extracted && !s.sleepingBed && !(s.action && s.action.type === 'sleep'));
 }
 
 function isSurvivorOutdoors(s) {
@@ -179,10 +182,26 @@ function isSurvivorOutdoors(s) {
   return buildingGrid[t.tz][t.tx] < 0;
 }
 
+function shortModelBadge(modelName) {
+  const m = String(modelName || '').toLowerCase();
+  if (m.includes('120b')) return '120B';
+  if (m.includes('70b')) return '70B';
+  if (m.includes('27b')) return '27B';
+  if (m.includes('20b')) return '20B';
+  if (m.includes('8b')) return '8B';
+  if (m.includes('lite')) return 'Lite';
+  if (m.includes('flash')) return 'Flash';
+  if (m.includes('pro')) return 'Pro';
+  return '';
+}
+
 function formatSurvivorTag(s) {
   const sAi = getSurvivorAIConfig(s.name);
-  const provTag = (sAi.enabled || sAi.apiKey.length >= 8) ? ` · ${sAi.shortLabel}` : '';
-  return `${s.name} [${s.roleLabel}${provTag}]`;
+  if (sAi.enabled || sAi.apiKey.length >= 8) {
+    const mb = shortModelBadge(sAi.model);
+    return `${s.name} [${sAi.shortLabel}${mb ? ' ' + mb : ''}]`;
+  }
+  return s.name;
 }
 
 // Strict rotation Rex -> Maya -> Cole -> repeat: prefers OUTDOORS awake survivors; uses dollhouse indoors ONLY if nobody awake is outside!
@@ -377,12 +396,27 @@ function shotNightBaseWide(t) {
   };
 }
 
-function setCaption(title, sub) {
+function setCaption(title, sub, thought = '') {
   directorState.captionTitle = title;
   directorState.captionSub = sub;
   ltTitleEl.textContent = title;
+  if (ltThoughtEl) {
+    const cleanT = String(thought || '').trim();
+    ltThoughtEl.textContent = cleanT ? `💭 "${cleanT}"` : '';
+    ltThoughtEl.style.display = cleanT ? 'block' : 'none';
+  }
   ltSubEl.textContent = sub;
   lowerThirdEl.classList.add('visible');
+}
+
+function setLiveThoughtFor(s, thoughtText) {
+  if (!storyMode || !s || !thoughtText) return;
+  if (directorState.subject && directorState.subject.id === s.id && ltThoughtEl) {
+    const cleanT = String(thoughtText).trim().slice(0, 120);
+    ltThoughtEl.textContent = cleanT ? `💭 "${cleanT}"` : '';
+    ltThoughtEl.style.display = cleanT ? 'block' : 'none';
+    lowerThirdEl.classList.add('visible');
+  }
 }
 
 function switchToFollowSurvivor(s, titleOverride = null, subOverride = null) {
@@ -398,7 +432,8 @@ function switchToFollowSurvivor(s, titleOverride = null, subOverride = null) {
   const actLabel = s.action ? s.action.type : 'scouting';
   setCaption(
     titleOverride || formatSurvivorTag(s),
-    subOverride || `${actLabel} · HP ${Math.round(s.health)} · Water ${Math.round(s.thirst)}%`
+    subOverride || `${actLabel} · HP ${Math.round(s.health)} · Water ${Math.round(s.thirst)}%`,
+    s.lastThought || ''
   );
   refreshStatsPanelFor(s);
 }
@@ -485,9 +520,10 @@ function updateStoryDirector(dt) {
       ds.shotElapsed = 0;
       ds.eventHoldTimer = 4.6;
       ds.hardCut = true;
-      setCaption(pe.captionTitle || `${pe.subject.name} & ${pe.other.name}`, pe.captionSub || 'Talking');
+      setCaption(pe.captionTitle || `${pe.subject.name} & ${pe.other.name}`, pe.captionSub || 'Talking', pe.captionThought || pe.subject.lastThought || '');
     } else if (pe.subject && (isSurvivorAwake(pe.subject) || pe.type === 'death')) {
       switchToFollowSurvivor(pe.subject, pe.captionTitle, pe.captionSub);
+      if (pe.captionThought) setLiveThoughtFor(pe.subject, pe.captionThought);
       ds.eventHoldTimer = pe.type === 'death' ? 4.5 : 4.2;
     }
   } else {
@@ -672,7 +708,13 @@ function triggerAutoHighlight(eventType, label) {
 }
 
 recStoryBtn.addEventListener('click', toggleFullStoryRecording);
-clipsBtn.addEventListener('click', () => clipsDrawerEl.classList.toggle('open'));
+clipsBtn.addEventListener('click', () => {
+  const cd = document.getElementById('controls-drawer');
+  const mb = document.getElementById('menu-toggle-btn');
+  if (cd) cd.classList.remove('open');
+  if (mb) mb.textContent = '☰';
+  clipsDrawerEl.classList.toggle('open');
+});
 dlAllClipsBtn.addEventListener('click', () => {
   if (!savedClips.length) { showToast('No clips recorded yet.'); return; }
   savedClips.forEach((clip, idx) => {
@@ -686,4 +728,4 @@ dlAllClipsBtn.addEventListener('click', () => {
   showToast(`Downloading ${savedClips.length} clip(s)...`);
 });
 
-export { directorState, reportDirectorEvent, resolveCameraObstruction, showDayTitleCard, simTimeScale, slowMoTimer, storyMode, triggerSlowMo, updateStoryDirector };
+export { directorState, formatSurvivorTag, reportDirectorEvent, resolveCameraObstruction, setLiveThoughtFor, showDayTitleCard, simTimeScale, slowMoTimer, storyMode, triggerSlowMo, updateStoryDirector };

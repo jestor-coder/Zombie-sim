@@ -186,28 +186,20 @@ function setBaseSignVisible(visible) {
 const baseStash = {
   food: 4,
   water: 4,
-  medkit: 2,
+  bandage: 3,
   antibiotics: 0,
-  bandage: 2,
   wood: 4,
-  scrap: 2,
-  nails: 3,
   concrete: 0,
-  cloth: 2,
-  tyres: 0,
-  ammo: 18,
-  ammo_pistol: 18,
+  steel: 0,
+  ammo: 12,
+  ammo_pistol: 12,
   ammo_shotgun: 0,
   ammo_rifle: 0,
   flare: 1,
   flashlight: 0,
-  radio: 0,
-  tools: 0,
-  armor: 0,
   vest: 0,
   mil_armor: 0,
-  grenade: 0,
-  fuel: 0
+  grenade: 0
 };
 let baseCrateTile = null;
 
@@ -368,9 +360,9 @@ const baseBlueprints = []; // Planned compound build slots populated when Home B
 const armorDebris = [];
 
 const ARMOR_TIERS = {
-  1: { name: 'Tier 1 Cloth + Pot Armour',    maxDur: 65,  reduction: 0.35, color: 0xe6d5bc, cost: { cloth: 2, scrap: 1 } },
-  2: { name: 'Tier 2 Tyre + Scrap Armour',   maxDur: 115, reduction: 0.55, color: 0x3b424c, cost: { tyres: 1, scrap: 2, cloth: 1 } },
-  3: { name: 'Tier 3 Full Metal + Visor',    maxDur: 180, reduction: 0.75, color: 0x708294, cost: { scrap: 3, nails: 2, concrete: 1 } }
+  1: { name: 'Tier 1 Wood Armour',     maxDur: 70,  reduction: 0.30, color: 0xb8814a, craftable: true,  cost: { wood: 2 } },
+  2: { name: 'Tier 2 Police Vest',     maxDur: 110, reduction: 0.50, color: 0x2b559c, craftable: false, cost: null },
+  3: { name: 'Tier 3 Steel Armour',    maxDur: 200, reduction: 0.75, color: 0x738fa8, craftable: true,  cost: { steel: 2 } }
 };
 
 function spawnArmorDebris(wx, wz, colorHex, count = 4) {
@@ -473,7 +465,7 @@ function registerStructure(st) {
 function buildWallVisualForTier(tier) {
   const g = new THREE.Group();
   if (tier === 1) {
-    // Tier 1: Wooden Barricade (crossed planks + stakes)
+    // Tier 1: Wooden Wall (crossed planks + stakes)
     const woodM = new THREE.MeshLambertMaterial({ color: 0xb07c48 });
     const postM = new THREE.MeshLambertMaterial({ color: 0x6e4a2b });
     for (const px of [-0.36, 0.36]) {
@@ -489,34 +481,30 @@ function buildWallVisualForTier(tier) {
       g.add(pl);
     }
   } else if (tier === 2) {
-    // Tier 2: Scrap Wall (rusty corrugated sheet metal + steel braces)
-    const rustM = new THREE.MeshStandardMaterial({ color: 0x8a5b44, roughness: 0.72, metalness: 0.45 });
-    const braceM = new THREE.MeshStandardMaterial({ color: 0x4b5563, roughness: 0.5, metalness: 0.65 });
-    const sheet = new THREE.Mesh(new THREE.BoxGeometry(0.98, 1.85, 0.24), rustM);
-    sheet.position.y = 0.94;
-    addEdgeOutline(sheet);
-    const rib1 = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.12, 0.30), braceM);
-    rib1.position.y = 0.48;
-    const rib2 = rib1.clone();
-    rib2.position.y = 1.48;
-    const diag = new THREE.Mesh(new THREE.BoxGeometry(0.94, 0.1, 0.28), braceM);
-    diag.position.y = 0.98;
-    diag.rotation.z = 0.62;
-    g.add(sheet, rib1, rib2, diag);
-  } else {
-    // Tier 3: Concrete Wall (grey stacked blocks + iron spikes on top)
+    // Tier 2: Concrete Wall (heavy grey stacked concrete blocks)
     const concM = new THREE.MeshLambertMaterial({ color: 0x9aa3ad });
-    const darkM = new THREE.MeshLambertMaterial({ color: 0x6f7782 });
-    const spikeM = new THREE.MeshStandardMaterial({ color: 0x3b424d, roughness: 0.35, metalness: 0.78 });
+    const darkM = new THREE.MeshLambertMaterial({ color: 0x767f8a });
     for (let r = 0; r < 3; r++) {
-      const blk = new THREE.Mesh(new THREE.BoxGeometry(0.98, 0.64, 0.38), r % 2 === 0 ? concM : darkM);
-      blk.position.y = 0.34 + r * 0.66;
+      const blk = new THREE.Mesh(new THREE.BoxGeometry(0.98, 0.62, 0.34), r % 2 === 0 ? concM : darkM);
+      blk.position.y = 0.32 + r * 0.63;
       addEdgeOutline(blk);
       g.add(blk);
     }
+  } else {
+    // Tier 3: Steel Fortress Wall (riveted metallic blue-steel armour plates + iron spikes!)
+    const steelM = new THREE.MeshStandardMaterial({ color: 0x6b869e, roughness: 0.34, metalness: 0.76 });
+    const braceM = new THREE.MeshStandardMaterial({ color: 0x384959, roughness: 0.42, metalness: 0.80 });
+    const sheet = new THREE.Mesh(new THREE.BoxGeometry(0.98, 2.02, 0.38), steelM);
+    sheet.position.y = 1.02;
+    addEdgeOutline(sheet);
+    const rib1 = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.14, 0.42), braceM);
+    rib1.position.y = 0.55;
+    const rib2 = rib1.clone();
+    rib2.position.y = 1.55;
+    g.add(sheet, rib1, rib2);
     for (const sx of [-0.34, -0.11, 0.11, 0.34]) {
-      const sp = new THREE.Mesh(new THREE.ConeGeometry(0.06, 0.36, 5), spikeM);
-      sp.position.set(sx, 2.16, 0);
+      const sp = new THREE.Mesh(new THREE.ConeGeometry(0.065, 0.40, 5), braceM);
+      sp.position.set(sx, 2.22, 0);
       g.add(sp);
     }
   }
@@ -538,7 +526,7 @@ function buildBarricade(tx, tz, rotY = 0, buildingId = -1, label = 'Wooden Barri
     maxTier: 3,
     name: label,
     tx, tz, rotY, buildingId,
-    hp: 125, maxHp: 125,
+    hp: 140, maxHp: 140,
     blocksZombies: true,
     blocksSurvivors: true,
     barY: 2.25,
@@ -579,10 +567,10 @@ function buildGate(tx, tz, rotY = 0, buildingId = -1, label = 'Compound Gate') {
   return registerStructure({
     type: 'gate',
     tier: 1,
-    maxTier: 2,
+    maxTier: 3,
     name: label,
     tx, tz, rotY, buildingId,
-    hp: 185, maxHp: 185,
+    hp: 180, maxHp: 180,
     blocksZombies: true,
     blocksSurvivors: false,
     gatePivot,
@@ -903,24 +891,20 @@ function upgradeStructure(st, builderName) {
     st.group.remove(st.visualRoot);
     st.visualRoot = buildWallVisualForTier(st.tier);
     st.group.add(st.visualRoot);
-    st.maxHp = st.tier === 2 ? 240 : 420;
+    st.maxHp = st.tier === 2 ? 320 : 550;
     st.hp = st.maxHp;
-    st.name = st.tier === 2 ? 'Scrap Wall' : 'Concrete Wall';
+    st.name = st.tier === 2 ? 'Concrete Wall' : 'Steel Fortress Wall';
   } else if (st.type === 'watchtower') {
     st.group.remove(st.visualRoot);
     st.visualRoot = buildWatchtowerVisual(2);
     st.group.add(st.visualRoot);
-    st.maxHp = 380;
+    st.maxHp = 450;
     st.hp = st.maxHp;
-    st.name = 'Metal Watchtower';
+    st.name = 'Steel Watchtower';
   } else if (st.type === 'gate') {
-    st.maxHp = 340;
+    st.maxHp = st.tier === 2 ? 340 : 560;
     st.hp = st.maxHp;
-    st.name = 'Reinforced Gate';
-  } else if (st.type === 'tyrewall') {
-    st.maxHp = 320;
-    st.hp = st.maxHp;
-    st.name = 'Reinforced Tyre Wall';
+    st.name = st.tier === 2 ? 'Concrete Gate' : 'Steel Gate';
   }
   updateStructureDamageVisuals(st);
   logEvent(`${builderName} upgraded a structure to ${st.name}!`, 'build');
@@ -959,12 +943,7 @@ function damageStructure(st, amount) {
 
 function initBaseBlueprints(b) {
   baseBlueprints.length = 0;
-  // 1. Workbench inside starter base next to Base Crate
-  const wbTile = b.interiorTiles.find((t) => (!baseCrateTile || t.tx !== baseCrateTile.tx || t.tz !== baseCrateTile.tz) && t.tx >= b.x + Math.floor(b.w * 0.5)) || b.interiorTiles[1];
-  if (wbTile) {
-    baseBlueprints.push({ structureType: 'workbench', tx: wbTile.tx, tz: wbTile.tz, rotY: 0, buildingId: b.id, label: 'Base Workbench', cost: { wood: 2, nails: 1 } });
-  }
-  // 2. Gates right outside Home Base doors (automatically detects door facing side!)
+  // 1. Gates right outside Home Base doors (2 wood -> upgrade 2 concrete -> upgrade 2 steel!)
   const gateCoords = new Set();
   for (const dr of b.doors) {
     let gx = dr.tx, gz = dr.tz, rotY = 0, gLabel = 'Compound Gate';
@@ -973,35 +952,31 @@ function initBaseBlueprints(b) {
     else if (dr.tx === b.x) { gx = dr.tx - 1; rotY = Math.PI / 2; gLabel = 'West Gate'; }
     else { gx = dr.tx + 1; rotY = Math.PI / 2; gLabel = 'East Gate'; }
     gateCoords.add(`${gx},${gz}`);
-    baseBlueprints.push({ structureType: 'gate', tx: gx, tz: gz, rotY, buildingId: b.id, label: gLabel, cost: { wood: 2, nails: 1 } });
+    baseBlueprints.push({ structureType: 'gate', tx: gx, tz: gz, rotY, buildingId: b.id, label: gLabel, cost: { wood: 2 } });
   }
-  // 3. Compound perimeter walls along North & East yard edges (skipping gate tiles!)
+  // 2. Compound perimeter walls along North & East yard edges (2 wood -> 2 concrete -> 2 steel)
   for (let wx = b.x + 1; wx <= b.x + b.w - 2; wx++) {
     if (!gateCoords.has(`${wx},${b.z - 1}`)) {
-      baseBlueprints.push({ structureType: 'wall', tx: wx, tz: b.z - 1, rotY: 0, buildingId: b.id, label: 'North Compound Wall', cost: { wood: 1, nails: 1 } });
+      baseBlueprints.push({ structureType: 'wall', tx: wx, tz: b.z - 1, rotY: 0, buildingId: b.id, label: 'North Wall', cost: { wood: 2 } });
     }
   }
   for (let wz = b.z + 1; wz <= b.z + b.d - 2; wz++) {
     if (!gateCoords.has(`${b.x + b.w},${wz}`)) {
-      baseBlueprints.push({ structureType: 'wall', tx: b.x + b.w, tz: wz, rotY: Math.PI / 2, buildingId: b.id, label: 'East Compound Wall', cost: { wood: 1, nails: 1 } });
+      baseBlueprints.push({ structureType: 'wall', tx: b.x + b.w, tz: wz, rotY: Math.PI / 2, buildingId: b.id, label: 'East Wall', cost: { wood: 2 } });
     }
   }
-  // 4. Spike traps & Tyre walls on street approaches
-  baseBlueprints.push({ structureType: 'spiketrap', tx: b.x + Math.floor(b.w / 2), tz: b.z - 2, rotY: 0, buildingId: b.id, label: 'North Spike Trap', cost: { wood: 1, scrap: 1 } });
-  baseBlueprints.push({ structureType: 'spiketrap', tx: b.x + b.w + 1, tz: b.z + Math.floor(b.d / 2), rotY: 0, buildingId: b.id, label: 'East Spike Trap', cost: { wood: 1, scrap: 1 } });
-  baseBlueprints.push({ structureType: 'tyrewall', tx: b.x + 2, tz: b.z - 2, rotY: 0, buildingId: b.id, label: 'Road Tyre Wall', cost: { tyres: 1, wood: 1 } });
-  baseBlueprints.push({ structureType: 'tyrewall', tx: b.x + b.w - 2, tz: b.z - 2, rotY: 0, buildingId: b.id, label: 'East Tyre Wall', cost: { tyres: 1, wood: 1 } });
-  // 5. Watchtower at NE yard corner
-  baseBlueprints.push({ structureType: 'watchtower', tx: b.x + b.w, tz: b.z - 1, rotY: 0, buildingId: b.id, label: 'Base Watchtower', cost: { wood: 2, scrap: 1, nails: 1 } });
-  // 6. Late-game Farm & Water collector in south yard
-  baseBlueprints.push({ structureType: 'farm', tx: b.x + 2, tz: b.z + b.d, rotY: 0, buildingId: b.id, label: 'Farm & Water Collector', cost: { wood: 2, cloth: 1 } });
+  // 3. Spike traps on street approaches (2 wood)
+  baseBlueprints.push({ structureType: 'spiketrap', tx: b.x + Math.floor(b.w / 2), tz: b.z - 2, rotY: 0, buildingId: b.id, label: 'North Spike Trap', cost: { wood: 2 } });
+  baseBlueprints.push({ structureType: 'spiketrap', tx: b.x + b.w + 1, tz: b.z + Math.floor(b.d / 2), rotY: 0, buildingId: b.id, label: 'East Spike Trap', cost: { wood: 2 } });
+  // 4. Watchtower at NE yard corner (3 wood -> upgrade 2 steel!)
+  baseBlueprints.push({ structureType: 'watchtower', tx: b.x + b.w, tz: b.z - 1, rotY: 0, buildingId: b.id, label: 'Base Watchtower', cost: { wood: 3 } });
 }
 
 function getWatchtowerVisionBonus() {
   let bonus = 0;
   for (const st of structures) {
     if (st.hp > 0 && st.type === 'watchtower') {
-      bonus = Math.max(bonus, st.tier >= 2 ? 8 : 5);
+      bonus = Math.max(bonus, st.tier >= 2 ? 9 : 5);
     }
   }
   return bonus;
