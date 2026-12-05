@@ -17,7 +17,8 @@ let nextEventDay = randInt(2, 4);
 let activeEventSummary = '';
 const airdropBeacons = [];
 
-const RESCUE_LZ_TILE = { tx: 96, tz: 103, label: 'Downtown Park LZ' };
+// === FIX_1_RESCUE_LZ_PATHING === (Placed on walkable Downtown Park path beside the pond — NOT in TILE_WATER!)
+const RESCUE_LZ_TILE = { tx: 96, tz: 107, label: 'Downtown Park LZ' };
 const rescueChopper = {
   state: 'waiting', // 'waiting' | 'descending' | 'landed' | 'departing' | 'departed'
   group: null,
@@ -26,6 +27,7 @@ const rescueChopper = {
   beaconMesh: null,
   pos: tileToWorld(RESCUE_LZ_TILE.tx, RESCUE_LZ_TILE.tz),
   alt: 36,
+  landedAtGameSec: -1,
   departTimer: 0,
   boardedNames: []
 };
@@ -125,24 +127,27 @@ function triggerRescueHelicopterArrival() {
   broadcastEventToAllSurvivors(msg);
   for (const s of survivors) {
     if (!s.dead && !s.extracted) {
-      recordKnownPlace(s, 'Rescue Helicopter', `${RESCUE_LZ_TILE.label} (tile ${RESCUE_LZ_TILE.tx},${RESCUE_LZ_TILE.tz}) — BOARD BEFORE 18:00 TO ESCAPE!`);
-      interruptSurvivorAI(s, 'RESCUE HELICOPTER landed at Downtown Park LZ!', { keepPath: false });
+      recordKnownPlace(s, 'Downtown Park LZ', `Rescue Helicopter LZ (tile ${RESCUE_LZ_TILE.tx},${RESCUE_LZ_TILE.tz}) — BOARD BEFORE 18:00 TO ESCAPE!`);
+      recordKnownPlace(s, 'Rescue Helicopter', `Downtown Park LZ (tile ${RESCUE_LZ_TILE.tx},${RESCUE_LZ_TILE.tz}) — BOARD BEFORE 18:00 TO ESCAPE!`);
+      interruptSurvivorAI(s, 'RESCUE HELICOPTER arriving at Downtown Park LZ!', { keepPath: false });
     }
   }
   emitNoise(rescueChopper.pos.x, rescueChopper.pos.z, 'airdrop', 65, 'rescue helicopter rotors');
   playSound('flare');
   logEvent(`🚁 ${msg}`, 'flare');
-  reportDirectorEvent('build_done', 98, {
+  // === FIX_2_HELICOPTER_SHOT === (Descending chopper camera event)
+  reportDirectorEvent('helicopter', 95, {
     targetPos: rescueChopper.pos,
+    holdSec: 4.5,
     captionTitle: '🚁 RESCUE HELICOPTER',
-    captionSub: 'Landing at Downtown Park LZ — reach it before 18:00!'
+    captionSub: 'Descending onto Downtown Park LZ — reach it before 18:00!'
   });
 }
 
 function triggerSupplyAirdrop() {
   const dropSpots = [
     { tx: 78, tz: 92, label: 'Main Avenue South' },
-    { tx: 96, tz: 103, label: 'Downtown Park' },
+    { tx: 96, tz: 107, label: 'Downtown Park' },
     { tx: 44, tz: 88, label: 'West Road near Police Station' },
     { tx: 78, tz: 62, label: 'Downtown Intersection' }
   ];
@@ -265,23 +270,31 @@ function updateEvents(dt, dayNum = 1, hour = 8) {
       rescueChopper.group.position.y = rescueChopper.alt;
       if (rescueChopper.alt <= 0.1) {
         rescueChopper.state = 'landed';
+        rescueChopper.landedAtGameSec = dayNum * 86400 + hour * 3600;
         logEvent('🚁 Rescue Helicopter has TOUCHED DOWN at Downtown Park LZ! Boarding now!', 'flare');
+        reportDirectorEvent('helicopter', 96, {
+          targetPos: rescueChopper.pos,
+          holdSec: 4.5,
+          captionTitle: '🚁 CHOPPER TOUCHED DOWN',
+          captionSub: 'Downtown Park LZ — boarding until 18:00!'
+        });
       }
     } else if (rescueChopper.state === 'landed') {
       // Check if any alive un-extracted survivor reaches the chopper LZ!
       for (const s of survivors) {
         if (s.dead || s.extracted) continue;
         const d = Math.hypot(s.x - rescueChopper.pos.x, s.z - rescueChopper.pos.z);
-        if (d <= 5.0) {
+        if (d <= 5.5) {
           s.extracted = true;
           clearSurvivorAction(s);
           if (s.rig?.root) s.rig.root.visible = false;
           rescueChopper.boardedNames.push(s.name);
           logEvent(`🚁 ${s.name} BOARDED THE RESCUE HELICOPTER!`, 'build');
           playSound('upgrade');
-          reportDirectorEvent('build_done', 99, {
+          reportDirectorEvent('helicopter', 99, {
             targetPos: rescueChopper.pos,
-            captionTitle: `🚁 ${s.name} ESCAPED!`,
+            holdSec: 3.6,
+            captionTitle: `🚁 ${s.name} BOARDED!`,
             captionSub: `${rescueChopper.boardedNames.length} survivor(s) aboard the Rescue Chopper!`
           });
         }
@@ -290,10 +303,16 @@ function updateEvents(dt, dayNum = 1, hour = 8) {
       const aliveRemaining = survivors.filter((s) => !s.dead && !s.extracted);
       if (aliveRemaining.length === 0 || hour >= 18.0 || dayNum > RUN_LENGTH_DAYS) {
         rescueChopper.state = 'departing';
-        rescueChopper.departTimer = 3.2;
+        rescueChopper.departTimer = 3.8;
         if (rescueChopper.beaconMesh) rescueChopper.beaconMesh.visible = false;
         logEvent(`🚁 Rescue Helicopter LIFTING OFF with ${rescueChopper.boardedNames.length} survivor(s)!`, 'flare');
         playSound('flare');
+        reportDirectorEvent('helicopter', 99, {
+          targetPos: rescueChopper.pos,
+          holdSec: 4.2,
+          captionTitle: '🚁 CHOPPER DEPARTING!',
+          captionSub: `Lifting off with ${rescueChopper.boardedNames.length} survivor(s)!`
+        });
       }
     } else if (rescueChopper.state === 'departing') {
       rescueChopper.alt += dt * 7.5;

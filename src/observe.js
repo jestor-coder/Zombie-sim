@@ -1,6 +1,6 @@
 import { tileToWorld, worldToTile } from './config.js';
-import { DISTRICTS, buildingGrid, buildings, getDistrictAtTile } from './world.js';
-import { baseStash, hasLineOfSight, homeBase, structures } from './base.js';
+import { DISTRICTS, buildingGrid, buildings, getDistrictAtTile, treeSpots } from './world.js';
+import { ARMOR_TIERS, baseBlueprints, baseStash, hasLineOfSight, hasResources, homeBase, structures } from './base.js';
 import { getInventoryCount, survivors } from './survivors.js';
 import { getEquippedWeapon } from './weapons.js';
 import { compassDirection, getHeardNoisesFor } from './noise.js';
@@ -15,6 +15,59 @@ function formatCarriedItems(s) {
     if (v > 0) parts.push(`${k}:${v}`);
   }
   return parts.length ? parts.join(', ') : 'none';
+}
+
+
+// === FIX_7_AXE_AND_CHOP_TREE ===
+function buildAxeAndTreeLine(s) {
+  const hasAxe = Boolean(s.weapons && s.weapons.includes('axe'));
+  let nearestTreeDist = Infinity;
+  for (const t of treeSpots) {
+    if (t.chopped) continue;
+    const d = Math.hypot(t.wx - s.x, t.wz - s.z);
+    if (d < nearestTreeDist) nearestTreeDist = d;
+  }
+  if (hasAxe) {
+    return nearestTreeDist <= 10
+      ? `CHOP_TREE AVAILABLE NOW: you hold Fire Axe and a tree is ${Math.round(nearestTreeDist)}m away — use chop_tree (+3 wood)!`
+      : `AXE READY: you hold Fire Axe (nearest tree ${Number.isFinite(nearestTreeDist) ? Math.round(nearestTreeDist) + 'm' : 'far'} away — move outdoors and use chop_tree for +3 wood).`;
+  }
+  const kp = s.memory?.knownPlaces || {};
+  const axePlaces = ['Hardware Store', 'Small Mall', 'Red Barn'].filter((n) => kp[n]);
+  if (axePlaces.length > 0) {
+    return `AXE HINT: Fire Axes for chop_tree can be found at your discovered spot(s): ${axePlaces.join(', ')}.`;
+  }
+  return '';
+}
+
+// === FIX_8_CAN_BUILD_NOW_PROMPT === (Live affordable builds from survivor bag + Base Crate!)
+function buildCanBuildNowLine(s) {
+  const canDo = [];
+  if (homeBase && hasResources(s, { wood: 1 })) {
+    const openDoor = homeBase.doors.find((d) => !d.barricade || d.barricade.hp < d.barricade.maxHp);
+    if (openDoor) canDo.push('barricade (1🪵)');
+  }
+  const seenTypes = new Set();
+  for (const bp of baseBlueprints) {
+    if (seenTypes.has(bp.structureType)) continue;
+    const exists = structures.some((st) => st.hp > 0 && st.tx === bp.tx && st.tz === bp.tz && st.type === bp.structureType);
+    if (exists) continue;
+    if (hasResources(s, bp.cost)) {
+      seenTypes.add(bp.structureType);
+      const w = bp.cost.wood || 0;
+      const lbl = bp.structureType === 'spiketrap' ? 'spike trap' : bp.structureType;
+      canDo.push(`${lbl} (${w}🪵)`);
+    }
+  }
+  // Check upgrades (Concrete -> Steel)
+  const canConc = structures.some((st) => st.hp > 0 && (st.type === 'wall' || st.type === 'gate') && st.tier === 1) && hasResources(s, { concrete: 2 });
+  const canSteel = structures.some((st) => st.hp > 0 && (((st.type === 'wall' || st.type === 'gate') && st.tier === 2) || (st.type === 'watchtower' && st.tier === 1))) && hasResources(s, { steel: 2 });
+  if (canConc) canDo.push('upgrade concrete (2🧱)');
+  if (canSteel) canDo.push('upgrade steel (2🔩)');
+  // Check armour crafting
+  if (s.armorTier < 1 && hasResources(s, ARMOR_TIERS[1].cost)) canDo.push('wood armour (2🪵)');
+  if (s.armorTier < 3 && hasResources(s, ARMOR_TIERS[3].cost)) canDo.push('steel armour (2🔩)');
+  return canDo.length ? `CAN BUILD NOW (bag + Base Crate): ${canDo.join(', ')}.` : '';
 }
 
 function buildObservationReport(s, worldState) {
@@ -124,14 +177,23 @@ function buildObservationReport(s, worldState) {
   const last5 = (mem.events || []).slice(-5).join(' | ') || 'none';
   const heardFresh = getRecentHeardLines(s, nowGameSec, 7200).join(' | ') || 'none';
 
+  const chopperTopAlert = (chopper.state === 'landed' || chopper.state === 'descending')
+    ? `CHOPPER LANDED at Downtown Park LZ (tile ${RESCUE_LZ_TILE.tx},${RESCUE_LZ_TILE.tz}) — leaves 18:00! Use move_to("Downtown Park LZ") NOW to board and escape!`
+    : '';
+  const axeTreeLine = buildAxeAndTreeLine(s);
+  const canBuildLine = buildCanBuildNowLine(s);
+
   const lines = [
+    ...(chopperTopAlert ? [chopperTopAlert] : []),
     `IDENTITY: YOU ARE ${s.name}. You have NO preset job — choose your own survival strategy.`,
-    `RESCUE GOAL: Rescue Helicopter lands Day ${RUN_LENGTH_DAYS} dawn at Downtown Park (${daysLeft} days left). Hordes escalate weekly; Final 5 Days siege destroys weak wood walls.`,
+    `RESCUE GOAL: Rescue Helicopter lands Day ${RUN_LENGTH_DAYS} dawn at Downtown Park LZ (${daysLeft} days left). Hordes escalate weekly; Final 5 Days siege destroys weak wood walls.`,
     `TIME: Day ${dayCount}, ${hh}:${mm} (${phase}). LOC: ${locStr} (tile ${curTile.tx},${curTile.tz}).${activeEventSummary ? ` EVENT: ${activeEventSummary}` : ''}`,
     `BODY: HP ${Math.round(s.health)}/100, Hunger ${Math.round(s.hunger)}/100, Thirst ${Math.round(s.thirst)}/100, Energy ${Math.round(s.energy)}/100, Injuries: ${injuries}, Infected: ${infectLine}.`,
     ...(urgentNeeds.length ? [`URGENT: ${urgentNeeds.join(' ')}`] : []),
     `GEAR: Equipped ${wDef.name} (owned: ${weaponsOwned}); Ammo [${ammoStr}]; Armour: ${armorStr}; Bag (${getInventoryCount(s)}/${s.capacity}): ${formatCarriedItems(s)}.`,
-    `CRAFT/BUILD: Barricade=1 wood; Wall/Gate/Trap/Wood Armour=2 wood; Watchtower/Road=3 wood; Upgrade Concrete=2 concrete; Upgrade Steel/Steel Armour=2 steel. Fire Axe unlocks chop_tree (+3 wood).`,
+    ...(canBuildLine ? [canBuildLine] : []),
+    ...(axeTreeLine ? [axeTreeLine] : []),
+    `CRAFT/BUILD: Barricade=1 wood; Wall/Gate/Trap/Wood Armour=2 wood; Watchtower/Road=3 wood; Upgrade Concrete=2 concrete; Upgrade Steel/Steel Armour=2 steel.`,
     `SENSES: Zombies: ${zLine}. Survivors nearby (talk <=10.5m, shout <=28m): ${nearSurv.length ? nearSurv.join('; ') : 'none'}. Noises: ${noises.length ? noises.join('; ') : 'quiet'}.`,
     baseLine,
     `EXPLORATION: ${exploreHint}`,

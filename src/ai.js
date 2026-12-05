@@ -22,7 +22,9 @@ function buildSystemPrompt(name) {
     `You are ${name}, an autonomous human survivor in a zombie outbreak sandbox. ` +
     `You control ONLY ${name}. Everyone starts equal with no preset job — decide your own role, alliances, and survival strategy. ` +
     `A Rescue Helicopter lands at Downtown Park on Day 30 dawn to extract whoever reaches it; hordes escalate weekly and the Final 5 Days siege destroys weak wooden walls. ` +
-    `Materials are simple: Wood (scarce loose planks, or chop trees fast with a Fire Axe from Hardware/Mall), Concrete bags (upgrade walls/gates), and rare Steel (Army Base & Police Armoury for Tier 3 Steel walls & Steel armour). ` +
+    `Materials are simple: Wood (scarce loose planks, or chop trees fast with a Fire Axe), Concrete bags (upgrade walls/gates), and rare Steel (Army Base & Police Armoury for Tier 3 Steel walls & Steel armour). ` +
+    // === FIX_8_CAN_BUILD_NOW_PROMPT === (One-line progression hint only; never forces actions!)
+    `Days 1-7: barricade Maple House + watchtower; then concrete; steel from Fort Echo Army Base. ` +
     `Suburb houses only hold basic scraps. The further you explore, the rarer and stronger the loot gets (axes, concrete, guns, antibiotics, steel & military gear), guarded by deadlier zombies. ` +
     `Bitten people turn into zombies in ~24 hours unless they take antibiotics. Bandages heal wounds. ` +
     `You do NOT have to be polite or forgive theft, lies, or betrayal — you can team up, guard someone with follow while they chop trees, hoard, lie, refuse to save enemies, warn others, steal, or attack. ` +
@@ -471,7 +473,7 @@ onNoiseEmitted((noise) => {
 });
 
 // === PURE BODY REFLEX LAYER (When Live AI is ON) ===
-function choosePureReflexAction(s) {
+function choosePureReflexAction(s, worldState = null) {
   if (!s || s.dead || s.extracted) return null;
   const near = findNearestZombie(s.x, s.z, 2.6, true);
   if (near) {
@@ -491,6 +493,17 @@ function choosePureReflexAction(s) {
   if (s.hunger < 16 && (s.inventory.food || 0) > 0) return { type: 'eat', target: { item: 'food' } };
   if (s.pendingEquipArmorTier > s.armorTier) {
     return { type: 'equip', target: { item: `armor_t${s.pendingEquipArmorTier}`, tier: s.pendingEquipArmorTier } };
+  }
+  // === FIX_1_RESCUE_LZ_PATHING === (If chopper has been landed >= 30 game-minutes and AI hasn't gone to LZ yet, reflex-route them!)
+  const chopper = getRescueChopperState();
+  if (chopper.state === 'landed' && chopper.landedAtGameSec >= 0 && worldState) {
+    const nowGameSec = (worldState.dayCount || dayCount) * 86400 + (worldState.hour || 8) * 3600;
+    if (nowGameSec - chopper.landedAtGameSec >= 1800) {
+      const alreadyHeadingLZ = s.action && s.action.target && s.action.target.isRescueLZ;
+      if (!alreadyHeadingLZ) {
+        return { type: 'goto', target: { tx: RESCUE_LZ_TILE.tx, tz: RESCUE_LZ_TILE.tz, buildingId: -1, isRescueLZ: true, label: 'Downtown Park LZ' } };
+      }
+    }
   }
   return null;
 }
@@ -853,7 +866,7 @@ function chooseAction(survivor, worldState) {
       if (res.status === 'invalid') survivor.lastActionError = `${nextVerb.verb}: ${res.reason}`;
       return null;
     }
-    const reflex = choosePureReflexAction(survivor);
+    const reflex = choosePureReflexAction(survivor, worldState);
     if (reflex) return reflex;
     enqueueSurvivorThink(survivor, worldState, false, 'ready for next decision');
     survivor.idleTimer = 1.2;
@@ -930,7 +943,8 @@ function assignActionPath(s, act) {
   }
 
   if (!goal) return false;
-  const path = findPath(cur.tx, cur.tz, goal.tx, goal.tz, false);
+  const pathBudget = act.target && act.target.isRescueLZ ? 9000 : 4200;
+  const path = findPath(cur.tx, cur.tz, goal.tx, goal.tz, false, pathBudget);
   if (!path) {
     if (act.type === 'loot') act.target.reservedBy = -1;
     if (act.type === 'gather' && act.target.item) act.target.item.reservedBy = -1;

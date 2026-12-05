@@ -270,8 +270,9 @@ function createZombieEntityAt(wx, wz, typeOverride = null, customLabel = '') {
     x: wx,
     z: wz,
     facing: rng() * Math.PI * 2,
-    hp: Math.round((96 + (dayCount - 1) * 6) * hpMul),
+    hp: Math.round((96 + Math.min(dayCount - 1, 12) * 5) * hpMul),
     dead: false,
+    killCounted: false,
     corpseTimer: 16,
     hitFlash: 0,
     state: 'wander',
@@ -376,9 +377,13 @@ function damageZombie(z, amount, shooter) {
     z.repathTimer = 0;
   }
 
-  if (z.hp <= 0) {
+  // === FIX_6_ZOMBIE_KILL_COUNTER === (Count every zombie death once, whether from gun, melee, grenade, or spike trap!)
+  if (z.hp <= 0 && !z.dead) {
     z.dead = true;
-    totalZombieKills++;
+    if (!z.killCounted) {
+      z.killCounted = true;
+      totalZombieKills++;
+    }
     z.rig.body.rotation.x = -Math.PI / 2;
     z.rig.body.position.y = 0.2;
     if (z.mixer) playEntityClip(z, 'dead', true);
@@ -387,6 +392,8 @@ function damageZombie(z, amount, shooter) {
       logEvent(`${shooter.name} killed a ${z.zType} zombie (Total kills: ${totalZombieKills}).`);
       reportDirectorEvent('kill', 76, { subject: shooter, targetPos: { x: z.x, z: z.z }, captionTitle: shooter.name, captionSub: `eliminated a zombie (${totalZombieKills} kills)` });
       triggerSlowMo(1.25);
+    } else {
+      logEvent(`A ${z.zType} zombie died on base defenses (Total kills: ${totalZombieKills}).`);
     }
   }
 }
@@ -525,7 +532,7 @@ function updateZombies(dt, worldState) {
     // Scalable mobile perf: zombies > 65 tiles from every alive survivor tick at 1/4 rate!
     let minSurvDist = Infinity;
     for (const s of survivors) {
-      if (!s.dead) {
+      if (!s.dead && !s.extracted) {
         const sd = Math.hypot(s.x - z.x, s.z - z.z);
         if (sd < minSurvDist) minSurvDist = sd;
       }
@@ -550,7 +557,7 @@ function updateZombies(dt, worldState) {
     let closestSurv = null;
     let closestSurvDist = Infinity;
     for (const s of survivors) {
-      if (s.dead) continue;
+      if (s.dead || s.extracted) continue;
       const d = Math.hypot(s.x - z.x, s.z - z.z);
       if (d < closestSurvDist) {
         closestSurvDist = d;
@@ -575,7 +582,7 @@ function updateZombies(dt, worldState) {
     }
 
     // Drop chase if survivor died or escaped far away
-    if (z.targetSurvivor && (z.targetSurvivor.dead || Math.hypot(z.targetSurvivor.x - z.x, z.targetSurvivor.z - z.z) > 26)) {
+    if (z.targetSurvivor && (z.targetSurvivor.dead || z.targetSurvivor.extracted || Math.hypot(z.targetSurvivor.x - z.x, z.targetSurvivor.z - z.z) > 26)) {
       z.targetSurvivor = null;
       z.targetBarricade = null;
       z.state = 'wander';

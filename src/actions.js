@@ -7,7 +7,7 @@ import { findBestAvailableBed, findNearestSupply, findNearestZombie, hurtSurvivo
 import { WEAPONS, getBestAvailableWeapon, syncSurvivorWeaponVisual } from './weapons.js';
 import { dayCount, timeOfDaySec } from './environment.js';
 import { formatTimestamp, logEvent } from './ui.js';
-import { reportDirectorEvent } from './cinematics.js';
+import { formatSurvivorTag, reportDirectorEvent } from './cinematics.js';
 import { showSpeechBubble } from './bubbles.js';
 import { addDiaryEntry, markPlaceLooted, recordHeardSpeech, recordKnownPlace, recordMemoryEvent, recordPermanentMemory, recordWitnessedCrime, setSurvivorOpinion } from './memory.js';
 import { emitNoise } from './noise.js';
@@ -111,18 +111,22 @@ function deliverSpeech(speaker, text, isShout, targetName, onHeardInterruptFn, t
     }
   }
 
+  // === FIX_3_TALK_CAPTION_TAGS === (Always attach speaker's model tag & speakerId so title/thought/speech match!)
+  const spTag = formatSurvivorTag(speaker);
   if (listenerObj) {
     reportDirectorEvent('conversation', 68, {
       subject: speaker,
       other: listenerObj,
-      captionTitle: `${speaker.name} → ${listenerObj.name}`,
+      speakerId: speaker.id,
+      captionTitle: `${spTag} → ${listenerObj.name}`,
       captionThought: thought,
       captionSub: `💬 "${clean.slice(0, 74)}"`
     });
   } else if (thought) {
     reportDirectorEvent('conversation', 62, {
       subject: speaker,
-      captionTitle: speaker.name,
+      speakerId: speaker.id,
+      captionTitle: spTag,
       captionThought: thought,
       captionSub: `💬 "${clean.slice(0, 74)}"`
     });
@@ -468,12 +472,20 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
   }
 
   // --- Movement & world-interaction verbs ---
+  // === FIX_1_RESCUE_LZ_PATHING === (Accept all LZ/helicopter/helipad/park aliases & walk to verified walkable LZ tile!)
   if (verb === 'move_to' || verb === 'search') {
-    const place = args.place || args.building || args.to || args.survivor;
+    const place = args.place || args.building || args.to || args.destination || args.location || args.target || args.survivor;
     if (typeof place === 'string') {
-      const pLow = place.toLowerCase();
-      if (pLow.includes('helicopter') || pLow.includes('chopper') || pLow.includes('rescue') || pLow.includes('lz') || pLow.includes('park')) {
-        return { status: 'action', action: { type: 'goto', target: { tx: RESCUE_LZ_TILE.tx, tz: RESCUE_LZ_TILE.tz, buildingId: -1, label: 'Rescue Helicopter LZ' } } };
+      const pLow = place.toLowerCase().trim();
+      if (
+        pLow.includes('helicopter') || pLow.includes('chopper') || pLow.includes('rescue') ||
+        pLow.includes('helipad') || pLow.includes('park') || /(^|\b)lz(\b|$)/.test(pLow)
+      ) {
+        const cur = worldToTile(s.x, s.z);
+        const lzGoal = isWalkable(RESCUE_LZ_TILE.tx, RESCUE_LZ_TILE.tz, false)
+          ? { tx: RESCUE_LZ_TILE.tx, tz: RESCUE_LZ_TILE.tz }
+          : (getAdjacentWalkableTile(RESCUE_LZ_TILE.tx, RESCUE_LZ_TILE.tz, cur.tx, cur.tz, false) || { tx: 96, tz: 107 });
+        return { status: 'action', action: { type: 'goto', target: { tx: lzGoal.tx, tz: lzGoal.tz, buildingId: -1, isRescueLZ: true, label: 'Downtown Park LZ' } } };
       }
       if (pLow.includes('pump')) {
         const pAdj = getAdjacentWalkableTile(farmWaterPumpTile.tx, farmWaterPumpTile.tz, worldToTile(s.x, s.z).tx, worldToTile(s.x, s.z).tz, false);
@@ -481,9 +493,20 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
       }
     }
     if (typeof args.x === 'number' && typeof args.z === 'number') {
-      const tx = clamp(Math.round(args.x), 2, MAP_SIZE - 3);
-      const tz = clamp(Math.round(args.z), 2, MAP_SIZE - 3);
-      if (!isWalkable(tx, tz, false)) return { status: 'invalid', reason: `Tile (${tx},${tz}) is blocked` };
+      let tx = clamp(Math.round(args.x), 2, MAP_SIZE - 3);
+      let tz = clamp(Math.round(args.z), 2, MAP_SIZE - 3);
+      if (!isWalkable(tx, tz, false)) {
+        if (Math.hypot(tx - 96, tz - 103) <= 4) {
+          tx = RESCUE_LZ_TILE.tx;
+          tz = RESCUE_LZ_TILE.tz;
+        } else {
+          const cur = worldToTile(s.x, s.z);
+          const adj = getAdjacentWalkableTile(tx, tz, cur.tx, cur.tz, false);
+          if (!adj) return { status: 'invalid', reason: `Tile (${tx},${tz}) is blocked` };
+          tx = adj.tx;
+          tz = adj.tz;
+        }
+      }
       return { status: 'action', action: { type: 'goto', target: { tx, tz, buildingId: -1, label: `(${tx},${tz})` } } };
     }
     const other = findSurvivorByName(place, s.id);

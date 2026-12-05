@@ -1,4 +1,5 @@
 import { getAllDiaries, getLatestDiaryQuote } from './memory.js';
+import { getTotalZombieKills } from './zombies.js';
 
 // === EPISODE_OVERLAY ===
 const params = new URLSearchParams(window.location.search);
@@ -57,7 +58,7 @@ function checkEpisodeEnd(dayNum, allSurvivors, totalKills, chopperDeparted = fal
       `<div><b>🚁 Escaped on Helicopter:</b> ${extNames} (${extracted.length}/${allSurvivors.length})</div>` +
       (leftBehind.length ? `<div><b>Left Behind Alive:</b> ${leftNames}</div>` : '') +
       `<div><b>Days Reached:</b> ${Math.min(dayNum, RUN_LENGTH_DAYS)} / ${RUN_LENGTH_DAYS}</div>` +
-      `<div><b>Zombies Eliminated:</b> ${totalKills}</div>`;
+      `<div><b>Zombies Eliminated:</b> ${Math.max(Number(totalKills) || 0, getTotalZombieKills())}</div>`;
   }
   const diaries = getAllDiaries();
   if (diariesEl) {

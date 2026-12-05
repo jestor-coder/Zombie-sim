@@ -1161,3 +1161,33 @@
     #menu-toggle-btn { top: 8px; right: 8px; width: 32px; height: 32px; font-size: 15px; }
     #stats-panel { top: 76px !important; left: 8px !important; }
   }
+
+  /* === FIX_4_STORY_THOUGHT_PANEL === (Show compact follow-cam 💭 thought card in Story Mode; hide stat bars to stay clean!) */
+  body.story-mode #stats-panel.has-thought {
+    display: block !important;
+    top: 46px !important;
+    left: 10px !important;
+    width: min(280px, calc(100vw - 20px)) !important;
+    padding: 6px 9px !important;
+    background: rgba(14, 18, 32, 0.80) !important;
+    border-color: rgba(216, 180, 255, 0.36) !important;
+    z-index: 23 !important;
+  }
+  body.story-mode #stats-panel .sp-row,
+  body.story-mode #stats-panel .sp-meta,
+  body.story-mode #stats-panel .sp-mats {
+    display: none !important;
+  }
+  body.story-mode #stats-panel .sp-head {
+    margin-bottom: 2px !important;
+    font-size: 10.5px !important;
+  }
+  body.story-mode #stats-panel .sp-thought {
+    margin-top: 2px !important;
+    padding-top: 2px !important;
+    border-top: none !important;
+    font-size: 10.5px !important;
+  }
+  body.story-mode.clean-record #stats-panel {
+    display: none !important;
+  }

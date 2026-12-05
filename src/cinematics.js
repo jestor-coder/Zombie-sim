@@ -7,6 +7,7 @@ import { damp, survivors } from './survivors.js';
 import { zombies } from './zombies.js';
 import { applyFreeCamera, camState, dayCount, refreshStatsPanelFor } from './environment.js';
 import { formatTimestamp, getSurvivorAIConfig } from './ui.js';
+import { getRescueChopperState } from './events.js';
 
 // === STORY_DIRECTOR ===
 let storyMode = true;
@@ -109,7 +110,7 @@ window.addEventListener('keydown', (e) => {
 // === SMOOTH_DOLLHOUSE_ANTI_CLIP ===
 // Indoors: uses a steady elevated dollhouse height (~6.0m) well above 2.4m thin walls so the camera NEVER snaps or shakes!
 // Outdoors: smoothly lifts over blocking exterior walls instead of snapping X/Z back and forth.
-function resolveCameraObstruction(tx, ty, tz, desiredX, desiredY, desiredZ) {
+function resolveCameraObstruction(tx, ty, tz, desiredX, desiredY, desiredZ, keepOutdoorLow = false) {
   const dx = desiredX - tx;
   const dz = desiredZ - tz;
   const horizDist = Math.hypot(dx, dz);
@@ -128,7 +129,12 @@ function resolveCameraObstruction(tx, ty, tz, desiredX, desiredY, desiredZ) {
     };
   }
 
-  // Outdoors: check if an exterior wall or building sits between subject and camera -> gently elevate above roof height!
+  // === FIX_5_OUTDOOR_FIGHT_CAM === (Outdoor fights ALWAYS stay ~1.3m mid-low — 5.8m dollhouse is indoors only!)
+  if (keepOutdoorLow) {
+    return { x: desiredX, y: 1.3, z: desiredZ };
+  }
+
+  // Outdoors follow: check if an exterior wall or building sits between subject and camera -> gently elevate above roof height!
   const hit = raycastWalls(tx, tz, desiredX, desiredZ, false);
   const camTile = worldToTile(desiredX, desiredZ);
   const camInWall = mapGrid[camTile.tz][camTile.tx] === TILE_WALL || buildingGrid[camTile.tz][camTile.tx] >= 0;
@@ -168,6 +174,7 @@ const directorState = {
   curPos: new THREE.Vector3(-40, 6.2, 52),
   curLook: new THREE.Vector3(-46.5, 1.0, 44.5),
   hardCut: false,
+  captionSpeakerId: -1,
   captionTitle: 'STORY MODE',
   captionSub: 'Maple Suburb'
 };
@@ -325,10 +332,25 @@ function shotFightMidLow(ctx) {
       };
     }
 
-    // Outdoor fight: mid-low ~1.3m side-on shot keeping BOTH survivor & zombie in frame!
-    const dist = clamp(gap * 1.6, 4.2, 10.0);
+    // === FIX_5_OUTDOOR_FIGHT_CAM === (Outdoor fight: ALWAYS ~1.3m mid-low, pick clearer side, hold BOTH in frame!)
+    const dist = clamp(gap * 1.75 + 2.4, 4.8, 11.2);
     const lineAng = Math.atan2(dx, dz);
-    const sideAng = lineAng + (Math.PI * 0.5) * ctx.fightSideSign;
+    let sideAng = lineAng + (Math.PI * 0.5) * ctx.fightSideSign;
+    const cxA = midX + Math.sin(sideAng) * dist;
+    const czA = midZ + Math.cos(sideAng) * dist;
+    const hitA = raycastWalls(midX, midZ, cxA, czA, false);
+    const tA = worldToTile(cxA, czA);
+    if (hitA.hit || buildingGrid[tA.tz][tA.tx] >= 0) {
+      const altAng = lineAng - (Math.PI * 0.5) * ctx.fightSideSign;
+      const cxB = midX + Math.sin(altAng) * dist;
+      const czB = midZ + Math.cos(altAng) * dist;
+      const hitB = raycastWalls(midX, midZ, cxB, czB, false);
+      const tB = worldToTile(cxB, czB);
+      if (!hitB.hit && buildingGrid[tB.tz][tB.tx] < 0) {
+        ctx.fightSideSign = -ctx.fightSideSign;
+        sideAng = altAng;
+      }
+    }
     ctx.lastFightDist = dist;
     ctx.fightYaw = sideAng;
     return {
@@ -396,9 +418,25 @@ function shotNightBaseWide(t) {
   };
 }
 
-function setCaption(title, sub, thought = '') {
+// === FIX_2_HELICOPTER_SHOT === (Locked wide shot of Rescue Helicopter & Downtown Park LZ on descend, land, boarding, departure!)
+function shotHelicopter(ctx, t) {
+  const ch = getRescueChopperState();
+  const lx = ch?.pos?.x ?? ctx.targetPos.x;
+  const lz = ch?.pos?.z ?? ctx.targetPos.z;
+  const lookY = clamp((ch?.alt ?? 1.2) * 0.55 + 1.2, 1.2, 14.0);
+  const ang = Math.PI * 0.25 + Math.sin(t * 0.12) * 0.14;
+  const dist = 16.5;
+  return {
+    pos: new THREE.Vector3(lx + Math.sin(ang) * dist, lookY + 6.8, lz + Math.cos(ang) * dist),
+    look: new THREE.Vector3(lx, lookY, lz)
+  };
+}
+
+// === FIX_3_TALK_CAPTION_TAGS === (Lock captionSpeakerId so title, thought, and spoken text ALWAYS belong to the same speaker!)
+function setCaption(title, sub, thought = '', speakerId = -1) {
   directorState.captionTitle = title;
   directorState.captionSub = sub;
+  directorState.captionSpeakerId = speakerId;
   ltTitleEl.textContent = title;
   if (ltThoughtEl) {
     const cleanT = String(thought || '').trim();
@@ -411,11 +449,18 @@ function setCaption(title, sub, thought = '') {
 
 function setLiveThoughtFor(s, thoughtText) {
   if (!storyMode || !s || !thoughtText) return;
-  if (directorState.subject && directorState.subject.id === s.id && ltThoughtEl) {
+  const ds = directorState;
+  // Never overwrite another speaker's active conversation or helicopter caption!
+  if (ds.shotType === 'helicopter') return;
+  if (ds.shotType === 'twoShot' && ds.captionSpeakerId !== s.id) return;
+  if (ds.subject && ds.subject.id === s.id) {
     const cleanT = String(thoughtText).trim().slice(0, 120);
-    ltThoughtEl.textContent = cleanT ? `💭 "${cleanT}"` : '';
-    ltThoughtEl.style.display = cleanT ? 'block' : 'none';
-    lowerThirdEl.classList.add('visible');
+    if (ltThoughtEl && (ds.captionSpeakerId === -1 || ds.captionSpeakerId === s.id)) {
+      ltThoughtEl.textContent = cleanT ? `💭 "${cleanT}"` : '';
+      ltThoughtEl.style.display = cleanT ? 'block' : 'none';
+      lowerThirdEl.classList.add('visible');
+    }
+    refreshStatsPanelFor(s);
   }
 }
 
@@ -433,7 +478,8 @@ function switchToFollowSurvivor(s, titleOverride = null, subOverride = null) {
   setCaption(
     titleOverride || formatSurvivorTag(s),
     subOverride || `${actLabel} · HP ${Math.round(s.health)} · Water ${Math.round(s.thirst)}%`,
-    s.lastThought || ''
+    s.lastThought || '',
+    s.id
   );
   refreshStatsPanelFor(s);
 }
@@ -474,6 +520,9 @@ function updateStoryDirector(dt) {
     if (stillFighting) {
       if (curS.action && curS.action.type === 'shoot' && curS.action.target && !curS.action.target.dead) {
         ds.other = curS.action.target;
+      } else if (!curZ || curZ.dead) {
+        const rePair = findActiveFightPair();
+        if (rePair && rePair.survivor.id === curS.id) ds.other = rePair.zombie;
       }
       ds.fightHoldTimer = FIGHT_HOLD_AFTER_SEC;
       if (pendingFight) ds.pendingEvent = null;
@@ -510,9 +559,20 @@ function updateStoryDirector(dt) {
     );
     refreshStatsPanelFor(fSub);
     ds.pendingEvent = null;
-  } else if (pe && ds.eventHoldTimer <= 0) {
+  } else if (pe && (pe.type === 'helicopter' || ds.eventHoldTimer <= 0)) {
     ds.pendingEvent = null;
-    if ((pe.type === 'conversation' || pe.type === 'social_chat' || pe.type === 'dispute') && pe.subject && pe.other && isSurvivorAwake(pe.subject) && isSurvivorAwake(pe.other)) {
+    if (pe.type === 'helicopter') {
+      // === FIX_2_HELICOPTER_SHOT === (Wide chopper/LZ shot beats idle follow; live fights still win!)
+      ds.shotType = 'helicopter';
+      ds.eventType = 'helicopter';
+      ds.subject = null;
+      ds.other = null;
+      if (pe.targetPos) ds.targetPos.set(pe.targetPos.x, 1.5, pe.targetPos.z);
+      ds.shotElapsed = 0;
+      ds.eventHoldTimer = pe.holdSec || 4.2;
+      ds.hardCut = true;
+      setCaption(pe.captionTitle || '🚁 RESCUE HELICOPTER', pe.captionSub || 'Downtown Park LZ', '', -1);
+    } else if ((pe.type === 'conversation' || pe.type === 'social_chat' || pe.type === 'dispute') && pe.subject && pe.other && isSurvivorAwake(pe.subject) && isSurvivorAwake(pe.other)) {
       ds.shotType = 'twoShot';
       ds.eventType = pe.type;
       ds.subject = pe.subject;
@@ -520,7 +580,9 @@ function updateStoryDirector(dt) {
       ds.shotElapsed = 0;
       ds.eventHoldTimer = 4.6;
       ds.hardCut = true;
-      setCaption(pe.captionTitle || `${pe.subject.name} & ${pe.other.name}`, pe.captionSub || 'Talking', pe.captionThought || pe.subject.lastThought || '');
+      const capTitle = pe.captionTitle || `${formatSurvivorTag(pe.subject)} → ${pe.other.name}`;
+      setCaption(capTitle, pe.captionSub || 'Talking', pe.captionThought || pe.subject.lastThought || '', pe.speakerId !== undefined ? pe.speakerId : pe.subject.id);
+      refreshStatsPanelFor(pe.subject);
     } else if (pe.subject && (isSurvivorAwake(pe.subject) || pe.type === 'death')) {
       switchToFollowSurvivor(pe.subject, pe.captionTitle, pe.captionSub);
       if (pe.captionThought) setLiveThoughtFor(pe.subject, pe.captionThought);
@@ -528,7 +590,18 @@ function updateStoryDirector(dt) {
     }
   } else {
     const currentValid = ds.shotType === 'thirdPersonFollow' && isSurvivorAwake(ds.subject);
-    if (ds.shotType === 'twoShot') {
+    if (ds.shotType === 'helicopter') {
+      if (ds.eventHoldTimer <= 0) {
+        const nextS = getNextAwakeSurvivorInOrder();
+        if (nextS) switchToFollowSurvivor(nextS);
+        else {
+          ds.shotType = 'nightBaseWide';
+          ds.subject = null;
+          ds.other = null;
+          setCaption(`DAY ${dayCount}`, 'Waiting at Downtown Park LZ');
+        }
+      }
+    } else if (ds.shotType === 'twoShot') {
       if (ds.eventHoldTimer <= 0 || !isSurvivorAwake(ds.subject)) {
         const nextS = getNextAwakeSurvivorInOrder();
         if (nextS) switchToFollowSurvivor(nextS);
@@ -558,17 +631,22 @@ function updateStoryDirector(dt) {
   const tNow = performance.now() * 0.001;
   let desired;
   if (ds.shotType === 'fightMidLow') desired = shotFightMidLow(ds);
+  else if (ds.shotType === 'helicopter') desired = shotHelicopter(ds, tNow);
   else if (ds.shotType === 'twoShot') desired = shotTwoShot(ds);
   else if (ds.shotType === 'nightBaseWide') desired = shotNightBaseWide(tNow);
   else desired = shotThirdPersonFollow(ds, dt);
 
-  const safe = resolveCameraObstruction(
-    desired.look.x, desired.look.y, desired.look.z,
-    clamp(desired.pos.x, -84, 84), Math.max(1.0, desired.pos.y), clamp(desired.pos.z, -84, 84)
-  );
+  const keepOutdoorLow = ds.shotType === 'fightMidLow';
+  const safe = ds.shotType === 'helicopter'
+    ? { x: clamp(desired.pos.x, -84, 84), y: Math.max(2.0, desired.pos.y), z: clamp(desired.pos.z, -84, 84) }
+    : resolveCameraObstruction(
+        desired.look.x, desired.look.y, desired.look.z,
+        clamp(desired.pos.x, -84, 84), Math.max(1.0, desired.pos.y), clamp(desired.pos.z, -84, 84),
+        keepOutdoorLow
+      );
 
   const lookTile = worldToTile(desired.look.x, desired.look.z);
-  const activeBId = ds.shotType === 'nightBaseWide' ? -1 : buildingGrid[lookTile.tz][lookTile.tx];
+  const activeBId = (ds.shotType === 'nightBaseWide' || ds.shotType === 'helicopter') ? -1 : buildingGrid[lookTile.tz][lookTile.tx];
   if (ds.hardCut) {
     ds.curPos.set(safe.x, safe.y, safe.z);
     ds.curLook.copy(desired.look);

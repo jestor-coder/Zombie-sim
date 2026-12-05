@@ -179,9 +179,13 @@ function refreshStatsPanelFor(s) {
   spActEl.textContent = `${actName} · ${dObj ? dObj.id.toUpperCase() : ''}`;
   spMatsEl.textContent = `🪵${s.inventory.wood || 0}  🧱${s.inventory.concrete || 0}  🔩${s.inventory.steel || 0}  🩹${s.inventory.bandage || 0}  💊${s.inventory.antibiotics || 0}`;
   spBagEl.textContent = `BAG:${getInventoryCount(s)}/${s.capacity} BAT:${Math.round(s.battery)}%`;
+  // === FIX_4_STORY_THOUGHT_PANEL === (Keep thought panel updated & toggle .has-thought for Story Mode!)
   if (spThoughtEl) {
     spThoughtEl.textContent = s.lastThought ? `💭 ${s.lastThought}` : '';
     spThoughtEl.style.display = s.lastThought ? 'block' : 'none';
+  }
+  if (statsPanelEl) {
+    statsPanelEl.classList.toggle('has-thought', Boolean(s.lastThought));
   }
 }
 
