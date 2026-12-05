@@ -317,7 +317,7 @@ function enqueueSurvivorThink(s, worldState, urgent = false, reason = '') {
   } else {
     bucket.jobs.push(job);
   }
-  s.conversationAwakeTimer = Math.max(s.conversationAwakeTimer || 0, 18);
+  // === FIX_V096_SLEEP_KICK === (Routine thinking does NOT set conversationAwakeTimer — prevents instant bed-kick!)
   appendDebugLog(`QUEUED → ${s.name} [${sCfg.shortLabel}]${urgent ? ' [URGENT]' : ''}`, `${reason || 'plan step'} (q:${bucket.jobs.length})`);
   return true;
 }
@@ -435,12 +435,19 @@ function processAllProviderQueues(worldState) {
   }
 }
 
+// === FIX_V096_SLEEP_KICK === (Tired sleepers <65 energy sleep through quiet `say` chatter; shouts/threats still wake them!)
 function interruptSurvivorAI(s, reason, opts = {}) {
   if (!s || s.dead || s.extracted) return;
+  if (s.sleepingBed && opts.keepPath && s.energy < 65) {
+    recordMemoryEvent(s, `Slept through nearby talk: ${reason}`);
+    return;
+  }
   recordMemoryEvent(s, `Interrupted: ${reason}`);
   s.aiInterruptedReason = reason;
   s.aiNeedsThink = true;
-  s.conversationAwakeTimer = Math.max(s.conversationAwakeTimer || 0, 30);
+  if (opts.keepPath) {
+    s.conversationAwakeTimer = Math.max(s.conversationAwakeTimer || 0, 26);
+  }
 
   if (s.sleepingBed) {
     s.sleepingBed.occupantId = -1;
@@ -943,8 +950,8 @@ function assignActionPath(s, act) {
   }
 
   if (!goal) return false;
-  const pathBudget = act.target && act.target.isRescueLZ ? 9000 : 4200;
-  const path = findPath(cur.tx, cur.tz, goal.tx, goal.tz, false, pathBudget);
+  // === FIX_V096_EDGE_CASES === (9000-node budget so cross-map Army Base & Farm paths never time out!)
+  const path = findPath(cur.tx, cur.tz, goal.tx, goal.tz, false, 9000);
   if (!path) {
     if (act.type === 'loot') act.target.reservedBy = -1;
     if (act.type === 'gather' && act.target.item) act.target.item.reservedBy = -1;

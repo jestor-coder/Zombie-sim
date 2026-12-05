@@ -667,6 +667,9 @@ function createSurvivorFromDef(def, idx) {
   s.conversationAwakeTimer = 0;
   s.lastThought = '';
   s.discoverTimer = 0.2 + idx * 0.25;
+  s.recentVerbs = [];
+  s.exhaustionCollapseAccum = 0;
+  s.exhaustedCollapseTimer = 0;
   initSurvivorMemory(s);
   initInfectionState(s);
   syncSurvivorWeaponVisual(s);
@@ -1107,6 +1110,28 @@ function updateSurvivors(dt, worldState) {
     if (s.thirst <= 0) hurtSurvivor(s, dt * 1.8, 'dehydration');
     if (s.dead) continue;
 
+    // === FIX_V096_EXHAUSTION_STAKES === (At 0 energy for 12s while awake -> involuntary 5s collapse micro-rest!)
+    if (s.exhaustedCollapseTimer > 0) {
+      s.exhaustedCollapseTimer = Math.max(0, s.exhaustedCollapseTimer - dt);
+      s.energy = clamp(s.energy + dt * 2.8, 0, 100);
+      animateSurvivorRig(s, 'sleep', dt);
+      continue;
+    }
+    if (!sleeping && s.energy <= 1) {
+      s.exhaustionCollapseAccum += dt;
+      if (s.exhaustionCollapseAccum >= 12) {
+        s.exhaustionCollapseAccum = 0;
+        s.exhaustedCollapseTimer = 5.0;
+        clearSurvivorAction(s);
+        logEvent(`${s.name} collapsed from exhaustion! (5s micro-rest)`, 'warn');
+        recordMemoryEvent(s, 'Collapsed from exhaustion (0% energy)! Must sleep in a bed soon!');
+        animateSurvivorRig(s, 'sleep', dt);
+        continue;
+      }
+    } else if (sleeping || s.energy > 5) {
+      s.exhaustionCollapseAccum = 0;
+    }
+
     // Headlamp night vision + battery drain/recharge
     const wantsLamp = darkOut && !sleeping && s.battery > 0;
     s.headlampOn = wantsLamp;
@@ -1136,8 +1161,8 @@ function updateSurvivors(dt, worldState) {
       s.rig.headlampLight.intensity = 0;
       s.rig.lampLensMat.color.setHex(0x525a66);
       if (inBase) {
-        // Recharge battery slowly at base (faster if holding gas station fuel)
-        const chargeRate = s.inventory.fuel > 0 ? 4.2 : 1.8;
+        // Recharge headlamp battery while resting at base
+        const chargeRate = 2.4;
         s.battery = clamp(s.battery + dt * chargeRate, 0, 100);
       }
     }
@@ -1225,7 +1250,7 @@ function updateSurvivors(dt, worldState) {
       const dz = tPos.z - s.z;
       const dist = Math.hypot(dx, dz);
       s.running = isNight || s.fear > 42 || s.action.type === 'hide';
-      const tiredMul = s.energy < 15 ? 0.65 : 1.0;
+      const tiredMul = s.energy < 10 ? 0.50 : s.energy < 22 ? 0.75 : 1.0;
       const speed = (s.running ? 4.4 : 2.6) * tiredMul * getInfectionSpeedMultiplier(s);
       s.stepNoiseTimer = (s.stepNoiseTimer || 0) - dt;
       if (s.stepNoiseTimer <= 0) {
@@ -1308,7 +1333,7 @@ function updateSurvivors(dt, worldState) {
         }
       }
       if (act.target.healTargetId !== undefined) {
-        const hItem = act.target.healItem || (s.inventory.medkit > 0 ? 'medkit' : 'bandage');
+        const hItem = 'bandage';
         if ((s.inventory[hItem] || 0) > 0) {
           const patient = survivors[act.target.healTargetId];
           if (patient && !patient.dead && patient.health < 90) {
@@ -1336,10 +1361,7 @@ function updateSurvivors(dt, worldState) {
         if (act.target.item === 'antibiotics' && (s.inventory.antibiotics || 0) > 0) {
           cureInfectionWithAntibiotics(s);
           recordMemoryEvent(s, 'Took antibiotics to cure infection.');
-        } else if (act.target.item === 'medkit' && s.inventory.medkit > 0) {
-          s.inventory.medkit--;
-          s.health = clamp(s.health + 48, 0, 100);
-          logEvent(`${s.name} used a medkit (+48 HP).`, 'loot');
+
         } else if (act.target.item === 'bandage' && s.inventory.bandage > 0) {
           s.inventory.bandage--;
           s.health = clamp(s.health + 40, 0, 100);
@@ -1696,6 +1718,7 @@ function updateSurvivors(dt, worldState) {
         }
         bed.occupantId = s.id;
         s.sleepingBed = bed;
+        s.conversationAwakeTimer = 0;
         logEvent(`${s.name} went to sleep at ${buildings[bed.buildingId].name} (${bed.quality} bed).`);
       }
       const bPos = tileToWorld(bed.tx, bed.tz);
@@ -1708,13 +1731,13 @@ function updateSurvivors(dt, worldState) {
       s.energy = clamp(s.energy + dt * recoverRate, 0, 100);
       if (s.hunger > 25 && s.thirst > 25) s.health = clamp(s.health + dt * healRate, 0, 100);
 
-      // Wake up ONLY for real inside threats, dawn, or severe hunger/thirst — NEVER bounce out at 100% energy during the night!
+      // === FIX_V096_SLEEP_KICK & FIX_V096_EDGE_CASES === (Never bounce out of bed from own thinking timer; rested sleepers wake if zombies smash base barricades!)
       const intruder = findZombieInsideBuilding(bed.buildingId);
-      const baseAttacked = s.role === 'defender' && s.ammo > 4 && homeBase && bed.buildingId === homeBase.id && findZombieAttackingBase();
+      const baseAttacked = Boolean(homeBase && bed.buildingId === homeBase.id && s.energy >= 35 && findZombieAttackingBase());
       const dawnRested = !isNight && s.energy >= 82;
       const daytimeFull = !isNight && s.energy >= 99;
       const urgentNeed = s.hunger < 16 || s.thirst < 16;
-      const wakeUp = Boolean(intruder || baseAttacked || dawnRested || daytimeFull || urgentNeed || s.conversationAwakeTimer > 0);
+      const wakeUp = Boolean(intruder || baseAttacked || dawnRested || daytimeFull || urgentNeed);
       if (wakeUp) {
         s.rig.zzzSprite.visible = false;
         s.rig.body.rotation.x = 0;
@@ -1797,20 +1820,24 @@ function updateSurvivors(dt, worldState) {
             continue;
           }
 
+          // === FIX_V096_EXHAUSTION_STAKES === (Exhausted <10 energy: 1.45x slower combat & 25% miss chance!)
+          const exhCdMul = s.energy < 10 ? 1.45 : 1.0;
+          const exhMiss = s.energy < 10 && rng() < 0.25;
           if (wDef.kind === 'melee') {
-            s.shootCooldown = wDef.cooldown;
+            s.shootCooldown = wDef.cooldown * exhCdMul;
             s.shootAnim = 0.22;
-            damageZombie(z, shot.damage, s);
+            if (!exhMiss) damageZombie(z, shot.damage, s);
+            else logEvent(`${s.name} swung weakly from exhaustion and missed!`, 'warn');
             playSound('thud');
             emitNoise(s.x, s.z, 'melee', shot.noise, 'melee fight', false, s.id);
             clearSurvivorAction(s);
           } else if (consumeWeaponAmmo(s, wDef.id)) {
-            s.shootCooldown = Math.max(0.36, wDef.cooldown - (s.weaponLevel - 1) * 0.08);
+            s.shootCooldown = Math.max(0.36, wDef.cooldown - (s.weaponLevel - 1) * 0.08) * exhCdMul;
             s.shootAnim = 0.22;
             const pellets = shot.pellets || 1;
-            const dmgPerPellet = shot.damage / pellets;
+            const dmgPerPellet = exhMiss ? 0 : (shot.damage / pellets);
             for (let p = 0; p < pellets; p++) {
-              const spread = pellets > 1 ? (p - 1) * 0.28 : 0;
+              const spread = (pellets > 1 ? (p - 1) * 0.28 : 0) + (exhMiss ? 0.9 : 0);
               spawnProjectile(s.x, s.z, z.x + spread, z.z - spread * 0.7, dmgPerPellet, s);
             }
             playSound('shot');

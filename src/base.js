@@ -1110,7 +1110,8 @@ const DIRS = [
   [1, 1, 1.414], [1, -1, 1.414], [-1, 1, 1.414], [-1, -1, 1.414]
 ];
 
-function findPath(startTx, startTz, goalTx, goalTz, respectBarricades = false, maxNodes = 4200) {
+// === FIX_V096_EDGE_CASES === (9000-node typed-array A* handles diagonal 160x160 Army Base & LZ routes cleanly)
+function findPath(startTx, startTz, goalTx, goalTz, respectBarricades = false, maxNodes = 9000) {
   if (!isWalkable(goalTx, goalTz, respectBarricades)) return null;
   const startKey = startTz * MAP_SIZE + startTx;
   const goalKey = goalTz * MAP_SIZE + goalTx;

@@ -1,4 +1,4 @@
-import { tileToWorld, worldToTile } from './config.js';
+import { clamp, tileToWorld, worldToTile } from './config.js';
 import { DISTRICTS, buildingGrid, buildings, getDistrictAtTile, treeSpots } from './world.js';
 import { ARMOR_TIERS, baseBlueprints, baseStash, hasLineOfSight, hasResources, homeBase, structures } from './base.js';
 import { getInventoryCount, survivors } from './survivors.js';
@@ -70,6 +70,104 @@ function buildCanBuildNowLine(s) {
   return canDo.length ? `CAN BUILD NOW (bag + Base Crate): ${canDo.join(', ')}.` : '';
 }
 
+
+// === FIX_V096_NEED_WEIGHTS === (Bodily pressure scores 0-100 so AI knows what to prioritize without forcing actions!)
+function buildPriorityWeightsLine(s, worldState, visZ, closestZ, closestZD, chopper) {
+  const { hour, dayCount } = worldState;
+  const isNight = hour >= 20 || hour < 5.5;
+  const daysLeft = Math.max(0, RUN_LENGTH_DAYS - dayCount);
+  const pressures = [];
+
+  // 1. Rescue Helicopter Extraction (Day 30)
+  if (chopper && (chopper.state === 'descending' || chopper.state === 'landed')) {
+    pressures.push({ w: 99, text: `CRITICAL (99): RESCUE CHOPPER at Downtown Park LZ — move_to("Downtown Park LZ") before 18:00!` });
+  }
+
+  // 2. Immediate Combat Threat
+  if (visZ > 0 && closestZ && closestZD < 8) {
+    pressures.push({ w: 98, text: `CRITICAL (98): ${closestZ.zType} zombie ${Math.round(closestZD)}m away — fight or flee!` });
+  }
+
+  // 3. Critical Infection (< 8h left)
+  if (s.infected) {
+    const remH = Math.max(0, 24 - (s.infectionHours || 0));
+    const infW = remH < 6 ? 97 : remH < 12 ? 86 : 70;
+    const abNote = (s.inventory.antibiotics || 0) > 0
+      ? 'use("antibiotics") NOW!'
+      : 'find antibiotics at St. Jude Hospital!';
+    pressures.push({ w: infW, text: `${infW >= 90 ? 'CRITICAL' : 'HIGH'} (${infW}): INFECTED (${remH.toFixed(0)}h until turning) — ${abNote}` });
+  }
+
+  // 4. Dehydration (with explicit HP-drain cause-and-effect!)
+  const dehydratingHP = s.thirst <= 2;
+  if (s.thirst < 50) {
+    const w = dehydratingHP ? 96 : Math.round(clamp((50 - s.thirst) * 1.9, 20, 94));
+    const fixHint = (s.inventory.water || 0) > 0
+      ? 'drink your water NOW'
+      : 'get water (Base Crate, stores, or Farm Water Pump)';
+    const hpNote = dehydratingHP ? ' — LOSING HP EVERY SECOND! Drinking stops this; bandages WILL NOT.' : '';
+    pressures.push({ w, text: `${w >= 88 ? 'CRITICAL' : w >= 60 ? 'HIGH' : 'MED'} (${w}): THIRST ${Math.round(s.thirst)}%${hpNote} — ${fixHint}.` });
+  }
+
+  // 5. Starvation (with explicit HP-drain cause-and-effect!)
+  const starvingHP = s.hunger <= 2;
+  if (s.hunger < 50) {
+    const w = starvingHP ? 96 : Math.round(clamp((50 - s.hunger) * 1.9, 20, 94));
+    const fixHint = (s.inventory.food || 0) > 0
+      ? 'eat your food NOW'
+      : 'get food (Base Crate or Grocery/houses)';
+    const hpNote = starvingHP ? ' — LOSING HP EVERY SECOND! Eating stops this; bandages WILL NOT.' : '';
+    pressures.push({ w, text: `${w >= 88 ? 'CRITICAL' : w >= 60 ? 'HIGH' : 'MED'} (${w}): HUNGER ${Math.round(s.hunger)}%${hpNote} — ${fixHint}.` });
+  }
+
+  // 6. Exhaustion / Sleep (+20 weight at night so survivors actually rest at night instead of wandering at 0 energy!)
+  if (s.energy < 48 || (isNight && s.energy < 65)) {
+    let w = s.energy < 48 ? Math.round(clamp((48 - s.energy) * 1.9, 15, 88)) : 28;
+    if (isNight) w = Math.min(92, w + 20);
+    if (s.energy <= 10) w = Math.max(w, 90);
+    const eHint = s.energy <= 10
+      ? 'EXHAUSTED (half speed, weak attacks, risk of collapse) — return to Maple House and sleep!'
+      : isNight
+        ? 'Night & tired — return to Maple House and sleep in a bed.'
+        : 'Low energy — plan to sleep soon.';
+    pressures.push({ w, text: `${w >= 85 ? 'HIGH' : 'MED'} (${w}): ENERGY ${Math.round(s.energy)}% — ${eHint}` });
+  }
+
+  // 7. Injury / HP
+  if (s.health < 75) {
+    let w = Math.round(clamp((75 - s.health) * 1.35, 25, 90));
+    if (starvingHP || dehydratingHP) {
+      w = Math.min(w, 72); // Fix starvation/dehydration ABOVE bandaging!
+      pressures.push({ w, text: `MED (${w}): HP ${Math.round(s.health)}/100 dropping from starvation/dehydration — eat/drink FIRST, bandages alone won't stop drain.` });
+    } else {
+      const bHint = (s.inventory.bandage || 0) > 0 ? 'use("bandage")' : 'find bandages (Base Crate / Pharmacy)';
+      pressures.push({ w, text: `${w >= 75 ? 'HIGH' : 'MED'} (${w}): WOUNDED (HP ${Math.round(s.health)}/100) — ${bHint}.` });
+    }
+  }
+
+  // 8. Base Defense / Gear / Exploration baseline (rises to 75 during Final 5 Days!)
+  const prepW = daysLeft <= 4 ? 75 : 42;
+  pressures.push({
+    w: prepW,
+    text: `${prepW >= 70 ? 'HIGH' : 'LOW'} (${prepW}): ${daysLeft <= 4 ? 'FINAL SIEGE — fortify walls, repair & hold until Day 30 chopper!' : 'Stable survival — build/upgrade defenses, loot better gear, or scout.'}`
+  });
+
+  pressures.sort((a, b) => b.w - a.w);
+  return `PRIORITIES NOW (highest weight first): ${pressures.slice(0, 3).map((p) => p.text).join(' | ')}`;
+}
+
+// === FIX_V096_ANTI_LOOP_AND_OVERUSE ===
+function buildAntiLoopNotice(s) {
+  const rv = s.recentVerbs || [];
+  if (rv.length < 3) return '';
+  const tail = rv.slice(-4);
+  const counts = {};
+  for (const v of tail) counts[v] = (counts[v] || 0) + 1;
+  const stuck = Object.entries(counts).find(([v, c]) => c >= 3 && !['move_to', 'scout', 'attack', 'shoot', 'search', 'build'].includes(v));
+  if (!stuck) return '';
+  return `ANTI-LOOP NOTICE: You repeated "${stuck[0]}" ${stuck[1]} times recently — break the loop and take a different productive action!`;
+}
+
 function buildObservationReport(s, worldState) {
   const { hour, dayCount, zombies, activeEventSummary } = worldState;
   const hh = String(Math.floor(hour)).padStart(2, '0');
@@ -94,19 +192,7 @@ function buildObservationReport(s, worldState) {
   const armorNames = ['none', 'Wood Armour', 'Police Vest', 'Steel/Mil Armour'];
   const armorStr = s.armor > 0 ? `${armorNames[s.armorTier] || 'Armour'} (${Math.round(s.armor)} dur)` : 'none';
 
-  const urgentNeeds = [];
-  if (s.thirst < 38) {
-    urgentNeeds.push(s.inventory.water > 0
-      ? 'DEHYDRATING: drink your water now!'
-      : 'DEHYDRATING: find water (check Base Crate, nearby buildings, or scout for stores/farm pump)!');
-  }
-  if (s.hunger < 35) {
-    urgentNeeds.push(s.inventory.food > 0 ? 'STARVING: eat food now!' : 'STARVING: find food soon!');
-  }
   const chopper = getRescueChopperState();
-  if (chopper.state === 'descending' || chopper.state === 'landed') {
-    urgentNeeds.push(`🚁 RESCUE HELICOPTER IS AT ${RESCUE_LZ_TILE.label} (tile ${RESCUE_LZ_TILE.tx},${RESCUE_LZ_TILE.tz}) — move_to("Rescue Helicopter") before 18:00 to escape!`);
-  }
 
   let visZ = 0;
   let closestZ = null;
@@ -180,16 +266,19 @@ function buildObservationReport(s, worldState) {
   const chopperTopAlert = (chopper.state === 'landed' || chopper.state === 'descending')
     ? `CHOPPER LANDED at Downtown Park LZ (tile ${RESCUE_LZ_TILE.tx},${RESCUE_LZ_TILE.tz}) — leaves 18:00! Use move_to("Downtown Park LZ") NOW to board and escape!`
     : '';
+  const priorityLine = buildPriorityWeightsLine(s, worldState, visZ, closestZ, closestZD, chopper);
+  const antiLoopLine = buildAntiLoopNotice(s);
   const axeTreeLine = buildAxeAndTreeLine(s);
   const canBuildLine = buildCanBuildNowLine(s);
 
   const lines = [
     ...(chopperTopAlert ? [chopperTopAlert] : []),
+    priorityLine,
+    ...(antiLoopLine ? [antiLoopLine] : []),
     `IDENTITY: YOU ARE ${s.name}. You have NO preset job — choose your own survival strategy.`,
     `RESCUE GOAL: Rescue Helicopter lands Day ${RUN_LENGTH_DAYS} dawn at Downtown Park LZ (${daysLeft} days left). Hordes escalate weekly; Final 5 Days siege destroys weak wood walls.`,
     `TIME: Day ${dayCount}, ${hh}:${mm} (${phase}). LOC: ${locStr} (tile ${curTile.tx},${curTile.tz}).${activeEventSummary ? ` EVENT: ${activeEventSummary}` : ''}`,
     `BODY: HP ${Math.round(s.health)}/100, Hunger ${Math.round(s.hunger)}/100, Thirst ${Math.round(s.thirst)}/100, Energy ${Math.round(s.energy)}/100, Injuries: ${injuries}, Infected: ${infectLine}.`,
-    ...(urgentNeeds.length ? [`URGENT: ${urgentNeeds.join(' ')}`] : []),
     `GEAR: Equipped ${wDef.name} (owned: ${weaponsOwned}); Ammo [${ammoStr}]; Armour: ${armorStr}; Bag (${getInventoryCount(s)}/${s.capacity}): ${formatCarriedItems(s)}.`,
     ...(canBuildLine ? [canBuildLine] : []),
     ...(axeTreeLine ? [axeTreeLine] : []),

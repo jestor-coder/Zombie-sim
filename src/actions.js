@@ -3,7 +3,7 @@ import { playSound } from './engine.js';
 import { DISTRICTS, POLICE_ARMOURY_DOOR, buildingGrid, buildings, doors, farmWaterPumpTile, treeSpots } from './world.js';
 import { ITEM_META, supplies } from './supplies.js';
 import { ARMOR_TIERS, baseBlueprints, baseCrateTile, baseStash, getAdjacentWalkableTile, hasLineOfSight, hasResources, homeBase, isWalkable, securedRoutes, structures } from './base.js';
-import { findBestAvailableBed, findNearestSupply, findNearestZombie, hurtSurvivor, survivors } from './survivors.js';
+import { findBestAvailableBed, findNearestZombie, hurtSurvivor, survivors } from './survivors.js';
 import { WEAPONS, getBestAvailableWeapon, syncSurvivorWeaponVisual } from './weapons.js';
 import { dayCount, timeOfDaySec } from './environment.js';
 import { formatTimestamp, logEvent } from './ui.js';
@@ -81,7 +81,11 @@ function deliverSpeech(speaker, text, isShout, targetName, onHeardInterruptFn, t
     if (other.dead || other.extracted || other.id === speaker.id) continue;
     const dist = Math.hypot(other.x - speaker.x, other.z - speaker.z);
     if (dist <= radius) {
-      other.conversationAwakeTimer = Math.max(other.conversationAwakeTimer || 0, 30);
+      // === FIX_V096_SLEEP_KICK === (Normal `say` chatter does NOT wake tired sleepers <65 energy; only `shout` does!)
+      const tiredSleeper = Boolean(other.sleepingBed && !isShout && other.energy < 65);
+      if (!tiredSleeper) {
+        other.conversationAwakeTimer = Math.max(other.conversationAwakeTimer || 0, 30);
+      }
       recordHeardSpeech(other, speaker.name, clean, nowGameSec, stampStr);
       if (/betray|stole|thief|bitten|infected|kill|team up|don't trust|dont trust|exile/.test(textLow)) {
         recordMemoryEvent(other, `${speaker.name} warned: "${clean}"`);
@@ -94,13 +98,15 @@ function deliverSpeech(speaker, text, isShout, targetName, onHeardInterruptFn, t
           clearWitnessSuspicion(other, explicitTarget, nowGameSec / 3600);
         }
       }
-      if (explicitTarget && other.id === explicitTarget.id) {
-        listenerObj = other;
-      } else if (!listenerObj && dist < closestD) {
-        closestD = dist;
-        listenerObj = other;
+      if (!tiredSleeper) {
+        if (explicitTarget && other.id === explicitTarget.id) {
+          listenerObj = other;
+        } else if (!listenerObj && dist < closestD) {
+          closestD = dist;
+          listenerObj = other;
+        }
       }
-      const shouldReply = isShout || (explicitTarget && other.id === explicitTarget.id) || dist <= 7.5;
+      const shouldReply = !tiredSleeper && (isShout || (explicitTarget && other.id === explicitTarget.id) || dist <= 7.5);
       if (shouldReply && onHeardInterruptFn) {
         onHeardInterruptFn(
           other,
@@ -265,6 +271,10 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
   if (!verbObj || typeof verbObj.verb !== 'string') return { status: 'invalid', reason: 'Missing verb' };
   const verb = verbObj.verb.trim().toLowerCase();
   const args = verbObj.args || {};
+  // === FIX_V096_ANTI_LOOP_AND_OVERUSE === (Track recent verbs so observe.js flags stuck loops!)
+  if (!Array.isArray(s.recentVerbs)) s.recentVerbs = [];
+  s.recentVerbs.push(verb);
+  if (s.recentVerbs.length > 6) s.recentVerbs.shift();
 
   // --- Instant mental / social verbs ---
   if (verb === 'say' || verb === 'shout') {
@@ -404,6 +414,7 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     recordMemoryEvent(s, `Dropped ${item}`);
     return { status: 'done' };
   }
+  // === FIX_V096_ANTI_LOOP_AND_OVERUSE === (Prevent drinking/eating above 90% or burning bandages at full HP!)
   if (verb === 'use') {
     let item = String(args.item || '').toLowerCase();
     if (item === 'medkit') item = 'bandage';
@@ -423,17 +434,29 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
         const pt = worldToTile(patient.x, patient.z);
         return { status: 'action', action: { type: 'goto', target: { tx: pt.tx, tz: pt.tz, buildingId: -1, healTargetId: patient.id, healItem: 'bandage', label: patient.name } } };
       }
+      if (s.health >= 92) return { status: 'invalid', reason: `Already at ${Math.round(s.health)} HP — save bandages and pick a different action` };
+      if (s.hunger <= 2 || s.thirst <= 2) {
+        recordMemoryEvent(s, 'Warning: Bandages will not stop starvation/dehydration HP drain — must eat/drink!');
+      }
       return { status: 'action', action: { type: 'eat', target: { item: 'bandage' } } };
     }
-    if (item === 'food') return (s.inventory.food > 0) ? { status: 'action', action: { type: 'eat', target: { item: 'food' } } } : { status: 'invalid', reason: 'No food in bag' };
-    if (item === 'water') return (s.inventory.water > 0) ? { status: 'action', action: { type: 'drink', target: { item: 'water' } } } : { status: 'invalid', reason: 'No water in bag' };
+    if (item === 'food') {
+      if (s.hunger >= 90) return { status: 'invalid', reason: `Already full (hunger ${Math.round(s.hunger)}%) — pick a different action` };
+      return (s.inventory.food > 0) ? { status: 'action', action: { type: 'eat', target: { item: 'food' } } } : { status: 'invalid', reason: 'No food in bag' };
+    }
+    if (item === 'water') {
+      if (s.thirst >= 90) return { status: 'invalid', reason: `Already hydrated (thirst ${Math.round(s.thirst)}%) — pick a different action` };
+      return (s.inventory.water > 0) ? { status: 'action', action: { type: 'drink', target: { item: 'water' } } } : { status: 'invalid', reason: 'No water in bag' };
+    }
     return { status: 'invalid', reason: `Cannot use ${item}` };
   }
   if (verb === 'eat') {
+    if (s.hunger >= 90) return { status: 'invalid', reason: `Already full (hunger ${Math.round(s.hunger)}%) — pick a different action` };
     if (s.inventory.food > 0) return { status: 'action', action: { type: 'eat', target: { item: 'food' } } };
     return { status: 'invalid', reason: 'No food in bag' };
   }
   if (verb === 'drink') {
+    if (s.thirst >= 90) return { status: 'invalid', reason: `Already hydrated (thirst ${Math.round(s.thirst)}%) — pick a different action` };
     if (s.inventory.water > 0) return { status: 'action', action: { type: 'drink', target: { item: 'water' } } };
     if (s.memory?.knownPlaces?.['Edgewater Farm Water Pump']) {
       const pAdj = getAdjacentWalkableTile(farmWaterPumpTile.tx, farmWaterPumpTile.tz, worldToTile(s.x, s.z).tx, worldToTile(s.x, s.z).tz, false);
@@ -447,6 +470,10 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
       if (s.inventory.antibiotics > 0 && s.infected) {
         cureInfectionWithAntibiotics(s);
         return { status: 'done' };
+      }
+      if (s.health >= 92) return { status: 'invalid', reason: `Already at ${Math.round(s.health)} HP — save bandages` };
+      if (s.hunger <= 2 || s.thirst <= 2) {
+        recordMemoryEvent(s, 'Warning: Bandages will not stop starvation/dehydration HP drain — must eat/drink!');
       }
       if (s.inventory.bandage > 0) return { status: 'action', action: { type: 'eat', target: { item: 'bandage' } } };
       return { status: 'invalid', reason: 'No bandages to heal self' };
@@ -526,13 +553,28 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     const dest = pick(b.interiorTiles) || b.centerTile;
     return { status: 'action', action: { type: 'goto', target: { tx: dest.tx, tz: dest.tz, buildingId: b.id, label: b.name } } };
   }
+  // === FIX_V096_EDGE_CASES === (Local-only pick_up respects Fog-of-War: current building or within 28m!)
   if (verb === 'pick_up') {
     let want = String(args.item || '').toLowerCase();
     if (want === 'medkit') want = 'bandage';
     const list = want && ITEM_META[want] ? [want] : Object.keys(ITEM_META);
-    const itm = findNearestSupply(s, list, []);
-    if (!itm) return { status: 'invalid', reason: `No ${want || 'item'} available nearby` };
-    return { status: 'action', action: { type: 'loot', target: itm } };
+    const curT = worldToTile(s.x, s.z);
+    const curBId = buildingGrid[curT.tz][curT.tx];
+    let bestLocal = null;
+    let bestD = Infinity;
+    for (const item of supplies) {
+      if (item.taken) continue;
+      if (item.reservedBy !== -1 && item.reservedBy !== s.id) continue;
+      if (!list.includes(item.type)) continue;
+      const d = Math.hypot(item.wx - s.x, item.wz - s.z);
+      const inSameB = curBId >= 0 && item.buildingId === curBId;
+      if (!inSameB && d > 28) continue;
+      if (d < bestD) { bestD = d; bestLocal = item; }
+    }
+    if (!bestLocal) {
+      return { status: 'invalid', reason: `No ${want || 'item'} seen nearby (within 28m) — search a discovered building or scout(direction)` };
+    }
+    return { status: 'action', action: { type: 'loot', target: bestLocal } };
   }
   if (verb === 'break_in') {
     const ldr = doors.find((d) => d.locked && (!args.door || (d.lockLabel || '').toLowerCase().includes(String(args.door).toLowerCase()))) || POLICE_ARMOURY_DOOR;
@@ -544,9 +586,12 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     const dest = pick(b.interiorTiles) || b.centerTile;
     return { status: 'action', action: { type: 'hide', target: { tx: dest.tx, tz: dest.tz, buildingId: b.id } } };
   }
+  // === FIX_V096_SLEEP_KICK === (Intentional sleep clears conversationAwakeTimer so survivor stays asleep!)
   if (verb === 'sleep') {
     const bed = findBestAvailableBed(s);
     if (!bed) return { status: 'invalid', reason: 'No free bed available' };
+    s.conversationAwakeTimer = 0;
+    s.aiNeedsThink = false;
     return { status: 'action', action: { type: 'sleep', target: bed } };
   }
   if (verb === 'build') {

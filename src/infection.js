@@ -126,7 +126,8 @@ function getInfectionSpeedMultiplier(s) {
 function updateInfections(dt, allSurvivors, spawnTurnedZombieFn, onTurnedFn) {
   const camPos = camera.position;
   for (const s of allSurvivors) {
-    if (s.dead || !s.infected) continue;
+    // === FIX_V096_EDGE_CASES === (Pause infection timer once survivor boards Rescue Helicopter!)
+    if (s.dead || s.extracted || !s.infected) continue;
 
     s.infectionGameSec += dt * GAME_SECONDS_PER_REAL_SEC;
     s.infectionHours = s.infectionGameSec / 3600;
