@@ -6,7 +6,7 @@ import { getAmmoForWeapon, getEquippedWeapon } from './weapons.js';
 import { baseStash, homeBase } from './base.js';
 import { damp, getInventoryCount, survivors } from './survivors.js';
 import { zombies } from './zombies.js';
-import { clockTextEl, countsPillEl, logEvent, phaseDotEl } from './ui.js';
+import { clockTextEl, countsPillEl, getSurvivorAIConfig, logEvent, phaseDotEl } from './ui.js';
 import { reportDirectorEvent, resolveCameraObstruction, showDayTitleCard, storyMode } from './cinematics.js';
 
 // === DAY/NIGHT ===
@@ -251,7 +251,8 @@ function updateCamera(dt) {
 
   // Update compact corner full-stats panel (no giant box over head!)
   const actName = s.dead ? 'DECEASED' : (s.action ? s.action.type.toUpperCase() : 'SCOUT');
-  spNameEl.textContent = `${s.name} [${s.roleLabel}]`;
+  const sAi = getSurvivorAIConfig(s.name);
+  spNameEl.textContent = `${s.name} [${s.roleLabel}${sAi.enabled ? ' · ' + sAi.shortLabel : ''}]`;
   spActEl.textContent = actName;
   spHpEl.style.width = `${Math.round(clamp(s.health, 0, 100))}%`;
   spHngEl.style.width = `${Math.round(clamp(s.hunger, 0, 100))}%`;

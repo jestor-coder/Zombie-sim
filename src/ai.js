@@ -1,28 +1,30 @@
 import {
   AI_DEFAULT_COOLDOWN_SEC, AI_INTERRUPT_COOLDOWN_MS, AI_MAX_CALLS_PER_MIN, AI_MIN_GAP_MS,
-  DEBUG_MODE, FALLBACK_AI_MODELS, SURVIVOR_AI_MODELS, pick, worldToTile
+  AI_PROVIDERS, DEBUG_MODE, pick, worldToTile
 } from './config.js';
-import { POLICE_ARMOURY_DOOR, STARTER_BASE_NAME, buildings } from './world.js';
+import { POLICE_ARMOURY_DOOR, STARTER_BASE_NAME, buildings, farmWaterPumpTile } from './world.js';
 import { MATERIAL_KEYS } from './supplies.js';
 import { ARMOR_TIERS, activeFlares, baseBlueprints, baseCrateTile, baseStash, baseWorkbench, findPath, getAdjacentWalkableTile, getMissingMaterial, getWatchtowerVisionBonus, hasLineOfSight, hasResources, homeBase, isWalkable, securedRoutes, structures, throwFlare } from './base.js';
 import { findBestAvailableBed, findNearestSupply, findNearestZombie, findTeammateNeedingHeal, findZombieAttackingBase, findZombieInsideBuilding, getInventoryCount, isSurvivorInSafeBase, survivorHasSurplusForBase, survivorNeedsFromBaseStash, survivors } from './survivors.js';
 import { getBestAvailableWeapon, getCombatRange, isGunWeapon } from './weapons.js';
 import { dayCount } from './environment.js';
-import { getAISettings, logEvent } from './ui.js';
+import { getAISettings, getSurvivorAIConfig, hasAnySavedAIKey, logEvent } from './ui.js';
 import { buildObservationReport } from './observe.js';
 import { deliverSpeech, executeVerbAction } from './actions.js';
-import { addDiaryEntry, recordMemoryEvent, setSurvivorOpinion, writeFallbackNightDiary } from './memory.js';
+import { addDiaryEntry, hasGrudgeAgainst, recordMemoryEvent, setSurvivorOpinion, writeFallbackNightDiary } from './memory.js';
 import { onNoiseEmitted } from './noise.js';
 
 // === AI_BRAIN_CORE ===
-// NEUTRAL SYSTEM PROMPT (exact same template for every survivor — no personality injected!)
+// NEUTRAL HUMAN-STAKES SYSTEM PROMPT (same base for every survivor — personality emerges from each AI model!)
 function buildSystemPrompt(name) {
   return (
-    `You are ${name}, a survivor in a zombie outbreak in a small town. ` +
-    `You control only ${name}. You decide what to do based on what you see, what you remember, and what you want. ` +
-    `Reply only with the JSON format described. ` +
-    `Bitten people turn into zombies in about one day unless they take antibiotics. ` +
-    `Don't re-search looted places. Push toward goals: food, water, the police station (pistols), building walls, and later the army base for rifles.`
+    `You are ${name}, a real human survivor in a zombie outbreak in a small town. ` +
+    `You control ONLY ${name}. Decide what to do based on what you see, what you remember, and your own survival and feelings. ` +
+    `Bitten people turn into zombies in about 24 hours unless they take antibiotics from St. Jude Hospital. ` +
+    `You do NOT have to be polite or forgive theft, lies, or betrayal — if someone betrayed you or a friend, you can refuse to save them, call them out, warn others, team up against them, steal back, or attack them. ` +
+    `When someone speaks to you, react directly to what they said; never repeat someone else's greeting as if you were them. ` +
+    `Don't re-search looted places. Stay hydrated (Grocery Store or Edgewater Farm Water Pump) and push toward food, water, Police Station (pistols), walls, and Army Base (rifles). ` +
+    `Reply ONLY with the JSON format described.`
   );
 }
 
@@ -32,43 +34,54 @@ const VERB_SCHEMA_HINT =
   `barricade, attack(target), shoot(target), flee(where), hide(where), sleep, follow(survivor), trade(offer,with), ` +
   `search(building), break_in(door), inspect(survivor), set_plan(text), write_diary(text), set_opinion(survivor,text,mood), wait.\n` +
   `Reply ONLY strict JSON (max 3 actions): ` +
-  `{"thought":"short","say":"speech or null","actions":[{"verb":"...","args":{}}],"plan":"short","opinions":{"Name":{"text":"...","mood":"trust|grudge|fear|neutral"}}}`;
+  `{"thought":"short","say":"speech or null","actions":[{"verb":"...","args":{}}],"plan":"short","opinions":{"Name":{"text":"...","mood":"trust|ally|grudge|fear|neutral"}}}`;
 
-// === AI_RATE_LIMITER ===
-// Global FIFO/priority queue: max 1 call in flight, >= AI_MIN_GAP_MS (6s) between calls, <= AI_MAX_CALLS_PER_MIN (8/60s).
-// On HTTP 429: NO instant retry; parses retryDelay (e.g. "37s") or backs off 15s -> 30s -> 60s and pauses WHOLE queue.
-// Model fallback ONLY on 404/503, at most once per think.
+// === MULTI_PROVIDER_RATE_LIMITER ===
+// Separate rate-limited queue per provider (Gemini, Groq, OpenRouter, OpenAI, xAI, DeepSeek)!
+// Each provider obeys: max 1 in flight, >= AI_MIN_GAP_MS (6s) between calls, <= AI_MAX_CALLS_PER_MIN (8/60s), and 429 whole-provider pause!
 let aiCallCount = 0;
-let aiQueueInFlight = false;
-let aiActiveSurvivorId = -1;
-let aiLastSentMs = 0;
-let aiQueuePausedUntilMs = 0;
-let consecutive429s = 0;
 let nightDiaryCursor = 0;
 
-const aiQueue = []; // { kind: 'think'|'diary', survivor, urgent, worldState?, dayNum?, reason? }
-const aiCallTimestamps = []; // rolling 60s window of Date.now() send times
+const providerQueues = new Map(); // providerId -> { inFlight, activeSurvId, lastSentMs, pausedUntilMs, consecutive429s, timestamps[], jobs[] }
 const aiNextCallMsBySurvivor = new Map();
 const aiLastInterruptMsBySurvivor = new Map();
 
-function pruneRollingWindow(now) {
-  while (aiCallTimestamps.length > 0 && now - aiCallTimestamps[0] >= 60000) {
-    aiCallTimestamps.shift();
+function getProviderBucket(provId) {
+  if (!providerQueues.has(provId)) {
+    providerQueues.set(provId, {
+      inFlight: false,
+      activeSurvId: -1,
+      lastSentMs: 0,
+      pausedUntilMs: 0,
+      consecutive429s: 0,
+      timestamps: [],
+      jobs: []
+    });
+  }
+  return providerQueues.get(provId);
+}
+
+function isSurvivorWaitingOnAI(survId) {
+  for (const b of providerQueues.values()) {
+    if (b.inFlight && b.activeSurvId === survId) return true;
+  }
+  return false;
+}
+
+function pruneRollingWindow(bucket, now) {
+  while (bucket.timestamps.length > 0 && now - bucket.timestamps[0] >= 60000) {
+    bucket.timestamps.shift();
   }
 }
 
-function getQueueWaitMs(now) {
-  pruneRollingWindow(now);
+function getBucketWaitMs(bucket, now) {
+  pruneRollingWindow(bucket, now);
   let waitMs = 0;
-  if (aiQueuePausedUntilMs > now) {
-    waitMs = Math.max(waitMs, aiQueuePausedUntilMs - now);
-  }
-  const gapEnd = aiLastSentMs + AI_MIN_GAP_MS;
-  if (gapEnd > now) {
-    waitMs = Math.max(waitMs, gapEnd - now);
-  }
-  if (aiCallTimestamps.length >= AI_MAX_CALLS_PER_MIN) {
-    const capEnd = aiCallTimestamps[0] + 60000;
+  if (bucket.pausedUntilMs > now) waitMs = Math.max(waitMs, bucket.pausedUntilMs - now);
+  const gapEnd = bucket.lastSentMs + AI_MIN_GAP_MS;
+  if (gapEnd > now) waitMs = Math.max(waitMs, gapEnd - now);
+  if (bucket.timestamps.length >= AI_MAX_CALLS_PER_MIN) {
+    const capEnd = bucket.timestamps[0] + 60000;
     if (capEnd > now) waitMs = Math.max(waitMs, capEnd - now);
   }
   return waitMs;
@@ -76,30 +89,34 @@ function getQueueWaitMs(now) {
 
 function updateAIStatusHUD() {
   const cfg = getAISettings();
-  const hasKey = cfg.apiKey.length >= 8;
+  const anyKey = hasAnySavedAIKey(cfg);
   const pill = document.getElementById('ai-status-hud');
   if (!pill) return;
 
-  if (!hasKey || !cfg.enabled) {
-    pill.textContent = hasKey ? `AI OFF (paused) · ${aiCallCount}` : `AI OFF (no key) · ${aiCallCount}`;
+  if (!anyKey || !cfg.enabled) {
+    pill.textContent = anyKey ? `AI OFF (paused) · ${aiCallCount}` : `AI OFF (no key) · ${aiCallCount}`;
     pill.className = 'ai-hud off';
     return;
   }
 
   const now = Date.now();
-  const pauseRemSec = aiQueuePausedUntilMs > now ? Math.ceil((aiQueuePausedUntilMs - now) / 1000) : 0;
-  if (pauseRemSec > 0) {
-    pill.textContent = `AI ON · cooling ${pauseRemSec}s`;
+  let maxPauseSec = 0;
+  let pausedName = '';
+  for (const [pId, b] of providerQueues.entries()) {
+    if (b.pausedUntilMs > now) {
+      const sec = Math.ceil((b.pausedUntilMs - now) / 1000);
+      if (sec > maxPauseSec) {
+        maxPauseSec = sec;
+        pausedName = AI_PROVIDERS[pId]?.short || pId;
+      }
+    }
+  }
+  if (maxPauseSec > 0) {
+    pill.textContent = `AI ON · ${pausedName} cooling ${maxPauseSec}s`;
     pill.className = 'ai-hud warn';
   } else {
-    const capWait = getQueueWaitMs(now);
-    if (capWait > 2000 && aiQueue.length > 0) {
-      pill.textContent = `AI ON · cooling ${Math.ceil(capWait / 1000)}s`;
-      pill.className = 'ai-hud on';
-    } else {
-      pill.textContent = `AI ON · ${aiCallCount}`;
-      pill.className = 'ai-hud on';
-    }
+    pill.textContent = `AI ON · ${aiCallCount}`;
+    pill.className = 'ai-hud on';
   }
 }
 
@@ -116,7 +133,6 @@ function appendDebugLog(title, body) {
 
 function parseRetryDelayMs(errBodyText) {
   if (!errBodyText) return 0;
-  // Check JSON google.rpc.RetryInfo -> retryDelay (e.g. "37s" or "37.4s")
   try {
     const j = JSON.parse(errBodyText);
     const details = j?.error?.details;
@@ -128,13 +144,13 @@ function parseRetryDelayMs(errBodyText) {
         }
       }
     }
-  } catch { /* fallback to regex */ }
+  } catch { /* fallback */ }
   const rx = errBodyText.match(/retryDelay["']?\s*:\s*["']?([\d.]+)s/i);
   if (rx) return Math.ceil(parseFloat(rx[1]) * 1000);
   return 0;
 }
 
-// === PROVIDER ADAPTER (Easy to plug Claude, Grok, OpenAI, OpenRouter, or Gemini per survivor!) ===
+// === MULTI-PROVIDER ADAPTER (Gemini, Groq, OpenRouter, OpenAI, xAI Grok, DeepSeek) ===
 async function callProviderOnce(provider, model, apiKey, systemPrompt, userPrompt) {
   if (provider === 'gemini') {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
@@ -144,7 +160,7 @@ async function callProviderOnce(provider, model, apiKey, systemPrompt, userPromp
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: systemPrompt }] },
         contents: [{ parts: [{ text: userPrompt }] }],
-        generationConfig: { maxOutputTokens: 260, temperature: 0.65, responseMimeType: 'application/json' }
+        generationConfig: { maxOutputTokens: 280, temperature: 0.72, responseMimeType: 'application/json' }
       })
     });
     if (!res.ok) {
@@ -158,17 +174,24 @@ async function callProviderOnce(provider, model, apiKey, systemPrompt, userPromp
     return data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
   }
 
-  // OpenAI / OpenRouter compatible chat completions adapter
-  const url = provider === 'openrouter'
-    ? 'https://openrouter.ai/api/v1/chat/completions'
-    : 'https://api.openai.com/v1/chat/completions';
+  // OpenAI-compatible providers: Groq, OpenRouter, OpenAI, xAI Grok, DeepSeek
+  const pMeta = AI_PROVIDERS[provider];
+  const url = pMeta?.endpoint || 'https://api.openai.com/v1/chat/completions';
+  const headers = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${apiKey}`
+  };
+  if (provider === 'openrouter') {
+    headers['HTTP-Referer'] = window.location.origin || 'https://localhost';
+    headers['X-Title'] = 'Zombie Survival Sim';
+  }
   const res = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+    headers,
     body: JSON.stringify({
       model,
-      max_tokens: 260,
-      temperature: 0.65,
+      max_tokens: 280,
+      temperature: 0.72,
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt }
@@ -186,54 +209,45 @@ async function callProviderOnce(provider, model, apiKey, systemPrompt, userPromp
   return data?.choices?.[0]?.message?.content || '';
 }
 
-function getModelForSurvivor(s, cfg) {
-  if (cfg.provider === 'gemini') {
-    return cfg.model || SURVIVOR_AI_MODELS[s.name] || 'gemini-flash-lite-latest';
-  }
-  return cfg.model || 'gpt-4o-mini';
-}
-
-// Single-shot send with model fallback ONLY on 404/503 (at most once) and ZERO instant retry on 429!
-async function sendRateLimitedAIRequest(s, systemPrompt, userPrompt, cfg, tagLabel) {
-  const primaryModel = getModelForSurvivor(s, cfg);
+async function sendRateLimitedAIRequest(s, sCfg, bucket, systemPrompt, userPrompt, tagLabel) {
   const now = Date.now();
-  aiLastSentMs = now;
-  aiCallTimestamps.push(now);
+  bucket.lastSentMs = now;
+  bucket.timestamps.push(now);
   aiCallCount++;
   updateAIStatusHUD();
-  appendDebugLog(`SENT → ${s.name} (${primaryModel}) ${tagLabel}`, userPrompt.slice(0, 420));
+  appendDebugLog(`SENT → ${s.name} [${sCfg.shortLabel}:${sCfg.model}] ${tagLabel}`, userPrompt.slice(0, 420));
 
   try {
-    const raw = await callProviderOnce(cfg.provider, primaryModel, cfg.apiKey, systemPrompt, userPrompt);
-    consecutive429s = 0;
-    aiQueuePausedUntilMs = 0;
+    const raw = await callProviderOnce(sCfg.provider, sCfg.model, sCfg.apiKey, systemPrompt, userPrompt);
+    bucket.consecutive429s = 0;
+    bucket.pausedUntilMs = 0;
     updateAIStatusHUD();
-    return { raw, model: primaryModel };
+    return { raw, model: sCfg.model };
   } catch (err) {
     if (err.status === 429) {
-      // NO instant retry! Parse retryDelay if present, else 15s -> 30s -> 60s (max) and pause WHOLE queue!
-      consecutive429s++;
+      bucket.consecutive429s++;
       const parsedMs = parseRetryDelayMs(err.bodyText);
-      const backoffSec = [15, 30, 60][Math.min(consecutive429s - 1, 2)];
+      const backoffSec = [15, 30, 60][Math.min(bucket.consecutive429s - 1, 2)];
       const pauseMs = parsedMs > 0 ? Math.min(120000, parsedMs) : backoffSec * 1000;
       const pauseSec = Math.ceil(pauseMs / 1000);
-      aiQueuePausedUntilMs = Date.now() + pauseMs;
-      appendDebugLog(`429 → pause ${pauseSec}s`, `${s.name} hit rate limit${parsedMs > 0 ? ' (from RetryInfo)' : ' (backoff)'}. Whole queue paused.`);
+      bucket.pausedUntilMs = Date.now() + pauseMs;
+      appendDebugLog(`429 (${sCfg.shortLabel}) → pause ${pauseSec}s`, `${s.name} hit rate limit. ${sCfg.shortLabel} queue paused.`);
       updateAIStatusHUD();
       throw err;
     }
 
-    // Fallback model ONLY on 404 (model missing) or 503 (model overloaded), tried at most ONCE!
-    if ((err.status === 404 || err.status === 503) && cfg.provider === 'gemini') {
-      const altModel = FALLBACK_AI_MODELS.find((m) => m !== primaryModel);
+    // Fallback model ONLY on 404/503, tried at most ONCE!
+    if (err.status === 404 || err.status === 503) {
+      const fallbacks = AI_PROVIDERS[sCfg.provider]?.fallbackModels || [];
+      const altModel = fallbacks.find((m) => m !== sCfg.model);
       if (altModel) {
         const now2 = Date.now();
-        aiLastSentMs = now2;
-        aiCallTimestamps.push(now2);
+        bucket.lastSentMs = now2;
+        bucket.timestamps.push(now2);
         aiCallCount++;
-        appendDebugLog(`SENT (fallback ${err.status}) → ${s.name} (${altModel})`, 'Trying alternate model once');
-        const raw2 = await callProviderOnce(cfg.provider, altModel, cfg.apiKey, systemPrompt, userPrompt);
-        consecutive429s = 0;
+        appendDebugLog(`SENT (fallback ${err.status}) → ${s.name} [${sCfg.shortLabel}:${altModel}]`, 'Trying alternate model once');
+        const raw2 = await callProviderOnce(sCfg.provider, altModel, sCfg.apiKey, systemPrompt, userPrompt);
+        bucket.consecutive429s = 0;
         updateAIStatusHUD();
         return { raw: raw2, model: altModel };
       }
@@ -254,28 +268,29 @@ function parseAIJsonReply(rawText) {
   }
 }
 
-// === QUEUE ENQUEUE & DISPATCH ===
+// === QUEUE ENQUEUE & DISPATCH (Per-Provider) ===
 function enqueueSurvivorThink(s, worldState, urgent = false, reason = '') {
-  const cfg = getAISettings();
-  if (!cfg.enabled || cfg.apiKey.length < 8 || !s || s.dead) return false;
+  if (!s || s.dead) return false;
+  const sCfg = getSurvivorAIConfig(s.name);
+  if (!sCfg.enabled) return false;
+
+  const bucket = getProviderBucket(sCfg.provider);
   const now = Date.now();
 
-  // Deduplicate if already active or queued
-  if (aiQueueInFlight && aiActiveSurvivorId === s.id) return true;
-  const existingIdx = aiQueue.findIndex((item) => item.kind === 'think' && item.survivor.id === s.id);
+  if (bucket.inFlight && bucket.activeSurvId === s.id) return true;
+  const existingIdx = bucket.jobs.findIndex((item) => item.kind === 'think' && item.survivor.id === s.id);
   if (existingIdx >= 0) {
-    if (urgent && !aiQueue[existingIdx].urgent) {
-      const [item] = aiQueue.splice(existingIdx, 1);
+    if (urgent && !bucket.jobs[existingIdx].urgent) {
+      const [item] = bucket.jobs.splice(existingIdx, 1);
       item.urgent = true;
       item.reason = reason;
       item.worldState = worldState;
-      aiQueue.unshift(item);
-      appendDebugLog(`QUEUED (urgent jump) → ${s.name}`, reason || 'interrupt');
+      bucket.jobs.unshift(item);
+      appendDebugLog(`QUEUED (urgent jump) → ${s.name} [${sCfg.shortLabel}]`, reason || 'interrupt');
     }
     return true;
   }
 
-  // Per-survivor cooldown: default 20s; interrupts max 1 per 10s
   if (urgent) {
     const lastInt = aiLastInterruptMsBySurvivor.get(s.id) || 0;
     if (now - lastInt < AI_INTERRUPT_COOLDOWN_MS) return false;
@@ -285,125 +300,124 @@ function enqueueSurvivorThink(s, worldState, urgent = false, reason = '') {
     if (now < nextOk) return false;
   }
 
-  const job = { kind: 'think', survivor: s, urgent, worldState, reason };
+  const job = { kind: 'think', survivor: s, sCfg, urgent, worldState, reason };
   if (urgent) {
-    // Jump ahead of non-urgent jobs in queue (still obeys global 6s gap & 8/min cap!)
-    const firstNormal = aiQueue.findIndex((x) => !x.urgent);
-    if (firstNormal === -1) aiQueue.push(job);
-    else aiQueue.splice(firstNormal, 0, job);
+    const firstNormal = bucket.jobs.findIndex((x) => !x.urgent);
+    if (firstNormal === -1) bucket.jobs.push(job);
+    else bucket.jobs.splice(firstNormal, 0, job);
   } else {
-    aiQueue.push(job);
+    bucket.jobs.push(job);
   }
-  appendDebugLog(`QUEUED → ${s.name}${urgent ? ' [URGENT]' : ''}`, `${reason || 'plan step'} (queue size: ${aiQueue.length})`);
+  appendDebugLog(`QUEUED → ${s.name} [${sCfg.shortLabel}]${urgent ? ' [URGENT]' : ''}`, `${reason || 'plan step'} (q:${bucket.jobs.length})`);
   return true;
 }
 
-function processGlobalAIQueue(worldState) {
-  const cfg = getAISettings();
-  if (!cfg.enabled || cfg.apiKey.length < 8) return;
-  if (aiQueueInFlight || aiQueue.length === 0) return;
-
+function processAllProviderQueues(worldState) {
   const now = Date.now();
-  if (getQueueWaitMs(now) > 0) return;
+  for (const [, bucket] of providerQueues.entries()) {
+    if (bucket.inFlight || bucket.jobs.length === 0) continue;
+    if (getBucketWaitMs(bucket, now) > 0) continue;
 
-  // Drop dead survivors from front of queue
-  while (aiQueue.length > 0 && aiQueue[0].survivor.dead) {
-    aiQueue.shift();
-  }
-  if (aiQueue.length === 0) return;
+    while (bucket.jobs.length > 0 && bucket.jobs[0].survivor.dead) {
+      bucket.jobs.shift();
+    }
+    if (bucket.jobs.length === 0) continue;
 
-  const job = aiQueue.shift();
-  const s = job.survivor;
-  const cooldownMs = Math.max(6000, (cfg.cooldownSec || AI_DEFAULT_COOLDOWN_SEC) * 1000);
+    const job = bucket.jobs.shift();
+    const s = job.survivor;
+    const sCfg = getSurvivorAIConfig(s.name);
+    if (!sCfg.enabled) continue;
 
-  aiQueueInFlight = true;
-  aiActiveSurvivorId = s.id;
-  if (job.kind === 'think') {
-    aiNextCallMsBySurvivor.set(s.id, now + cooldownMs);
-    s.aiNeedsThink = false;
-    const sysPrompt = buildSystemPrompt(s.name);
-    const obs = buildObservationReport(s, worldState);
-    const userPrompt = `${obs}\n\n${VERB_SCHEMA_HINT}`;
-    s.lastActionError = '';
-    const tag = job.reason ? `[INT: ${job.reason}]` : '[THINK]';
+    const cooldownMs = Math.max(6000, (sCfg.cooldownSec || AI_DEFAULT_COOLDOWN_SEC) * 1000);
+    bucket.inFlight = true;
+    bucket.activeSurvId = s.id;
 
-    sendRateLimitedAIRequest(s, sysPrompt, userPrompt, cfg, tag)
-      .then(({ raw, model }) => {
-        if (s.dead) return;
-        appendDebugLog(`REPLY ← ${s.name} (${model})`, raw);
-        const parsed = parseAIJsonReply(raw);
-        if (!parsed) {
-          s.lastActionError = 'Your previous reply was not valid JSON.';
-          return;
-        }
-        if (parsed.thought) recordMemoryEvent(s, `Thought: ${String(parsed.thought).slice(0, 80)}`);
-        if (parsed.plan && s.memory) s.memory.plan = String(parsed.plan).slice(0, 120);
-        if (parsed.opinions && typeof parsed.opinions === 'object') {
-          for (const [k, v] of Object.entries(parsed.opinions)) {
-            setSurvivorOpinion(s, k, v);
+    if (job.kind === 'think') {
+      aiNextCallMsBySurvivor.set(s.id, now + cooldownMs);
+      s.aiNeedsThink = false;
+      const sysPrompt = buildSystemPrompt(s.name);
+      const obs = buildObservationReport(s, worldState);
+      const userPrompt = `${obs}\n\n${VERB_SCHEMA_HINT}`;
+      s.lastActionError = '';
+      const tag = job.reason ? `[INT: ${job.reason}]` : '[THINK]';
+
+      sendRateLimitedAIRequest(s, sCfg, bucket, sysPrompt, userPrompt, tag)
+        .then(({ raw, model }) => {
+          if (s.dead) return;
+          appendDebugLog(`REPLY ← ${s.name} [${sCfg.shortLabel}:${model}]`, raw);
+          const parsed = parseAIJsonReply(raw);
+          if (!parsed) {
+            s.lastActionError = 'Your previous reply was not valid JSON.';
+            return;
           }
-        }
-        if (parsed.say && typeof parsed.say === 'string' && parsed.say.trim().toLowerCase() !== 'null') {
-          deliverSpeech(s, parsed.say, false, null, (listener, reason) => interruptSurvivorAI(listener, reason));
-        }
-        if (Array.isArray(parsed.actions) && parsed.actions.length > 0) {
-          s.actionQueue = parsed.actions.slice(0, 3);
-        }
-      })
-      .catch((err) => {
-        if (err?.status !== 429) {
-          appendDebugLog(`ERR ← ${s.name}`, err?.message || 'Network error (using rule brain)');
-        }
-      })
-      .finally(() => {
-        aiQueueInFlight = false;
-        aiActiveSurvivorId = -1;
-      });
-  } else if (job.kind === 'diary') {
-    const dayNum = job.dayNum;
-    const sysPrompt = buildSystemPrompt(s.name);
-    const evList = (s.memory?.events || []).join(' | ') || 'Quiet day.';
-    const userPrompt =
-      `Day ${dayNum} has ended. Older memory: ${s.memory?.longTerm || ''}\nToday's events: ${evList}\n` +
-      `Infected: ${s.infected ? 'YES' : 'no'}.\n` +
-      `Reply ONLY JSON: {"summary":"1-2 sentence updated long-term memory","diary":"1-2 vivid personal diary sentences for Day ${dayNum}"}`;
+          if (parsed.thought) recordMemoryEvent(s, `Thought: ${String(parsed.thought).slice(0, 80)}`);
+          if (parsed.plan && s.memory) s.memory.plan = String(parsed.plan).slice(0, 120);
+          if (parsed.opinions && typeof parsed.opinions === 'object') {
+            for (const [k, v] of Object.entries(parsed.opinions)) {
+              setSurvivorOpinion(s, k, v);
+            }
+          }
+          if (parsed.say && typeof parsed.say === 'string' && parsed.say.trim().toLowerCase() !== 'null') {
+            deliverSpeech(s, parsed.say, false, null, (listener, reason) => interruptSurvivorAI(listener, reason));
+          }
+          if (Array.isArray(parsed.actions) && parsed.actions.length > 0) {
+            s.actionQueue = parsed.actions.slice(0, 3);
+          }
+        })
+        .catch((err) => {
+          if (err?.status !== 429) {
+            appendDebugLog(`ERR ← ${s.name} [${sCfg.shortLabel}]`, err?.message || 'Network error (using rule brain)');
+          }
+        })
+        .finally(() => {
+          bucket.inFlight = false;
+          bucket.activeSurvId = -1;
+        });
+    } else if (job.kind === 'diary') {
+      const dayNum = job.dayNum;
+      const sysPrompt = buildSystemPrompt(s.name);
+      const evList = (s.memory?.events || []).join(' | ') || 'Quiet day.';
+      const keyHist = (s.memory?.keyEvents || []).slice(-4).join(' | ') || 'none';
+      const userPrompt =
+        `Day ${dayNum} has ended. Key history: ${keyHist}\nOlder memory: ${s.memory?.longTerm || ''}\nToday: ${evList}\n` +
+        `Infected: ${s.infected ? 'YES' : 'no'}.\n` +
+        `Reply ONLY JSON: {"summary":"1-2 sentence updated long-term memory","diary":"1-2 vivid personal diary sentences for Day ${dayNum}"}`;
 
-    sendRateLimitedAIRequest(s, sysPrompt, userPrompt, cfg, `[DIARY D${dayNum}]`)
-      .then(({ raw, model }) => {
-        appendDebugLog(`DIARY ← ${s.name} (${model})`, raw);
-        const parsed = parseAIJsonReply(raw);
-        if (parsed && parsed.diary && s.memory) {
-          if (parsed.summary) s.memory.longTerm = String(parsed.summary).slice(0, 380);
-          addDiaryEntry(s, dayNum, parsed.diary);
-          if (s.memory.events.length > 10) s.memory.events = s.memory.events.slice(-8);
-        } else {
+      sendRateLimitedAIRequest(s, sCfg, bucket, sysPrompt, userPrompt, `[DIARY D${dayNum}]`)
+        .then(({ raw, model }) => {
+          appendDebugLog(`DIARY ← ${s.name} [${sCfg.shortLabel}:${model}]`, raw);
+          const parsed = parseAIJsonReply(raw);
+          if (parsed && parsed.diary && s.memory) {
+            if (parsed.summary) s.memory.longTerm = String(parsed.summary).slice(0, 380);
+            addDiaryEntry(s, dayNum, parsed.diary);
+            if (s.memory.events.length > 10) s.memory.events = s.memory.events.slice(-8);
+          } else {
+            writeFallbackNightDiary(s, dayNum);
+          }
+        })
+        .catch(() => {
           writeFallbackNightDiary(s, dayNum);
-        }
-      })
-      .catch(() => {
-        writeFallbackNightDiary(s, dayNum);
-      })
-      .finally(() => {
-        aiQueueInFlight = false;
-        aiActiveSurvivorId = -1;
-      });
+        })
+        .finally(() => {
+          bucket.inFlight = false;
+          bucket.activeSurvId = -1;
+        });
+    }
   }
 }
 
 // === INTERRUPT SYSTEM ===
-// Interrupts jump queue order (respecting global 6s gap / 8 per min cap, and 10s per-survivor interrupt cooldown)
 function interruptSurvivorAI(s, reason) {
   if (!s || s.dead) return;
   recordMemoryEvent(s, `Interrupted: ${reason}`);
   s.aiInterruptedReason = reason;
   s.aiNeedsThink = true;
-  if (s.action && s.action.type !== 'shoot') {
+  if (s.action && s.action.type !== 'shoot' && s.action.type !== 'approach_verb') {
     clearSurvivorAction(s);
     s.actionQueue = [];
   }
 }
 
-// Listen to loud noises (gunshots / screams within 30 tiles) -> interrupt nearby survivors (NEVER self!)
 onNoiseEmitted((noise) => {
   if (noise.radius < 22) return;
   for (const s of survivors) {
@@ -416,7 +430,7 @@ onNoiseEmitted((noise) => {
   }
 });
 
-// === REFLEX LAYER (Runs while waiting for AI reply — NEVER makes big decisions!) ===
+// === REFLEX LAYER ===
 function applyReflexIfWaiting(s) {
   if (!s || s.dead) return false;
   const near = findNearestZombie(s.x, s.z, 2.3, true);
@@ -443,35 +457,37 @@ function applyReflexIfWaiting(s) {
   return false;
 }
 
-// === NIGHTLY MEMORY SUMMARIZATION & DIARY ENTRY (Only 1 survivor per night uses AI — rotating!) ===
+// === NIGHTLY MEMORY SUMMARIZATION & DIARY ENTRY (1 AI survivor per night, rotating!) ===
 async function summarizeNightAllSurvivors(dayNum) {
   const cfg = getAISettings();
-  const useAI = cfg.enabled && cfg.apiKey.length >= 8;
+  const useAI = cfg.enabled && hasAnySavedAIKey(cfg);
   const alive = survivors.filter((s) => !s.dead && s.memory);
   if (!alive.length) return;
 
   const chosen = useAI ? alive[nightDiaryCursor++ % alive.length] : null;
   for (const s of alive) {
     if (chosen && s.id === chosen.id) {
-      // Queue through the global rate limiter so it never bursts!
-      aiQueue.push({ kind: 'diary', survivor: s, urgent: false, dayNum, reason: `Day ${dayNum} diary` });
-      appendDebugLog(`QUEUED → ${s.name} [DIARY D${dayNum}]`, `1 AI diary per night (queue size: ${aiQueue.length})`);
-    } else {
-      writeFallbackNightDiary(s, dayNum);
+      const sCfg = getSurvivorAIConfig(s.name);
+      if (sCfg.enabled) {
+        const bucket = getProviderBucket(sCfg.provider);
+        bucket.jobs.push({ kind: 'diary', survivor: s, sCfg, urgent: false, dayNum, reason: `Day ${dayNum} diary` });
+        appendDebugLog(`QUEUED → ${s.name} [${sCfg.shortLabel}] [DIARY D${dayNum}]`, `1 AI diary per night`);
+        continue;
+      }
     }
+    writeFallbackNightDiary(s, dayNum);
   }
 }
 
-// === PERIODIC AI TICK (Checks interrupts, executes queued AI verbs, advances global queue!) ===
+// === PERIODIC AI TICK ===
 function tickAIBrain(_dt, worldState) {
   updateAIStatusHUD();
   const cfg = getAISettings();
-  const aiActive = cfg.enabled && cfg.apiKey.length >= 8;
+  const aiActive = cfg.enabled && hasAnySavedAIKey(cfg);
 
   for (const s of survivors) {
     if (s.dead) continue;
 
-    // 1. Check automatic interrupts (zombie visible within 8 tiles, HP < 30%)
     const closeVisZ = findNearestZombie(s.x, s.z, 8, true);
     if (closeVisZ && !s.sawCloseZombie) {
       s.sawCloseZombie = true;
@@ -486,13 +502,11 @@ function tickAIBrain(_dt, worldState) {
       s.lowHpInterrupted = false;
     }
 
-    // 2. While waiting for an AI reply, run reflex layer (close zombie < 2m), otherwise rule brain keeps them alive!
-    if (aiQueueInFlight && aiActiveSurvivorId === s.id) {
+    if (isSurvivorWaitingOnAI(s.id)) {
       applyReflexIfWaiting(s);
       continue;
     }
 
-    // 3. If survivor is idle & has queued AI actions, execute next verb in order!
     if (!s.action && s.actionQueue && s.actionQueue.length > 0) {
       while (s.actionQueue.length > 0 && !s.action) {
         const nextVerb = s.actionQueue.shift();
@@ -510,7 +524,6 @@ function tickAIBrain(_dt, worldState) {
       continue;
     }
 
-    // 4. If AI is ON and survivor finished its plan or was interrupted -> enqueue into global queue!
     if (aiActive && (!s.action || s.aiNeedsThink) && (!s.actionQueue || s.actionQueue.length === 0)) {
       const isUrgent = Boolean(s.aiInterruptedReason);
       const reason = s.aiInterruptedReason || '';
@@ -520,14 +533,13 @@ function tickAIBrain(_dt, worldState) {
     }
   }
 
-  // 5. Advance the single global AI queue if gap/cap/pause timers allow!
   if (aiActive) {
-    processGlobalAIQueue(worldState);
+    processAllProviderQueues(worldState);
   }
 }
 
 // ==================================================
-// RULE-BASED FALLBACK (Used cleanly while waiting, paused on 429, or when AI is OFF!)
+// GRUDGE-AWARE & DEHYDRATION-SAFE RULE FALLBACK
 // ==================================================
 function findDamagedStructure() {
   let best = null;
@@ -590,12 +602,35 @@ function chooseRuleAction(survivor, worldState) {
   const inv = survivor.inventory;
   const inBase = isSurvivorInSafeBase(survivor);
 
+  // 0a. CRITICAL SURVIVAL OVERRIDE FOR ALL SURVIVORS (Fixes mass dehydration bug!)
+  if (survivor.thirst < 36) {
+    if (inv.water > 0) return { type: 'drink', target: { item: 'water' } };
+    if (baseStash.water > 0 && baseCrateTile && homeBase) {
+      return { type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, takeStash: 'water', label: 'Base Crate (water)' } };
+    }
+    const wItem = findNearestSupply(survivor, ['water'], ['grocery', 'mall', 'farmhouse', 'house']);
+    if (wItem) return { type: 'loot', target: wItem };
+    // Unlimited fallback: walk to Edgewater Farm Water Pump!
+    const pAdj = getAdjacentWalkableTile(farmWaterPumpTile.tx, farmWaterPumpTile.tz, worldToTile(survivor.x, survivor.z).tx, worldToTile(survivor.x, survivor.z).tz, false);
+    if (pAdj) return { type: 'drink_pump', target: { tx: pAdj.tx, tz: pAdj.tz, buildingId: -1 } };
+  }
+  if (survivor.hunger < 30) {
+    if (inv.food > 0) return { type: 'eat', target: { item: 'food' } };
+    if (baseStash.food > 0 && baseCrateTile && homeBase) {
+      return { type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, takeStash: 'food', label: 'Base Crate (food)' } };
+    }
+    const fItem = findNearestSupply(survivor, ['food'], ['grocery', 'farmhouse', 'mall', 'house']);
+    if (fItem) return { type: 'loot', target: fItem };
+  }
+
+  // 0b. Infected -> take antibiotics or seek them (ONLY after hydration is safe!)
   if (survivor.infected) {
     if ((inv.antibiotics || 0) > 0) return { type: 'eat', target: { item: 'antibiotics' } };
     const ab = findNearestSupply(survivor, ['antibiotics'], ['hospital']);
     if (ab) return { type: 'loot', target: ab };
   }
 
+  // 1. Combat threat
   const watchBonus = inBase ? getWatchtowerVisionBonus() : Math.floor(getWatchtowerVisionBonus() * 0.5);
   const combatRange = getCombatRange(survivor, watchBonus);
   const threat = findNearestZombie(survivor.x, survivor.z, Math.max(combatRange, 8), true);
@@ -635,6 +670,7 @@ function chooseRuleAction(survivor, worldState) {
     }
   }
 
+  // 2. Self-care
   if (survivor.health < 74 && inv.medkit > 0) return { type: 'eat', target: { item: 'medkit' } };
   if (survivor.health < 80 && (inv.bandage || 0) > 0) return { type: 'eat', target: { item: 'bandage' } };
   if (survivor.pendingEquipArmorTier > survivor.armorTier) {
@@ -643,9 +679,10 @@ function chooseRuleAction(survivor, worldState) {
   if (survivor.thirst < 58 && inv.water > 0) return { type: 'drink', target: { item: 'water' } };
   if (survivor.hunger < 58 && inv.food > 0) return { type: 'eat', target: { item: 'food' } };
 
+  // 2b. Grudge-aware medic healing: REFUSES to heal anyone the medic holds a grudge or fear against!
   if (survivor.role === 'medic' && inv.medkit > 0) {
     const patient = findTeammateNeedingHeal(survivor);
-    if (patient) {
+    if (patient && !hasGrudgeAgainst(survivor, patient.name)) {
       const pt = worldToTile(patient.x, patient.z);
       return { type: 'goto', target: { tx: pt.tx, tz: pt.tz, buildingId: homeBase ? homeBase.id : -1, healTargetId: patient.id, label: patient.name } };
     }
@@ -735,6 +772,11 @@ function chooseRuleAction(survivor, worldState) {
   }
 
   if (carryCount < survivor.capacity) {
+    // Everyone keeps at least 1 water & 1 food in mind when scavenging!
+    if (inv.water === 0 && baseStash.water < 3) {
+      const wPick = findNearestSupply(survivor, ['water'], ['grocery', 'farmhouse', 'mall', 'house']);
+      if (wPick) return { type: 'loot', target: wPick };
+    }
     if (survivor.role === 'builder' && nextBp) {
       const missMat = getMissingMaterial(survivor, nextBp.cost);
       if (missMat) {
@@ -747,7 +789,7 @@ function chooseRuleAction(survivor, worldState) {
     let preferBuildings = [];
     if (survivor.role === 'defender') {
       preferBuildings = dayCount >= 3 ? ['army_armoury', 'police', 'gas'] : ['police', 'gas', 'house'];
-      desired = ['pistol', 'vest', 'ammo_pistol', 'shotgun', 'rifle', 'ammo_shotgun', 'ammo_rifle', 'mil_armor', 'grenade', 'tools', 'scrap'];
+      desired = ['pistol', 'vest', 'ammo_pistol', 'shotgun', 'rifle', 'ammo_shotgun', 'ammo_rifle', 'mil_armor', 'grenade', 'water', 'food', 'tools', 'scrap'];
     } else if (survivor.role === 'medic') {
       preferBuildings = ['pharmacy', 'grocery', 'hospital', 'farmhouse'];
       if ((inv.antibiotics || 0) === 0 && dayCount >= 2) desired.push('antibiotics');
@@ -757,12 +799,12 @@ function chooseRuleAction(survivor, worldState) {
       if (desired.length === 0) desired = ['food', 'water', 'medkit', 'antibiotics', 'cloth'];
     } else {
       preferBuildings = ['hardware', 'barn', 'house', 'gas'];
-      desired = ['wood', 'nails', 'scrap', 'concrete', 'tyres', 'axe', 'tools'];
+      desired = ['wood', 'nails', 'scrap', 'concrete', 'tyres', 'water', 'food', 'axe', 'tools'];
     }
 
     let pickItem = findNearestSupply(survivor, desired, preferBuildings);
     if (!pickItem) {
-      pickItem = findNearestSupply(survivor, ['wood', 'scrap', 'nails', 'concrete', 'cloth', 'tyres', 'food', 'water', 'pistol', 'ammo_pistol', 'medkit', 'bat'], preferBuildings);
+      pickItem = findNearestSupply(survivor, ['water', 'food', 'wood', 'scrap', 'nails', 'concrete', 'cloth', 'tyres', 'pistol', 'ammo_pistol', 'medkit', 'bat'], preferBuildings);
     }
     if (pickItem) {
       if (MATERIAL_KEYS.includes(pickItem.type)) {
@@ -776,10 +818,9 @@ function chooseRuleAction(survivor, worldState) {
   return { type: 'goto', target: { tx: dest.tx, tz: dest.tz, buildingId: homeBase.id, label: homeBase.name } };
 }
 
-// Entry point called by survivors.js when idle: checks AI queue first, queues a think, and falls back smoothly so nothing freezes!
 function chooseAction(survivor, worldState) {
-  const cfg = getAISettings();
-  if (cfg.enabled && cfg.apiKey.length >= 8) {
+  const sCfg = getSurvivorAIConfig(survivor.name);
+  if (sCfg.enabled) {
     if (survivor.actionQueue && survivor.actionQueue.length > 0) {
       const nextVerb = survivor.actionQueue.shift();
       const res = executeVerbAction(survivor, nextVerb, worldState, (listener, reason) => interruptSurvivorAI(listener, reason));
@@ -820,7 +861,7 @@ function assignActionPath(s, act) {
   const cur = worldToTile(s.x, s.z);
   let goal = null;
 
-  if (act.type === 'goto' || act.type === 'hide' || act.type === 'secureRoad') {
+  if (act.type === 'goto' || act.type === 'hide' || act.type === 'secureRoad' || act.type === 'approach_verb' || act.type === 'drink_pump') {
     goal = { tx: act.target.tx, tz: act.target.tz };
   } else if (act.type === 'loot') {
     act.target.reservedBy = s.id;

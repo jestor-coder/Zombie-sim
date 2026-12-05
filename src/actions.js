@@ -1,23 +1,19 @@
 import { MAP_SIZE, clamp, pick, tileToWorld, worldToTile } from './config.js';
 import { playSound } from './engine.js';
-import { DISTRICTS, POLICE_ARMOURY_DOOR, buildings, doors } from './world.js';
+import { DISTRICTS, POLICE_ARMOURY_DOOR, buildings, doors, farmWaterPumpTile } from './world.js';
 import { ITEM_META, supplies } from './supplies.js';
-import { ARMOR_TIERS, baseBlueprints, baseCrateTile, baseWorkbench, findPath, getAdjacentWalkableTile, hasResources, homeBase, isWalkable, lockedDoorGrid, structures } from './base.js';
+import { ARMOR_TIERS, baseBlueprints, baseWorkbench, getAdjacentWalkableTile, hasLineOfSight, hasResources, homeBase, isWalkable, structures } from './base.js';
 import { findBestAvailableBed, findNearestSupply, findNearestZombie, hurtSurvivor, survivors } from './survivors.js';
 import { WEAPONS, getBestAvailableWeapon, syncSurvivorWeaponVisual } from './weapons.js';
 import { logEvent } from './ui.js';
 import { reportDirectorEvent } from './cinematics.js';
 import { showSpeechBubble } from './bubbles.js';
-import { addDiaryEntry, markPlaceLooted, recordHeardSpeech, recordMemoryEvent, setSurvivorOpinion } from './memory.js';
+import { addDiaryEntry, markPlaceLooted, recordHeardSpeech, recordMemoryEvent, recordPermanentMemory, recordWitnessedCrime, setSurvivorOpinion } from './memory.js';
 import { emitNoise } from './noise.js';
 import { cureInfectionWithAntibiotics, inspectSurvivorForInfection } from './infection.js';
 
 // === FREE_VERB_ACTIONS ===
-// Supported verbs:
-// move_to, say, shout, pick_up, drop, give, steal, use, eat, drink, heal, equip,
-// craft, build, repair, barricade, attack, shoot, flee, hide, sleep, follow,
-// trade, search, break_in, inspect, set_plan, write_diary, set_opinion, wait
-// Physics checks ONLY (range, ammo, items exist, path possible) — never morals!
+// Physics checks ONLY — never morals! Betrayal, stealing, lying, refusing help, teaming up against someone, and PvP attacks are all allowed.
 
 function findSurvivorByName(name, excludeId = -1) {
   if (!name) return null;
@@ -31,7 +27,6 @@ function findBuildingByQuery(placeStr) {
   if (low === 'base' || low === 'home' || low === 'home base') return homeBase || buildings[0];
   let match = buildings.find((b) => b.name.toLowerCase().includes(low) || b.type.toLowerCase().includes(low));
   if (match) return match;
-  // Match district name -> pick first building in that district
   const d = DISTRICTS.find((dt) => dt.id.includes(low) || dt.name.toLowerCase().includes(low));
   if (d) {
     match = buildings.find((b) => b.district === d.id);
@@ -40,6 +35,7 @@ function findBuildingByQuery(placeStr) {
   return null;
 }
 
+// === PROXIMITY_SPEECH === (say = 10m local area, shout = 28m wide circle + 25m loud noise; matches actual addressee!)
 function deliverSpeech(speaker, text, isShout, targetName, onHeardInterruptFn) {
   const clean = String(text || '').trim().slice(0, 96);
   if (!clean) return;
@@ -47,22 +43,41 @@ function deliverSpeech(speaker, text, isShout, targetName, onHeardInterruptFn) {
   recordMemoryEvent(speaker, `${isShout ? 'Shouted' : 'Said'}: "${clean}"`);
   logEvent(`${speaker.name}${isShout ? ' SHOUTED' : ''}: "${clean}"`);
 
-  const radius = isShout ? 28 : 14;
-  if (isShout) emitNoise(speaker.x, speaker.z, 'shout', 22, `${speaker.name} shouting`, false, speaker.id);
+  const radius = isShout ? 28 : 10.5;
+  if (isShout) emitNoise(speaker.x, speaker.z, 'shout', 25, `${speaker.name} shouting`, false, speaker.id);
+
+  // Detect explicit addressee by args.to OR by name mentioned in the spoken text!
+  const textLow = clean.toLowerCase();
+  const explicitTarget = findSurvivorByName(targetName, speaker.id)
+    || survivors.find((o) => !o.dead && o.id !== speaker.id && textLow.includes(o.name.toLowerCase()))
+    || null;
 
   let listenerObj = null;
+  let closestD = Infinity;
   for (const other of survivors) {
     if (other.dead || other.id === speaker.id) continue;
     const dist = Math.hypot(other.x - speaker.x, other.z - speaker.z);
     if (dist <= radius) {
       recordHeardSpeech(other, speaker.name, clean);
-      if (!listenerObj || (targetName && other.name.toLowerCase().includes(String(targetName).toLowerCase()))) {
+      // Pin accusations/warnings about betrayals or bites into listener's memory so rumors stick!
+      if (/betray|stole|thief|bitten|infected|kill|team up|don't trust|dont trust|exile/.test(textLow)) {
+        recordMemoryEvent(other, `${speaker.name} warned: "${clean}"`);
+      }
+      if (explicitTarget && other.id === explicitTarget.id) {
+        listenerObj = other;
+      } else if (!listenerObj && dist < closestD) {
+        closestD = dist;
         listenerObj = other;
       }
-      if (onHeardInterruptFn) onHeardInterruptFn(other, `${speaker.name} spoke to you`);
+      // Interrupt direct addressee (or anyone hearing a shout) for natural back-and-forth conversation!
+      const shouldReply = isShout || (explicitTarget && other.id === explicitTarget.id) || dist <= 7.5;
+      if (shouldReply && onHeardInterruptFn) {
+        onHeardInterruptFn(other, `${speaker.name} ${isShout ? 'shouted' : 'said to you'}: "${clean.slice(0, 50)}"`);
+      }
     }
   }
-  // Story Director treats a conversation as a two-shot cinematic event!
+
+  // Story Director frames the speaker & actual addressee cleanly in a two-shot!
   if (listenerObj) {
     reportDirectorEvent('conversation', 68, {
       subject: speaker,
@@ -73,13 +88,83 @@ function deliverSpeech(speaker, text, isShout, targetName, onHeardInterruptFn) {
   }
 }
 
-// Executes an instantaneous verb immediately OR returns a physical sim action object for assignActionPath()!
+// Executes close-range targeted verbs once survivor is standing next to the target!
+function runCloseRangeVerbNow(s, verb, target, args, worldState, onHeardInterruptFn) {
+  if (!target || target.dead) return { status: 'invalid', reason: 'Target survivor is no longer alive' };
+  const dayNum = worldState.dayCount || 1;
+
+  if (verb === 'inspect') {
+    const result = inspectSurvivorForInfection(s, target);
+    recordMemoryEvent(s, result);
+    if (result.includes('INFECTED')) {
+      recordPermanentMemory(s, `Inspected ${target.name} and CONFIRMED they are INFECTED!`, dayNum);
+      setSurvivorOpinion(s, target.name, { text: 'Confirmed infected!', mood: 'fear' });
+    }
+    if (onHeardInterruptFn) onHeardInterruptFn(target, `${s.name} checked you for bite marks!`);
+    reportDirectorEvent('conversation', 74, { subject: s, other: target, captionTitle: `${s.name} INSPECTS ${target.name}`, captionSub: result.slice(0, 64) });
+    return { status: 'done' };
+  }
+
+  if (verb === 'give' || verb === 'trade') {
+    const item = String(args.item || args.offer || '').toLowerCase();
+    if (!item || !(s.inventory[item] > 0)) return { status: 'invalid', reason: `You do not have ${item}` };
+    s.inventory[item]--;
+    target.inventory[item] = (target.inventory[item] || 0) + 1;
+    recordPermanentMemory(s, `Shared ${item} with ${target.name}.`, dayNum);
+    recordPermanentMemory(target, `${s.name} gave me ${item} when I needed it!`, dayNum);
+    setSurvivorOpinion(target, s.name, { text: `Shared ${item} with me`, mood: 'trust' });
+    logEvent(`${s.name} gave ${ITEM_META[item]?.label || item} to ${target.name}.`, 'loot');
+    playSound('loot');
+    return { status: 'done' };
+  }
+
+  if (verb === 'steal') {
+    const item = String(args.item || '').toLowerCase();
+    let stolenKey = item;
+    if (!stolenKey || !(target.inventory[stolenKey] > 0)) {
+      stolenKey = Object.keys(target.inventory).find((k) => target.inventory[k] > 0) || '';
+    }
+    if (!stolenKey) return { status: 'invalid', reason: `${target.name} has nothing to steal` };
+    target.inventory[stolenKey]--;
+    s.inventory[stolenKey] = (s.inventory[stolenKey] || 0) + 1;
+    recordPermanentMemory(s, `Stole ${stolenKey} from ${target.name}.`, dayNum);
+    if (!target.sleepingBed) {
+      recordPermanentMemory(target, `BETRAYAL: ${s.name} STOLE my ${stolenKey}!`, dayNum);
+      setSurvivorOpinion(target, s.name, { text: `Betrayed me & stole my ${stolenKey}!`, mood: 'grudge' });
+      if (onHeardInterruptFn) onHeardInterruptFn(target, `${s.name} just STOLE your ${stolenKey}!`);
+    }
+    recordWitnessedCrime(s, target, `stole ${stolenKey} from`, survivors, dayNum, hasLineOfSight);
+    logEvent(`BETRAYAL: ${s.name} STOLE ${ITEM_META[stolenKey]?.label || stolenKey} from ${target.name}!`, 'warn');
+    reportDirectorEvent('dispute', 92, { subject: s, other: target, captionTitle: 'BETRAYAL · THEFT!', captionSub: `${s.name} stole ${stolenKey} from ${target.name}!` });
+    return { status: 'done' };
+  }
+
+  if (verb === 'attack' || verb === 'shoot') {
+    const dist = Math.hypot(target.x - s.x, target.z - s.z);
+    const bestW = getBestAvailableWeapon(s, dist);
+    const wDef = WEAPONS[bestW] || WEAPONS.fists;
+    if (wDef.kind === 'melee' && dist > 3.0) return { status: 'invalid', reason: `Too far for melee attack on ${target.name}` };
+    hurtSurvivor(target, wDef.kind === 'gun' ? 28 : 18, `an attack by ${s.name}`);
+    recordPermanentMemory(s, `Attacked ${target.name} with ${wDef.name}!`, dayNum);
+    recordPermanentMemory(target, `BETRAYAL: ${s.name} ATTACKED ME with ${wDef.name}!`, dayNum);
+    setSurvivorOpinion(target, s.name, { text: 'Tried to kill me!', mood: 'grudge' });
+    recordWitnessedCrime(s, target, `attacked`, survivors, dayNum, hasLineOfSight);
+    emitNoise(s.x, s.z, wDef.kind === 'gun' ? wDef.id : 'melee', wDef.noise, `${s.name} attacking ${target.name}`, false, s.id);
+    logEvent(`CONFLICT: ${s.name} attacked ${target.name} with ${wDef.name}!`, 'warn');
+    reportDirectorEvent('dispute', 96, { subject: s, other: target, captionTitle: 'BETRAYAL!', captionSub: `${s.name} attacked ${target.name}!` });
+    if (onHeardInterruptFn) onHeardInterruptFn(target, `${s.name} attacked you!`);
+    return { status: 'done' };
+  }
+  return { status: 'invalid', reason: `Unsupported close-range verb ${verb}` };
+}
+
+// Executes an instantaneous verb OR returns a physical sim action for assignActionPath()!
 function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
   if (!verbObj || typeof verbObj.verb !== 'string') return { status: 'invalid', reason: 'Missing verb' };
   const verb = verbObj.verb.trim().toLowerCase();
   const args = verbObj.args || {};
 
-  // --- Instant mental / social verbs (complete immediately, no travel needed) ---
+  // --- Instant mental / social verbs ---
   if (verb === 'say' || verb === 'shout') {
     const text = args.text || args.message || args.msg;
     if (!text) return { status: 'invalid', reason: `${verb} needs text` };
@@ -109,7 +194,48 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     return { status: 'done' };
   }
 
-  // --- Instant inventory / self-action verbs (physics checked) ---
+  // --- Targeted survivor verbs (walk right up to execute the AI's OWN chosen verb — inspect, steal, give, trade, or attack!) ---
+  if (verb === 'inspect' || verb === 'give' || verb === 'trade' || verb === 'steal') {
+    const targetName = args.survivor || args.target || args.to || args.with || args.from;
+    const target = findSurvivorByName(targetName, s.id);
+    if (!target) return { status: 'invalid', reason: `Survivor "${targetName || ''}" not found` };
+    const dist = Math.hypot(target.x - s.x, target.z - s.z);
+    if (dist <= 3.4) {
+      return runCloseRangeVerbNow(s, verb, target, args, worldState, onHeardInterruptFn);
+    }
+    const ot = worldToTile(target.x, target.z);
+    const adj = getAdjacentWalkableTile(ot.tx, ot.tz, worldToTile(s.x, s.z).tx, worldToTile(s.x, s.z).tz, false) || ot;
+    return {
+      status: 'action',
+      action: { type: 'approach_verb', target: { tx: adj.tx, tz: adj.tz, verb, targetId: target.id, args, buildingId: -1 } }
+    };
+  }
+
+  // --- Combat & PvP ---
+  if (verb === 'attack' || verb === 'shoot') {
+    const targetName = String(args.target || 'zombie').toLowerCase();
+    const otherSurv = findSurvivorByName(targetName, s.id);
+    if (otherSurv) {
+      const dist = Math.hypot(otherSurv.x - s.x, otherSurv.z - s.z);
+      const bestW = getBestAvailableWeapon(s, dist);
+      const wDef = WEAPONS[bestW] || WEAPONS.fists;
+      const inRange = wDef.kind === 'gun' ? dist <= 14 : dist <= 2.8;
+      if (inRange) {
+        return runCloseRangeVerbNow(s, verb, otherSurv, args, worldState, onHeardInterruptFn);
+      }
+      // Walk into range to carry out the betrayal/attack!
+      const ot = worldToTile(otherSurv.x, otherSurv.z);
+      const adj = getAdjacentWalkableTile(ot.tx, ot.tz, worldToTile(s.x, s.z).tx, worldToTile(s.x, s.z).tz, false) || ot;
+      return {
+        status: 'action',
+        action: { type: 'approach_verb', target: { tx: adj.tx, tz: adj.tz, verb, targetId: otherSurv.id, args, buildingId: -1 } }
+      };
+    }
+    const nz = findNearestZombie(s.x, s.z, 24, true);
+    if (!nz) return { status: 'invalid', reason: 'No zombie in line of sight' };
+    return { status: 'action', action: { type: 'shoot', target: nz.zombie } };
+  }
+
   if (verb === 'drop') {
     const item = String(args.item || '').toLowerCase();
     if (!item || !(s.inventory[item] > 0)) return { status: 'invalid', reason: `You do not have ${item} to drop` };
@@ -117,58 +243,11 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     recordMemoryEvent(s, `Dropped ${item}`);
     return { status: 'done' };
   }
-  if (verb === 'give' || verb === 'trade') {
-    const item = String(args.item || args.offer || '').toLowerCase();
-    const target = findSurvivorByName(args.to || args.with || args.survivor, s.id);
-    if (!target) return { status: 'invalid', reason: 'Target survivor not found' };
-    if (Math.hypot(target.x - s.x, target.z - s.z) > 4.5) return { status: 'invalid', reason: `${target.name} is too far away (>4.5m)` };
-    if (!item || !(s.inventory[item] > 0)) return { status: 'invalid', reason: `You do not have ${item}` };
-    s.inventory[item]--;
-    target.inventory[item] = (target.inventory[item] || 0) + 1;
-    recordMemoryEvent(s, `Gave ${item} to ${target.name}`);
-    recordMemoryEvent(target, `${s.name} gave you ${item}`);
-    logEvent(`${s.name} gave ${ITEM_META[item]?.label || item} to ${target.name}.`, 'loot');
-    playSound('loot');
-    return { status: 'done' };
-  }
-  if (verb === 'steal') {
-    // Allowed! Physics only: must be close and target must hold item.
-    const item = String(args.item || '').toLowerCase();
-    const victim = findSurvivorByName(args.from || args.target || args.survivor, s.id);
-    if (!victim) return { status: 'invalid', reason: 'Target survivor not found' };
-    if (Math.hypot(victim.x - s.x, victim.z - s.z) > 3.2) return { status: 'invalid', reason: `${victim.name} is too far away to steal from` };
-    let stolenKey = item;
-    if (!stolenKey || !(victim.inventory[stolenKey] > 0)) {
-      stolenKey = Object.keys(victim.inventory).find((k) => victim.inventory[k] > 0) || '';
-    }
-    if (!stolenKey) return { status: 'invalid', reason: `${victim.name} has nothing to steal` };
-    victim.inventory[stolenKey]--;
-    s.inventory[stolenKey] = (s.inventory[stolenKey] || 0) + 1;
-    recordMemoryEvent(s, `Stole ${stolenKey} from ${victim.name}`);
-    if (!victim.sleepingBed) {
-      recordMemoryEvent(victim, `${s.name} STOLE my ${stolenKey}!`);
-      setSurvivorOpinion(victim, s.name, { text: `Stole my ${stolenKey}!`, mood: 'grudge' });
-      if (onHeardInterruptFn) onHeardInterruptFn(victim, `${s.name} stole your ${stolenKey}!`);
-    }
-    logEvent(`${s.name} STOLE ${ITEM_META[stolenKey]?.label || stolenKey} from ${victim.name}!`, 'warn');
-    reportDirectorEvent('dispute', 90, { subject: s, other: victim, captionTitle: 'THEFT!', captionSub: `${s.name} stole ${stolenKey} from ${victim.name}!` });
-    return { status: 'done' };
-  }
-  if (verb === 'inspect') {
-    const target = findSurvivorByName(args.survivor || args.target, s.id);
-    if (!target) return { status: 'invalid', reason: 'Target survivor not found to inspect' };
-    const result = inspectSurvivorForInfection(s, target);
-    recordMemoryEvent(s, result);
-    if (result.includes('INFECTED')) {
-      setSurvivorOpinion(s, target.name, { text: 'Bitten & infected!', mood: 'fear' });
-    }
-    return { status: 'done' };
-  }
   if (verb === 'use') {
     const item = String(args.item || '').toLowerCase();
     if (item === 'antibiotics') {
       if (cureInfectionWithAntibiotics(s)) {
-        recordMemoryEvent(s, 'Took antibiotics and cured infection!');
+        recordPermanentMemory(s, 'Took antibiotics and cured my infection!', worldState.dayCount);
         return { status: 'done' };
       }
       return { status: 'invalid', reason: 'No antibiotics in bag' };
@@ -183,11 +262,14 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
   }
   if (verb === 'eat') {
     if (s.inventory.food > 0) return { status: 'action', action: { type: 'eat', target: { item: 'food' } } };
-    return { status: 'invalid', reason: 'No food in bag' };
+    return { status: 'invalid', reason: 'No food in bag — go to Grocery Store or Farm' };
   }
   if (verb === 'drink') {
     if (s.inventory.water > 0) return { status: 'action', action: { type: 'drink', target: { item: 'water' } } };
-    return { status: 'invalid', reason: 'No water in bag' };
+    // If out of water, automatically route to the Farm Water Pump!
+    const pAdj = getAdjacentWalkableTile(farmWaterPumpTile.tx, farmWaterPumpTile.tz, worldToTile(s.x, s.z).tx, worldToTile(s.x, s.z).tz, false);
+    if (pAdj) return { status: 'action', action: { type: 'drink_pump', target: { tx: pAdj.tx, tz: pAdj.tz, buildingId: -1 } } };
+    return { status: 'invalid', reason: 'No water in bag — go to Grocery Store or Edgewater Farm Water Pump' };
   }
   if (verb === 'heal') {
     const who = String(args.target || args.who || 'self').toLowerCase();
@@ -220,34 +302,13 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     return { status: 'invalid', reason: `Cannot equip ${item} (not owned)` };
   }
 
-  // --- Combat & PvP (physics only — attacking other survivors IS allowed!) ---
-  if (verb === 'attack' || verb === 'shoot') {
-    const targetName = String(args.target || 'zombie').toLowerCase();
-    const otherSurv = findSurvivorByName(targetName, s.id);
-    if (otherSurv) {
-      const dist = Math.hypot(otherSurv.x - s.x, otherSurv.z - s.z);
-      if (dist > 14) return { status: 'invalid', reason: `${otherSurv.name} is too far to attack` };
-      const bestW = getBestAvailableWeapon(s, dist);
-      const wDef = WEAPONS[bestW] || WEAPONS.fists;
-      if (wDef.kind === 'melee' && dist > 2.4) return { status: 'invalid', reason: `Too far for melee attack on ${otherSurv.name}` };
-      hurtSurvivor(otherSurv, wDef.kind === 'gun' ? 28 : 16, `an attack by ${s.name}`);
-      recordMemoryEvent(s, `Attacked ${otherSurv.name} with ${wDef.name}!`);
-      recordMemoryEvent(otherSurv, `${s.name} ATTACKED ME with ${wDef.name}!`);
-      setSurvivorOpinion(otherSurv, s.name, { text: 'Tried to kill me!', mood: 'grudge' });
-      emitNoise(s.x, s.z, wDef.kind === 'gun' ? wDef.id : 'melee', wDef.noise, `${s.name} attacking ${otherSurv.name}`, false, s.id);
-      logEvent(`CONFLICT: ${s.name} attacked ${otherSurv.name} with ${wDef.name}!`, 'warn');
-      reportDirectorEvent('dispute', 96, { subject: s, other: otherSurv, captionTitle: 'BETRAYAL!', captionSub: `${s.name} attacked ${otherSurv.name}!` });
-      if (onHeardInterruptFn) onHeardInterruptFn(otherSurv, `${s.name} attacked you!`);
-      return { status: 'done' };
-    }
-    const nz = findNearestZombie(s.x, s.z, 24, true);
-    if (!nz) return { status: 'invalid', reason: 'No zombie in line of sight' };
-    return { status: 'action', action: { type: 'shoot', target: nz.zombie } };
-  }
-
   // --- Movement & world-interaction verbs ---
   if (verb === 'move_to' || verb === 'search') {
     const place = args.place || args.building || args.to || args.survivor;
+    if (typeof place === 'string' && place.toLowerCase().includes('pump')) {
+      const pAdj = getAdjacentWalkableTile(farmWaterPumpTile.tx, farmWaterPumpTile.tz, worldToTile(s.x, s.z).tx, worldToTile(s.x, s.z).tz, false);
+      if (pAdj) return { status: 'action', action: { type: 'drink_pump', target: { tx: pAdj.tx, tz: pAdj.tz, buildingId: -1 } } };
+    }
     if (typeof args.x === 'number' && typeof args.z === 'number') {
       const tx = clamp(Math.round(args.x), 2, MAP_SIZE - 3);
       const tz = clamp(Math.round(args.z), 2, MAP_SIZE - 3);
@@ -265,7 +326,6 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     if (verb === 'search') {
       const itemInB = supplies.find((it) => !it.taken && it.buildingId === b.id && (it.reservedBy === -1 || it.reservedBy === s.id));
       if (itemInB) return { status: 'action', action: { type: 'loot', target: itemInB } };
-      // No un-taken supplies left -> mark building looted so AI stops repeating searches!
       markPlaceLooted(s, b.name, worldState.dayCount);
       return { status: 'invalid', reason: `${b.name} has nothing left (marked looted day ${worldState.dayCount})` };
     }
@@ -341,4 +401,4 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
   return { status: 'invalid', reason: `Unknown verb "${verb}"` };
 }
 
-export { deliverSpeech, executeVerbAction };
+export { deliverSpeech, executeVerbAction, runCloseRangeVerbNow };

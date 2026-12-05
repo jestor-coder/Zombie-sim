@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 
 // === SPEECH_BUBBLES ===
-// Shows "say"/"shout" text above survivor heads for 4-6s, max ~90 chars, crisp in Story Mode!
+// Shows "say"/"shout" text above survivor heads for 4-6s, crisp and compact in Story Mode!
 const activeBubbles = new Map(); // survivorId -> { sprite, canvas, ctx, tex, life, maxLife }
 
 function wrapBubbleText(ctx, text, maxWidth) {
@@ -36,8 +36,8 @@ function ensureBubbleSprite(survivor) {
     transparent: true,
     depthTest: false
   }));
-  sprite.scale.set(3.4, 1.18, 1);
-  sprite.position.set(0, 2.75, 0);
+  sprite.scale.set(2.45, 0.85, 1);
+  sprite.position.set(0, 2.38, 0);
   sprite.visible = false;
   survivor.rig.root.add(sprite);
   b = { sprite, canvas, ctx, tex, life: 0, maxLife: 5 };
@@ -60,8 +60,7 @@ function showSpeechBubble(survivor, rawText, isShout = false) {
   const boxH = Math.max(66, lines.length * lineH + 34);
   const boxY = Math.max(8, 146 - boxH);
 
-  // Rounded dark cinematic bubble
-  ctx.fillStyle = isShout ? 'rgba(62, 16, 24, 0.92)' : 'rgba(12, 18, 32, 0.90)';
+  ctx.fillStyle = isShout ? 'rgba(68, 16, 24, 0.92)' : 'rgba(12, 18, 32, 0.88)';
   ctx.beginPath();
   ctx.roundRect(14, boxY, canvas.width - 28, boxH, 22);
   ctx.fill();
@@ -69,16 +68,14 @@ function showSpeechBubble(survivor, rawText, isShout = false) {
   ctx.lineWidth = 4;
   ctx.stroke();
 
-  // Speech pointer triangle
-  ctx.fillStyle = isShout ? 'rgba(62, 16, 24, 0.92)' : 'rgba(12, 18, 32, 0.90)';
+  ctx.fillStyle = isShout ? 'rgba(68, 16, 24, 0.92)' : 'rgba(12, 18, 32, 0.88)';
   ctx.beginPath();
-  ctx.moveTo(238, boxY + boxH - 1);
-  ctx.lineTo(274, boxY + boxH - 1);
-  ctx.lineTo(256, boxY + boxH + 20);
+  ctx.moveTo(240, boxY + boxH - 1);
+  ctx.lineTo(272, boxY + boxH - 1);
+  ctx.lineTo(256, boxY + boxH + 18);
   ctx.closePath();
   ctx.fill();
 
-  // Text lines
   ctx.fillStyle = isShout ? '#ffe3e3' : '#f7faff';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
@@ -88,7 +85,7 @@ function showSpeechBubble(survivor, rawText, isShout = false) {
   });
 
   tex.needsUpdate = true;
-  b.maxLife = isShout ? 6.0 : 5.0;
+  b.maxLife = isShout ? 5.8 : 4.8;
   b.life = b.maxLife;
   b.sprite.visible = true;
   b.sprite.material.opacity = 1.0;

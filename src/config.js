@@ -1,13 +1,64 @@
 // Set USE_BLOB_SURVIVORS = false & add high-res .glb files to models/ to swap jelly blobs for 3D characters!
 const USE_BLOB_SURVIVORS = true;
 
-// === AI_RATE_LIMITER_CONFIG ===
+// === MULTI_AI_PROVIDERS === (Zero keys stored here — all keys live strictly in phone localStorage!)
+const AI_PROVIDERS = {
+  gemini: {
+    id: 'gemini',
+    label: 'Google Gemini (Free tier)',
+    short: 'GEM',
+    defaultModel: 'gemini-flash-lite-latest',
+    fallbackModels: ['gemini-flash-lite-latest', 'gemini-3.5-flash-lite', 'gemini-flash-latest']
+  },
+  groq: {
+    id: 'groq',
+    label: 'Groq (Free & Fast 70B)',
+    short: 'GRQ',
+    defaultModel: 'openai/gpt-oss-120b',
+    endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+    fallbackModels: ['openai/gpt-oss-120b', 'openai/gpt-oss-20b']
+  },
+  openrouter: {
+    id: 'openrouter',
+    label: 'OpenRouter (Claude/Grok/DeepSeek/Free)',
+    short: 'OR',
+    defaultModel: 'meta-llama/llama-3.3-70b-instruct:free',
+    endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+    fallbackModels: ['meta-llama/llama-3.3-70b-instruct:free', 'google/gemini-2.5-flash']
+  },
+  openai: {
+    id: 'openai',
+    label: 'OpenAI (GPT)',
+    short: 'GPT',
+    defaultModel: 'gpt-4o-mini',
+    endpoint: 'https://api.openai.com/v1/chat/completions',
+    fallbackModels: ['gpt-4o-mini']
+  },
+  xai: {
+    id: 'xai',
+    label: 'xAI (Grok)',
+    short: 'GRK',
+    defaultModel: 'grok-3-mini',
+    endpoint: 'https://api.x.ai/v1/chat/completions',
+    fallbackModels: ['grok-3-mini']
+  },
+  deepseek: {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    short: 'DSK',
+    defaultModel: 'deepseek-chat',
+    endpoint: 'https://api.deepseek.com/v1/chat/completions',
+    fallbackModels: ['deepseek-chat']
+  }
+};
+
+// === AI_RATE_LIMITER_CONFIG === (Applied per provider so mixing Gemini + Groq + OpenRouter multiplies speed!)
 const AI_MAX_CALLS_PER_MIN = 8;
 const AI_MIN_GAP_MS = 6000;
 const AI_DEFAULT_COOLDOWN_SEC = 20;
 const AI_INTERRUPT_COOLDOWN_MS = 10000;
 
-// Per-survivor AI model map (keys are NEVER stored here — always read from localStorage!)
+// Default per-survivor model hints (overridden anytime in the 🔑 AI modal!)
 const SURVIVOR_AI_MODELS = {
   Rex:  'gemini-flash-lite-latest',
   Maya: 'gemini-flash-lite-latest',
@@ -15,19 +66,16 @@ const SURVIVOR_AI_MODELS = {
 };
 const FALLBACK_AI_MODELS = ['gemini-flash-lite-latest', 'gemini-3.5-flash-lite', 'gemini-flash-latest'];
 
-// === MODELS_CLEANUP === (Removed missing weapon_rifle & building_* entries to eliminate console 404s)
+// === MODELS_CLEANUP ===
 const MODELS = {
-  // Optional high-res survivor models (used when USE_BLOB_SURVIVORS = false)
   survivor1:    '',
   survivor2:    '',
   survivor3:    '',
-  // Quaternius "Zombie Apocalypse Kit" (glTF/GLB — zombies only; survivors are procedural jelly blobs)
   zombie1:      'models/zombie_shambler.glb',
   zombie2:      'models/zombie_crawler.glb',
   zombie3:      'models/zombie_brute.glb',
   zombie4:      'models/zombie_fast.glb',
 
-  // KayKit "City Builder Bits" (glTF/GLB)
   car1:         'models/car_sedan.glb',
   car2:         'models/car_hatchback.glb',
   car3:         'models/car_taxi.glb',
@@ -39,7 +87,6 @@ const MODELS = {
   streetlamp:   'models/prop_streetlamp.glb',
   watertank:    'models/prop_watertank.glb',
 
-  // Kenney "City Kit" trees & fences (glTF/GLB)
   tree1:        'models/tree_round.glb',
   tree2:        'models/tree_pine.glb',
   fence:        'models/prop_fence.glb'
@@ -51,7 +98,6 @@ const SEED = Math.max(1, parseInt(params.get('seed') || '1', 10) || 1);
 const HIGH_QUALITY = (params.get('q') || '').toLowerCase() === 'high';
 const OUTLINES_ON = (params.get('outlines') || '1') !== '0';
 const DEBUG_MODE = (params.get('debug') || '') === '1';
-// === FIX_11_START_HOUR_PARAM ===
 const _hourParam = params.has('hour') ? parseFloat(params.get('hour')) : NaN;
 const START_HOUR = Number.isFinite(_hourParam) ? Math.max(0, Math.min(23.99, _hourParam)) : 8;
 const _dayParam = params.has('day') ? parseInt(params.get('day'), 10) : NaN;
@@ -60,7 +106,6 @@ const START_DAY = Number.isFinite(_dayParam) && _dayParam >= 1 ? Math.min(365, _
 const MAP_SIZE = 160;
 const HALF_MAP = MAP_SIZE / 2;
 const FIXED_DT = 1 / 30;
-// 1 game day = 240 real seconds (4 minutes) -> 360 game seconds per real second
 const GAME_SECONDS_PER_REAL_SEC = 360;
 const MAX_ZOMBIES = HIGH_QUALITY ? 74 : 56;
 
@@ -91,7 +136,7 @@ function worldToTile(x, z) {
 
 export {
   AI_DEFAULT_COOLDOWN_SEC, AI_INTERRUPT_COOLDOWN_MS, AI_MAX_CALLS_PER_MIN, AI_MIN_GAP_MS,
-  DEBUG_MODE, FALLBACK_AI_MODELS, FIXED_DT, GAME_SECONDS_PER_REAL_SEC,
+  AI_PROVIDERS, DEBUG_MODE, FALLBACK_AI_MODELS, FIXED_DT, GAME_SECONDS_PER_REAL_SEC,
   HALF_MAP, HIGH_QUALITY, MAP_SIZE, MAX_ZOMBIES, MODELS, OUTLINES_ON,
   SEED, START_DAY, START_HOUR, SURVIVOR_AI_MODELS, USE_BLOB_SURVIVORS,
   clamp, pick, randInt, rng, tileToWorld, worldToTile

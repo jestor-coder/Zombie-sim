@@ -1,4 +1,4 @@
-import { AI_DEFAULT_COOLDOWN_SEC } from './config.js';
+import { AI_DEFAULT_COOLDOWN_SEC, AI_PROVIDERS } from './config.js';
 import { ensureAudio, playSound, toggleMuted } from './engine.js';
 import { dayCount, timeOfDaySec } from './environment.js';
 
@@ -16,6 +16,40 @@ muteBtnEl.addEventListener('click', () => {
   if (!muted) playSound('loot');
 });
 
+// === FULLSCREEN_TOGGLE === (Enters & exits true browser fullscreen on phone & desktop!)
+const fsBtnEl = document.getElementById('fs-btn');
+const storyFsBtnEl = document.getElementById('story-fs-btn');
+
+function isFullscreenActive() {
+  return Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+}
+
+function syncFullscreenButtons() {
+  const active = isFullscreenActive();
+  if (fsBtnEl) fsBtnEl.textContent = active ? '✕ FS' : '⛶';
+  if (storyFsBtnEl) storyFsBtnEl.textContent = active ? '✕ FS' : '⛶';
+}
+
+function toggleFullscreen() {
+  ensureAudio();
+  try {
+    if (!isFullscreenActive()) {
+      const el = document.documentElement;
+      const req = el.requestFullscreen || el.webkitRequestFullscreen;
+      if (req) Promise.resolve(req.call(el)).catch(() => {});
+    } else {
+      const ex = document.exitFullscreen || document.webkitExitFullscreen;
+      if (ex) Promise.resolve(ex.call(document)).catch(() => {});
+    }
+  } catch { /* ignore unsupported fullscreen errors */ }
+  setTimeout(syncFullscreenButtons, 120);
+}
+
+if (fsBtnEl) fsBtnEl.addEventListener('click', toggleFullscreen);
+if (storyFsBtnEl) storyFsBtnEl.addEventListener('click', toggleFullscreen);
+document.addEventListener('fullscreenchange', syncFullscreenButtons);
+document.addEventListener('webkitfullscreenchange', syncFullscreenButtons);
+
 // === FIX_5_EVENT_LOG_FORMAT === ("D1 08:04  message", clean spacing, max 4 lines newest on top)
 function formatTimestamp() {
   const h = String(Math.floor(timeOfDaySec / 3600)).padStart(2, '0');
@@ -28,7 +62,7 @@ const recentLogTimes = new Map();
 function logEvent(msg, styleClass = '') {
   const nowSec = dayCount * 86400 + timeOfDaySec;
   const lastSec = recentLogTimes.get(msg);
-  if (lastSec !== undefined && nowSec - lastSec < 1800) return; // dedupe within 30 game-minutes
+  if (lastSec !== undefined && nowSec - lastSec < 1800) return;
   recentLogTimes.set(msg, nowSec);
   if (recentLogTimes.size > 80) recentLogTimes.clear();
 
@@ -41,31 +75,71 @@ function logEvent(msg, styleClass = '') {
   }
 }
 
-// === LOCAL_AI_KEY_UI === (Safe device-only localStorage key manager — never stored in code or GitHub)
+// === MULTI_AI_LOCAL_KEY_UI === (Stores multiple provider keys & per-survivor AI brains strictly in localStorage!)
 const AI_STORAGE_KEY = 'zombieSim_aiSettings_v1';
-const PROVIDER_DEFAULT_MODELS = {
-  gemini: 'gemini-flash-lite-latest',
-  openai: 'gpt-4o-mini',
-  openrouter: 'google/gemini-2.5-flash'
-};
+const SURVIVOR_SLOTS = ['Rex', 'Maya', 'Cole', 'Strangers'];
+
+function makeDefaultAISettings() {
+  return {
+    enabled: false,
+    provider: 'gemini',
+    model: AI_PROVIDERS.gemini.defaultModel,
+    apiKey: '',
+    providerKeys: {
+      gemini: '',
+      groq: '',
+      openrouter: '',
+      openai: '',
+      xai: '',
+      deepseek: ''
+    },
+    survivorAI: {
+      Rex:       { provider: 'default', model: '' },
+      Maya:      { provider: 'default', model: '' },
+      Cole:      { provider: 'default', model: '' },
+      Strangers: { provider: 'default', model: '' }
+    },
+    cooldownSec: AI_DEFAULT_COOLDOWN_SEC
+  };
+}
 
 function loadAISettings() {
-  const fallback = { enabled: false, provider: 'gemini', model: 'gemini-flash-lite-latest', apiKey: '', cooldownSec: AI_DEFAULT_COOLDOWN_SEC };
+  const def = makeDefaultAISettings();
   try {
     const raw = window.localStorage.getItem(AI_STORAGE_KEY);
-    if (!raw) return fallback;
+    if (!raw) return def;
     const parsed = JSON.parse(raw);
-    const provider = PROVIDER_DEFAULT_MODELS[parsed.provider] ? parsed.provider : 'gemini';
+    const provider = AI_PROVIDERS[parsed.provider] ? parsed.provider : 'gemini';
+    const keys = { ...def.providerKeys, ...(parsed.providerKeys || {}) };
+    // Auto-migrate legacy single apiKey into providerKeys[provider] so existing saved keys keep working!
+    if (typeof parsed.apiKey === 'string' && parsed.apiKey.trim().length >= 8 && !keys[provider]) {
+      keys[provider] = parsed.apiKey.trim();
+    }
+    for (const k of Object.keys(keys)) {
+      keys[k] = typeof keys[k] === 'string' ? keys[k].trim() : '';
+    }
+    const survAI = { ...def.survivorAI };
+    if (parsed.survivorAI && typeof parsed.survivorAI === 'object') {
+      for (const slot of SURVIVOR_SLOTS) {
+        const entry = parsed.survivorAI[slot];
+        if (entry && typeof entry === 'object') {
+          const p = entry.provider === 'default' || AI_PROVIDERS[entry.provider] ? entry.provider : 'default';
+          survAI[slot] = { provider: p, model: typeof entry.model === 'string' ? entry.model.trim() : '' };
+        }
+      }
+    }
     const cooldownSec = Math.max(6, Math.min(120, Number(parsed.cooldownSec) || AI_DEFAULT_COOLDOWN_SEC));
     return {
       enabled: Boolean(parsed.enabled),
       provider,
-      model: typeof parsed.model === 'string' && parsed.model.trim() ? parsed.model.trim() : PROVIDER_DEFAULT_MODELS[provider],
-      apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey.trim() : '',
+      model: typeof parsed.model === 'string' && parsed.model.trim() ? parsed.model.trim() : AI_PROVIDERS[provider].defaultModel,
+      apiKey: keys[provider] || '',
+      providerKeys: keys,
+      survivorAI: survAI,
       cooldownSec
     };
   } catch {
-    return fallback;
+    return def;
   }
 }
 
@@ -75,30 +149,80 @@ function getAISettings() {
   return cachedAISettings;
 }
 
+function hasAnySavedAIKey(cfg = cachedAISettings) {
+  return Object.values(cfg.providerKeys || {}).some((k) => typeof k === 'string' && k.length >= 8);
+}
+
+// Resolves the exact { provider, model, apiKey, shortLabel } for ANY survivor (falls back to default provider with a key!)
+function getSurvivorAIConfig(survivorName) {
+  const cfg = cachedAISettings;
+  const slotKey = SURVIVOR_SLOTS.includes(survivorName) ? survivorName : 'Strangers';
+  const assign = (cfg.survivorAI && cfg.survivorAI[slotKey]) || { provider: 'default', model: '' };
+
+  let prov = assign.provider && assign.provider !== 'default' && AI_PROVIDERS[assign.provider]
+    ? assign.provider
+    : cfg.provider;
+  let apiKey = (cfg.providerKeys && cfg.providerKeys[prov]) || '';
+
+  // If assigned provider has no key, fall back to default provider or first provider that has a saved key
+  if (apiKey.length < 8) {
+    if (cfg.providerKeys && cfg.providerKeys[cfg.provider]?.length >= 8) {
+      prov = cfg.provider;
+      apiKey = cfg.providerKeys[prov];
+    } else {
+      const anyProv = Object.keys(AI_PROVIDERS).find((p) => (cfg.providerKeys?.[p] || '').length >= 8);
+      if (anyProv) {
+        prov = anyProv;
+        apiKey = cfg.providerKeys[anyProv];
+      }
+    }
+  }
+
+  const pMeta = AI_PROVIDERS[prov] || AI_PROVIDERS.gemini;
+  const model = (assign.provider === prov && assign.model)
+    ? assign.model
+    : (prov === cfg.provider && cfg.model ? cfg.model : pMeta.defaultModel);
+
+  return {
+    enabled: Boolean(cfg.enabled && apiKey.length >= 8),
+    provider: prov,
+    model,
+    apiKey,
+    shortLabel: pMeta.short || prov.toUpperCase().slice(0, 3),
+    cooldownSec: cfg.cooldownSec || AI_DEFAULT_COOLDOWN_SEC
+  };
+}
+
 function saveAISettings(next) {
-  const provider = PROVIDER_DEFAULT_MODELS[next.provider] ? next.provider : 'gemini';
+  const def = makeDefaultAISettings();
+  const provider = AI_PROVIDERS[next.provider] ? next.provider : 'gemini';
+  const keys = { ...def.providerKeys, ...(next.providerKeys || {}) };
+  for (const k of Object.keys(keys)) {
+    keys[k] = typeof keys[k] === 'string' ? keys[k].trim() : '';
+  }
+  const survAI = { ...def.survivorAI, ...(next.survivorAI || {}) };
+  const anyKey = Object.values(keys).some((v) => v.length >= 8);
+
   cachedAISettings = {
-    enabled: Boolean(next.enabled),
+    enabled: anyKey ? Boolean(next.enabled) : false,
     provider,
-    model: (next.model || '').trim() || PROVIDER_DEFAULT_MODELS[provider],
-    apiKey: (next.apiKey || '').trim(),
+    model: (next.model || '').trim() || AI_PROVIDERS[provider].defaultModel,
+    apiKey: keys[provider] || '',
+    providerKeys: keys,
+    survivorAI: survAI,
     cooldownSec: Math.max(6, Math.min(120, Number(next.cooldownSec) || AI_DEFAULT_COOLDOWN_SEC))
   };
   try {
     window.localStorage.setItem(AI_STORAGE_KEY, JSON.stringify(cachedAISettings));
-  } catch {
-    // Storage full or blocked in private browsing; keep in memory for this session only
-  }
+  } catch { /* ignore private browsing quota errors */ }
   syncAIKeyUI();
 }
 
 function clearAISettings() {
-  cachedAISettings = { enabled: false, provider: 'gemini', model: 'gemini-flash-lite-latest', apiKey: '', cooldownSec: AI_DEFAULT_COOLDOWN_SEC };
+  cachedAISettings = makeDefaultAISettings();
   try {
     window.localStorage.removeItem(AI_STORAGE_KEY);
-  } catch {
-    // Ignore storage removal error
-  }
+  } catch { /* ignore */ }
   syncAIKeyUI();
 }
 
@@ -107,6 +231,7 @@ const storyAiBtnEl = document.getElementById('story-ai-btn');
 const aiBackdropEl = document.getElementById('ai-modal-backdrop');
 const aiCloseXEl = document.getElementById('ai-close-x');
 const aiStatusPillEl = document.getElementById('ai-status-pill');
+const aiSavedBadgesEl = document.getElementById('ai-saved-badges');
 const aiProviderEl = document.getElementById('ai-provider');
 const aiModelEl = document.getElementById('ai-model');
 const aiKeyInputEl = document.getElementById('ai-key-input');
@@ -118,10 +243,23 @@ const aiSaveBtnEl = document.getElementById('ai-save-btn');
 const aiTestBtnEl = document.getElementById('ai-test-btn');
 const aiClearBtnEl = document.getElementById('ai-clear-btn');
 
+// Working draft of keys while modal is open so switching providers in dropdown saves each key cleanly!
+let modalDraftKeys = { ...cachedAISettings.providerKeys };
+
+function renderSavedKeyBadges() {
+  if (!aiSavedBadgesEl) return;
+  const saved = Object.keys(AI_PROVIDERS)
+    .filter((p) => (modalDraftKeys[p] || '').length >= 8)
+    .map((p) => `${AI_PROVIDERS[p].short} ✓`);
+  aiSavedBadgesEl.textContent = saved.length
+    ? `Saved keys: ${saved.join(' · ')}`
+    : 'Saved keys: none yet (add 1 or mix multiple AIs!)';
+}
+
 function syncAIKeyUI() {
   const cfg = cachedAISettings;
-  const hasKey = cfg.apiKey.length >= 8;
-  const liveActive = hasKey && cfg.enabled;
+  const anyKey = hasAnySavedAIKey(cfg);
+  const liveActive = anyKey && cfg.enabled;
 
   if (aiKeyBtnEl) {
     aiKeyBtnEl.textContent = liveActive ? '🔑 AI:ON' : '🔑 AI';
@@ -132,11 +270,12 @@ function syncAIKeyUI() {
     storyAiBtnEl.classList.toggle('ai-on', liveActive);
   }
   if (aiStatusPillEl) {
+    const activeProviders = Object.keys(AI_PROVIDERS).filter((p) => (cfg.providerKeys?.[p] || '').length >= 8);
     if (liveActive) {
-      aiStatusPillEl.textContent = `Key saved on this device · Live AI ON (${cfg.provider}, ${cfg.cooldownSec}s)`;
+      aiStatusPillEl.textContent = `Live AI ON · ${activeProviders.map((p) => AI_PROVIDERS[p].short).join('+')} (${cfg.cooldownSec}s)`;
       aiStatusPillEl.classList.add('saved');
-    } else if (hasKey) {
-      aiStatusPillEl.textContent = `Key saved on this device · Live AI paused`;
+    } else if (anyKey) {
+      aiStatusPillEl.textContent = `Key(s) saved on phone · Live AI paused`;
       aiStatusPillEl.classList.add('saved');
     } else {
       aiStatusPillEl.textContent = 'No key saved · Built-in AI active';
@@ -148,16 +287,27 @@ function syncAIKeyUI() {
 function openAIModal() {
   ensureAudio();
   const cfg = cachedAISettings;
+  modalDraftKeys = { ...cfg.providerKeys };
   if (aiProviderEl) aiProviderEl.value = cfg.provider;
   if (aiModelEl) aiModelEl.value = cfg.model;
   if (aiKeyInputEl) {
-    aiKeyInputEl.value = cfg.apiKey;
+    aiKeyInputEl.value = modalDraftKeys[cfg.provider] || '';
     aiKeyInputEl.type = 'password';
   }
   if (aiToggleVisEl) aiToggleVisEl.textContent = 'Show';
   if (aiCooldownEl) aiCooldownEl.value = String(cfg.cooldownSec);
   if (aiEnabledEl) aiEnabledEl.checked = cfg.enabled;
   if (aiTestMsgEl) aiTestMsgEl.textContent = '';
+
+  // Populate per-survivor provider & model inputs
+  for (const slot of SURVIVOR_SLOTS) {
+    const pEl = document.getElementById(`ai-surv-prov-${slot}`);
+    const mEl = document.getElementById(`ai-surv-mod-${slot}`);
+    const assign = (cfg.survivorAI && cfg.survivorAI[slot]) || { provider: 'default', model: '' };
+    if (pEl) pEl.value = assign.provider || 'default';
+    if (mEl) mEl.value = assign.model || '';
+  }
+  renderSavedKeyBadges();
   syncAIKeyUI();
   if (aiBackdropEl) aiBackdropEl.classList.add('open');
 }
@@ -175,11 +325,39 @@ if (aiBackdropEl) {
   });
 }
 
+let lastSelectedProvider = cachedAISettings.provider;
 if (aiProviderEl) {
   aiProviderEl.addEventListener('change', () => {
-    const defModel = PROVIDER_DEFAULT_MODELS[aiProviderEl.value];
-    if (defModel && aiModelEl) aiModelEl.value = defModel;
+    // Save whatever was typed for the previous provider into modalDraftKeys before switching!
+    if (aiKeyInputEl && lastSelectedProvider) {
+      modalDraftKeys[lastSelectedProvider] = aiKeyInputEl.value.trim();
+    }
+    const nextProv = aiProviderEl.value;
+    lastSelectedProvider = nextProv;
+    if (aiModelEl && AI_PROVIDERS[nextProv]) aiModelEl.value = AI_PROVIDERS[nextProv].defaultModel;
+    if (aiKeyInputEl) aiKeyInputEl.value = modalDraftKeys[nextProv] || '';
+    renderSavedKeyBadges();
   });
+}
+
+if (aiKeyInputEl) {
+  aiKeyInputEl.addEventListener('input', () => {
+    const prov = aiProviderEl ? aiProviderEl.value : 'gemini';
+    modalDraftKeys[prov] = aiKeyInputEl.value.trim();
+    renderSavedKeyBadges();
+  });
+}
+
+// Auto-fill default model when changing a survivor's assigned provider
+for (const slot of SURVIVOR_SLOTS) {
+  const pEl = document.getElementById(`ai-surv-prov-${slot}`);
+  const mEl = document.getElementById(`ai-surv-mod-${slot}`);
+  if (pEl && mEl) {
+    pEl.addEventListener('change', () => {
+      const p = pEl.value;
+      mEl.value = p === 'default' ? '' : (AI_PROVIDERS[p]?.defaultModel || '');
+    });
+  }
 }
 
 if (aiToggleVisEl && aiKeyInputEl) {
@@ -192,19 +370,33 @@ if (aiToggleVisEl && aiKeyInputEl) {
 
 if (aiSaveBtnEl) {
   aiSaveBtnEl.addEventListener('click', () => {
-    const rawKey = (aiKeyInputEl ? aiKeyInputEl.value : '').trim();
-    const wantEnabled = Boolean(aiEnabledEl && aiEnabledEl.checked);
+    const prov = aiProviderEl ? aiProviderEl.value : 'gemini';
+    if (aiKeyInputEl) modalDraftKeys[prov] = aiKeyInputEl.value.trim();
+
+    const survivorAI = {};
+    for (const slot of SURVIVOR_SLOTS) {
+      const pEl = document.getElementById(`ai-surv-prov-${slot}`);
+      const mEl = document.getElementById(`ai-surv-mod-${slot}`);
+      survivorAI[slot] = {
+        provider: pEl ? pEl.value : 'default',
+        model: mEl ? mEl.value.trim() : ''
+      };
+    }
+
+    const anyKey = Object.values(modalDraftKeys).some((v) => v.length >= 8);
     saveAISettings({
-      provider: aiProviderEl ? aiProviderEl.value : 'gemini',
-      model: aiModelEl ? aiModelEl.value : 'gemini-flash-lite-latest',
-      apiKey: rawKey,
+      provider: prov,
+      model: aiModelEl ? aiModelEl.value : AI_PROVIDERS[prov].defaultModel,
+      providerKeys: modalDraftKeys,
+      survivorAI,
       cooldownSec: aiCooldownEl ? Number(aiCooldownEl.value) : AI_DEFAULT_COOLDOWN_SEC,
-      enabled: rawKey.length >= 8 ? wantEnabled : false
+      enabled: anyKey ? Boolean(aiEnabledEl && aiEnabledEl.checked) : false
     });
+    renderSavedKeyBadges();
     if (aiTestMsgEl) {
-      aiTestMsgEl.textContent = rawKey.length >= 8
-        ? 'Saved locally to this phone only.'
-        : 'Saved (enter a valid key to enable Live AI).';
+      aiTestMsgEl.textContent = anyKey
+        ? 'Saved locally to this phone! Multi-AI brains ready.'
+        : 'Saved (enter at least 1 API key to enable Live AI).';
     }
     playSound('loot');
   });
@@ -213,9 +405,17 @@ if (aiSaveBtnEl) {
 if (aiClearBtnEl) {
   aiClearBtnEl.addEventListener('click', () => {
     clearAISettings();
+    modalDraftKeys = { ...cachedAISettings.providerKeys };
     if (aiKeyInputEl) aiKeyInputEl.value = '';
     if (aiEnabledEl) aiEnabledEl.checked = false;
-    if (aiTestMsgEl) aiTestMsgEl.textContent = 'Key wiped from this phone.';
+    for (const slot of SURVIVOR_SLOTS) {
+      const pEl = document.getElementById(`ai-surv-prov-${slot}`);
+      const mEl = document.getElementById(`ai-surv-mod-${slot}`);
+      if (pEl) pEl.value = 'default';
+      if (mEl) mEl.value = '';
+    }
+    renderSavedKeyBadges();
+    if (aiTestMsgEl) aiTestMsgEl.textContent = 'All keys wiped from this phone.';
     playSound('thud');
   });
 }
@@ -235,9 +435,8 @@ async function pingConfiguredProvider(cfg) {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return true;
   }
-  const url = cfg.provider === 'openrouter'
-    ? 'https://openrouter.ai/api/v1/chat/completions'
-    : 'https://api.openai.com/v1/chat/completions';
+  const pMeta = AI_PROVIDERS[cfg.provider];
+  const url = pMeta?.endpoint || 'https://api.openai.com/v1/chat/completions';
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
@@ -254,26 +453,28 @@ async function pingConfiguredProvider(cfg) {
 
 if (aiTestBtnEl) {
   aiTestBtnEl.addEventListener('click', async () => {
+    const prov = aiProviderEl ? aiProviderEl.value : 'gemini';
     const draft = {
-      provider: aiProviderEl ? aiProviderEl.value : 'gemini',
-      model: (aiModelEl ? aiModelEl.value : '').trim() || 'gemini-flash-lite-latest',
+      provider: prov,
+      model: (aiModelEl ? aiModelEl.value : '').trim() || AI_PROVIDERS[prov].defaultModel,
       apiKey: (aiKeyInputEl ? aiKeyInputEl.value : '').trim()
     };
     if (draft.apiKey.length < 8) {
-      if (aiTestMsgEl) aiTestMsgEl.textContent = 'Paste an API key first.';
+      if (aiTestMsgEl) aiTestMsgEl.textContent = `Paste a ${AI_PROVIDERS[prov].label} key first.`;
       return;
     }
-    if (aiTestMsgEl) aiTestMsgEl.textContent = 'Testing connection...';
+    if (aiTestMsgEl) aiTestMsgEl.textContent = `Testing ${AI_PROVIDERS[prov].short} (${draft.model})...`;
     try {
       await pingConfiguredProvider(draft);
-      if (aiTestMsgEl) aiTestMsgEl.textContent = 'Connection OK! Tap Save to Phone to use it.';
+      if (aiTestMsgEl) aiTestMsgEl.textContent = `${AI_PROVIDERS[prov].short} Connection OK! Tap Save to Phone.`;
       playSound('upgrade');
     } catch (err) {
-      if (aiTestMsgEl) aiTestMsgEl.textContent = `Test failed (${err.message || 'network/CORS'}). Check key or model.`;
+      if (aiTestMsgEl) aiTestMsgEl.textContent = `Test failed (${err.message || 'network/CORS'}). Check key/model.`;
     }
   });
 }
 
 syncAIKeyUI();
+syncFullscreenButtons();
 
-export { clockTextEl, countsPillEl, formatTimestamp, getAISettings, logEvent, phaseDotEl };
+export { clockTextEl, countsPillEl, formatTimestamp, getAISettings, getSurvivorAIConfig, hasAnySavedAIKey, logEvent, phaseDotEl };

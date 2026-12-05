@@ -1463,7 +1463,7 @@ export {
   TILE_DOOR, TILE_FLOOR, TILE_GRASS, TILE_PARK_PATH, TILE_ROAD, TILE_SIDEWALK, TILE_WALL,
   WALL_H, addEdgeOutline, armInst, bedSpots, bedsideLampMat, buildingGrid,
   buildingRoomLights, buildings, bulbInst, bulbMat, carSpots, districtChunks,
-  doors, dummy, extWallSegments, forestWoodSpots, getDistrictAtTile, getDistrictAtWorld,
+  doors, dummy, extWallSegments, farmWaterPumpTile, forestWoodSpots, getDistrictAtTile, getDistrictAtWorld,
   intersectionLights, lightPoolMat, lockedDoors, makeContactShadow, mapGrid,
   poleInst, roomGlowMats, shelfSpots, swappableProps, tmpColor,
   updateBuildingRoofs, updateDistrictChunks, updateGasCanopyFade, validLights,

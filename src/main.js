@@ -2,7 +2,7 @@ import { DEBUG_MODE, FIXED_DT, SEED, START_DAY } from './config.js';
 import { camera, ensureAudio, playSound, renderer, scene } from './engine.js';
 import { STARTER_BASE_NAME, buildings, doors, updateBuildingRoofs, updateDistrictChunks, updateGasCanopyFade } from './world.js';
 import { supplies } from './supplies.js';
-import { activeFlares, barricades, baseStash, claimHomeBase, homeBase, safeRoadGrid, structures, updateArmorDebris, updateFlares, updateSparks, updateStructures } from './base.js';
+import { activeFlares, barricades, baseStash, claimHomeBase, homeBase, safeRoadGrid, setBaseSignVisible, structures, updateArmorDebris, updateFlares, updateSparks, updateStructures } from './base.js';
 import { survivors, updateProjectiles, updateSurvivors } from './survivors.js';
 import { clearSurvivorAction, summarizeNightAllSurvivors, tickAIBrain, updateAIStatusHUD } from './ai.js';
 import { getTotalZombieKills, spawnDistrictGarrisons, spawnZombieAtEdge, spawnZombieAtWorld, updateZombies, zombies } from './zombies.js';
@@ -108,6 +108,7 @@ function animate(nowMs) {
     focusZ,
     camDist: storyMode ? camera.position.distanceTo(directorState.curLook) : camState.distance
   };
+  setBaseSignVisible(!storyMode);
   updateOpinionIcons(survivors, activeFollow);
   updateDistrictChunks(focusX, focusZ);
   updateBuildingRoofs(frameDt, viewState);

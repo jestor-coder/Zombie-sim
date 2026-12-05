@@ -6,7 +6,8 @@ import { ITEM_META, supplies, takeSupplyItem } from './supplies.js';
 import { WEAPONS, computeWeaponShot, consumeWeaponAmmo, getAmmoForWeapon, getBestAvailableWeapon, getCombatRange, getEquippedWeapon, getTotalAmmo, isGunWeapon, syncSurvivorWeaponVisual } from './weapons.js';
 import { ARMOR_TIERS, baseStash, breakInDoor, buildBarricade, buildFarmAndWater, buildGate, buildSafeRoad, buildSpikeTrap, buildTyreWall, buildWatchtower, buildWorkbench, claimHomeBase, consumeResources, createOrRepairBarricade, hasLineOfSight, hasResources, homeBase, raycastWalls, repairStructure, spawnArmorDebris, spawnImpactSpark, structures, syncSurvivorArmorVisual, upgradeHomeBase, upgradeStructure } from './base.js';
 import { assignActionPath, chooseAction, clearSurvivorAction, interruptSurvivorAI } from './ai.js';
-import { initSurvivorMemory, markPlaceLooted, recordMemoryEvent } from './memory.js';
+import { runCloseRangeVerbNow } from './actions.js';
+import { hasGrudgeAgainst, initSurvivorMemory, markPlaceLooted, recordMemoryEvent } from './memory.js';
 import { cureInfectionWithAntibiotics, getInfectionSpeedMultiplier, initInfectionState } from './infection.js';
 import { emitNoise } from './noise.js';
 import { alertZombiesToNoise, damageZombie, zombies } from './zombies.js';
@@ -882,6 +883,7 @@ function findZombieAttackingBase() {
 function findTeammateNeedingHeal(medic) {
   for (const other of survivors) {
     if (other.dead || other.id === medic.id) continue;
+    if (hasGrudgeAgainst(medic, other.name)) continue;
     if (other.health < 70 && Math.hypot(other.x - medic.x, other.z - medic.z) < 18) {
       return other;
     }
@@ -1417,7 +1419,7 @@ function updateSurvivors(dt, worldState) {
           if (built) {
             logEvent(`${s.name} built ${built.name}!`, 'build');
             const bwPos = tileToWorld(built.tx, built.tz);
-            reportDirectorEvent('build_done', 64, { subject: s, targetPos: bwPos, captionTitle: s.name, captionSub: `built ${built.name}` });
+            reportDirectorEvent('build_done', 74, { subject: s, targetPos: bwPos, captionTitle: `${s.name} BUILDING`, captionSub: `Built ${built.name}` });
             playSound('hammer');
           }
         }
@@ -1476,13 +1478,50 @@ function updateSurvivors(dt, worldState) {
         clearSurvivorAction(s);
         s.idleTimer = 0.4;
       }
+    } else if (act.type === 'approach_verb') {
+      const target = survivors[act.target.targetId];
+      if (!target || target.dead) {
+        clearSurvivorAction(s);
+        s.idleTimer = 0.25;
+      } else {
+        const dist = Math.hypot(target.x - s.x, target.z - s.z);
+        if (dist > 3.6 && s.workTimer < 0.1) {
+          // Target moved while we walked — re-path once to follow right up to them!
+          const ot = worldToTile(target.x, target.z);
+          s.workTimer = 0.2;
+          assignActionPath(s, { type: 'approach_verb', target: { ...act.target, tx: ot.tx, tz: ot.tz } });
+        } else {
+          s.facing = Math.atan2(target.x - s.x, target.z - s.z);
+          s.rig.root.rotation.y = s.facing;
+          runCloseRangeVerbNow(s, act.target.verb, target, act.target.args || {}, worldState, (listener, reason) => interruptSurvivorAI(listener, reason));
+          clearSurvivorAction(s);
+          s.idleTimer = 0.45;
+        }
+      }
+    } else if (act.type === 'drink_pump') {
+      s.workTimer += dt;
+      animateSurvivorRig(s, 'loot', dt);
+      if (s.workTimer >= 1.0) {
+        s.thirst = 100;
+        s.inventory.water = Math.min(3, (s.inventory.water || 0) + 1);
+        logEvent(`${s.name} drank fresh water and refilled a bottle at Edgewater Farm Water Pump!`, 'loot');
+        recordMemoryEvent(s, 'Drank & refilled water at Edgewater Farm Water Pump.');
+        playSound('eat');
+        clearSurvivorAction(s);
+        s.idleTimer = 0.4;
+      }
     } else if (act.type === 'secureRoad') {
+      if (s.workTimer === 0) {
+        const destB = buildings[act.target.toId];
+        logEvent(`${s.name} started building a Safe Road to ${destB ? destB.name : 'town'}...`, 'build');
+        reportDirectorEvent('build_done', 74, { subject: s, captionTitle: `${s.name} BUILDING ROAD`, captionSub: `Securing road to ${destB ? destB.name : 'town'}` });
+      }
       s.workTimer += dt;
       animateSurvivorRig(s, 'work', dt);
-      if (s.workTimer >= 1.5) {
+      if (s.workTimer >= 2.2) {
         if (hasResources(s, act.target.cost)) {
           consumeResources(s, act.target.cost);
-          buildSafeRoad(act.target.fromId, act.target.toId, s.name);
+          buildSafeRoad(act.target.fromId, act.target.toId, s.name, s);
         }
         clearSurvivorAction(s);
         s.idleTimer = 0.6;

@@ -9,7 +9,7 @@ import { applyFreeCamera, camState, dayCount } from './environment.js';
 import { formatTimestamp } from './ui.js';
 
 // === STORY_DIRECTOR ===
-let storyMode = true; // Default for recording (chosen on Start Screen)
+let storyMode = true;
 let simTimeScale = 1.0;
 let slowMoTimer = 0;
 
@@ -68,7 +68,7 @@ function setStoryMode(enabled) {
     dayTitleCardEl.classList.remove('show');
     if (camState.followIndex === -1) applyFreeCamera();
   } else {
-    directorState.shotElapsed = 99; // pick a fresh awake survivor immediately
+    directorState.shotElapsed = 99;
     showDayTitleCard(`DAY ${dayCount}`, 'STORY MODE');
   }
 }
@@ -100,17 +100,9 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-// === FIX_OPEN_INDOOR_CAM_CLIP === (Raycast target -> camera + per-frame final position check so camera NEVER sits inside a wall or roof!)
-function isCameraTileBlocked(cx, cz, cy, targetBId) {
-  const ct = worldToTile(cx, cz);
-  const tile = mapGrid[ct.tz][ct.tx];
-  if (tile === TILE_WALL) return true;
-  const camBId = buildingGrid[ct.tz][ct.tx];
-  // Never place camera inside a different building or under a low roof when subject is outside
-  if (camBId >= 0 && camBId !== targetBId && cy < 4.2) return true;
-  return false;
-}
-
+// === SMOOTH_DOLLHOUSE_ANTI_CLIP ===
+// Indoors: uses a steady elevated dollhouse height (~6.0m) well above 2.4m thin walls so the camera NEVER snaps or shakes!
+// Outdoors: smoothly lifts over blocking exterior walls instead of snapping X/Z back and forth.
 function resolveCameraObstruction(tx, ty, tz, desiredX, desiredY, desiredZ) {
   const dx = desiredX - tx;
   const dz = desiredZ - tz;
@@ -121,43 +113,31 @@ function resolveCameraObstruction(tx, ty, tz, desiredX, desiredY, desiredZ) {
   const targetBId = buildingGrid[targetTile.tz][targetTile.tx];
   const indoors = targetBId >= 0;
 
-  let outX = desiredX;
-  let outY = desiredY;
-  let outZ = desiredZ;
+  if (indoors) {
+    // Clean, rock-steady elevated dollhouse angle looking into the open-roof room — ZERO wall clipping, ZERO shake!
+    return {
+      x: desiredX,
+      y: Math.max(desiredY, 5.8),
+      z: desiredZ
+    };
+  }
 
-  // 1. Raycast from subject to camera against walls
+  // Outdoors: check if an exterior wall or building sits between subject and camera -> gently elevate above roof height!
   const hit = raycastWalls(tx, tz, desiredX, desiredZ, false);
-  if (hit.hit && hit.dist < horizDist - 0.25) {
-    const safeDist = Math.max(1.4, hit.dist - 0.65);
-    const pullRatio = clamp(safeDist / horizDist, 0.22, 0.92);
-    const lift = indoors ? 1.15 : 0.65;
-    outX = tx + dx * pullRatio;
-    outY = Math.max(1.65, ty + (desiredY - ty) * pullRatio + lift);
-    outZ = tz + dz * pullRatio;
-  } else if (indoors && desiredY < 2.8) {
-    // Keep indoor view slightly elevated so roofs fade cleanly and walls don't block view
-    outY = Math.min(3.5, desiredY + 0.75);
-  }
+  const camTile = worldToTile(desiredX, desiredZ);
+  const camInWall = mapGrid[camTile.tz][camTile.tx] === TILE_WALL || buildingGrid[camTile.tz][camTile.tx] >= 0;
 
-  // 2. Final-position safety check every frame: if still inside a wall/building shell, pull closer or lift clear above roof!
-  for (let step = 0; step < 6; step++) {
-    if (!isCameraTileBlocked(outX, outZ, outY, targetBId)) break;
-    outX = tx + (outX - tx) * 0.72;
-    outZ = tz + (outZ - tz) * 0.72;
-    outY = Math.min(6.2, outY + 0.75);
+  if ((hit.hit && hit.dist < horizDist - 0.3) || camInWall) {
+    return {
+      x: desiredX,
+      y: Math.max(desiredY, 5.4),
+      z: desiredZ
+    };
   }
-  if (isCameraTileBlocked(outX, outZ, outY, targetBId)) {
-    outY = Math.max(outY, 4.8);
-  }
-  return { x: outX, y: outY, z: outZ };
+  return { x: desiredX, y: desiredY, z: desiredZ };
 }
 
 // === STORY_MODE_CAMERA_RULES ===
-// Fixed deterministic rules — NO random shots, NO dutch tilt, NO sleeping survivors, NO empty interiors or "BASE OVERVIEW":
-//  a) Zombie engagement/fight/shooting -> fixed "fightMidLow" side-on shot (1.2m height, dist = clamp(gap*1.6, 4, 10)), held entire fight + 2s after!
-//  b) Idle -> third-person follow rotating Rex -> Maya -> Cole -> repeat (8s each), skipping anyone sleeping or dead.
-//  c) If ALL alive survivors are asleep -> slow high wide shot outside over the base at night.
-//  d) Other events (death, build, armour) -> third-person follow on the involved survivor (twoShot for conversation).
 const IDLE_ROTATE_SEC = 8.0;
 const FIGHT_HOLD_AFTER_SEC = 2.0;
 
@@ -177,7 +157,7 @@ const directorState = {
   pendingEvent: null,
   rotationCursor: 0,
   followYaw: Math.PI / 4,
-  curPos: new THREE.Vector3(-40, 6, 52),
+  curPos: new THREE.Vector3(-40, 6.2, 52),
   curLook: new THREE.Vector3(-46.5, 1.0, 44.5),
   hardCut: false,
   captionTitle: 'STORY MODE',
@@ -205,7 +185,6 @@ function findActiveFightPair() {
     if (s.action && s.action.type === 'shoot' && s.action.target && !s.action.target.dead) {
       return { survivor: s, zombie: s.action.target };
     }
-    // Also detect close active zombie engagement (within 5m)
     let closestZ = null;
     let closestD = 5.2;
     for (const z of zombies) {
@@ -219,7 +198,6 @@ function findActiveFightPair() {
 }
 
 function reportDirectorEvent(type, priority, data = {}) {
-  // Ignore generic base/dawn overview cuts & sleeping subjects
   if (type === 'dawn_dusk' || type === 'slice') return;
   if (data.subject && !isSurvivorAwake(data.subject) && type !== 'death') return;
 
@@ -227,9 +205,9 @@ function reportDirectorEvent(type, priority, data = {}) {
   if (!directorState.pendingEvent || priority >= directorState.pendingEvent.priority) {
     directorState.pendingEvent = ev;
   }
-  // Keep auto-highlight clip recorder working on high-priority moments!
-  if (priority >= 72) {
-    triggerAutoHighlight(type, data.captionSub || type);
+  // Auto-save highlight clips for fights, building/roads, betrayals, and conversations!
+  if (priority >= 68) {
+    triggerAutoHighlight(type, data.captionSub || data.captionTitle || type);
   }
 }
 
@@ -240,7 +218,6 @@ function getSubjectPos(s, fallback) {
   return { x: fallback.x, y: fallback.y || 1.0, z: fallback.z, facing: 0 };
 }
 
-// Preset 1: Fixed mid-low side-on combat camera keeping BOTH survivor and zombie fully in frame!
 function shotFightMidLow(ctx) {
   const s = ctx.subject;
   const z = ctx.other;
@@ -254,63 +231,65 @@ function shotFightMidLow(ctx) {
     const dx = zx - sx;
     const dz = zz - sz;
     const gap = Math.hypot(dx, dz);
-    const dist = clamp(gap * 1.6, 4.0, 10.0);
-    // Side-on perpendicular to line between survivor and zombie (locked sideSign so it doesn't flip mid-fight!)
+    const dist = clamp(gap * 1.6, 4.2, 10.0);
     const lineAng = Math.atan2(dx, dz);
     const sideAng = lineAng + (Math.PI * 0.5) * ctx.fightSideSign;
     ctx.lastFightMid.set(midX, 0.95, midZ);
     ctx.lastFightDist = dist;
     ctx.fightYaw = sideAng;
     return {
-      pos: new THREE.Vector3(midX + Math.sin(sideAng) * dist, 1.25, midZ + Math.cos(sideAng) * dist),
+      pos: new THREE.Vector3(midX + Math.sin(sideAng) * dist, 1.35, midZ + Math.cos(sideAng) * dist),
       look: new THREE.Vector3(midX, 0.95, midZ)
     };
   }
-  // 2s post-fight hold: stay smoothly on the exact same side-on angle focused on the survivor!
   const p = getSubjectPos(s, ctx.lastFightMid);
-  const dist = clamp(ctx.lastFightDist, 4.2, 8.0);
+  const dist = clamp(ctx.lastFightDist, 4.4, 8.0);
   return {
-    pos: new THREE.Vector3(p.x + Math.sin(ctx.fightYaw) * dist, 1.25, p.z + Math.cos(ctx.fightYaw) * dist),
+    pos: new THREE.Vector3(p.x + Math.sin(ctx.fightYaw) * dist, 1.35, p.z + Math.cos(ctx.fightYaw) * dist),
     look: new THREE.Vector3(p.x, 0.95, p.z)
   };
 }
 
-// Preset 2: Smooth third-person follow (behind & above the shoulder, like Follow Cam)
 function shotThirdPersonFollow(ctx, dt) {
   const p = getSubjectPos(ctx.subject, ctx.targetPos);
-  const desiredYaw = p.facing + Math.PI;
+  const tTile = worldToTile(p.x, p.z);
+  const indoors = buildingGrid[tTile.tz][tTile.tx] >= 0;
+
+  // Indoors: lock a steady diagonal dollhouse yaw (no spinning when blob turns inside rooms!)
+  // Outdoors: gently follow behind the survivor's back!
+  const desiredYaw = indoors ? Math.PI * 0.25 : (p.facing + Math.PI);
   let yawDiff = desiredYaw - ctx.followYaw;
   while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
   while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
-  ctx.followYaw += yawDiff * Math.min(1, dt * 3.8);
+  ctx.followYaw += yawDiff * Math.min(1, dt * 2.6);
 
-  const followDist = 6.8;
-  const followPitch = 0.46;
+  const followDist = indoors ? 6.6 : 7.0;
+  const followPitch = indoors ? 0.78 : 0.48;
   const horiz = Math.cos(followPitch) * followDist;
   const camY = 1.25 + Math.sin(followPitch) * followDist;
   return {
     pos: new THREE.Vector3(p.x + Math.sin(ctx.followYaw) * horiz, camY, p.z + Math.cos(ctx.followYaw) * horiz),
-    look: new THREE.Vector3(p.x + Math.sin(p.facing) * 1.1, 1.05, p.z + Math.cos(p.facing) * 1.1)
+    look: new THREE.Vector3(p.x, 1.0, p.z)
   };
 }
 
-// Preset 3: Two-shot for conversations / disputes (zero dutch tilt)
 function shotTwoShot(ctx) {
   const a = getSubjectPos(ctx.subject, ctx.targetPos);
   const b = getSubjectPos(ctx.other, ctx.targetPos);
   const midX = (a.x + b.x) * 0.5;
   const midZ = (a.z + b.z) * 0.5;
+  const tTile = worldToTile(midX, midZ);
+  const indoors = buildingGrid[tTile.tz][tTile.tx] >= 0;
   const dx = b.x - a.x;
   const dz = b.z - a.z;
-  const perpAng = Math.atan2(dx, dz) + Math.PI * 0.5;
-  const dist = clamp(Math.hypot(dx, dz) * 1.4 + 3.0, 4.0, 8.5);
+  const perpAng = indoors ? Math.PI * 0.25 : (Math.atan2(dx, dz) + Math.PI * 0.5);
+  const dist = clamp(Math.hypot(dx, dz) * 1.35 + 3.4, 4.4, 8.8);
   return {
-    pos: new THREE.Vector3(midX + Math.sin(perpAng) * dist, 2.0, midZ + Math.cos(perpAng) * dist),
+    pos: new THREE.Vector3(midX + Math.sin(perpAng) * dist, indoors ? 5.9 : 2.35, midZ + Math.cos(perpAng) * dist),
     look: new THREE.Vector3(midX, 0.95, midZ)
   };
 }
 
-// Preset 4: Slow high wide shot outside over the base — ONLY when every alive survivor is asleep!
 function shotNightBaseWide(t) {
   const c = homeBase ? tileToWorld(homeBase.centerTile.tx, homeBase.centerTile.tz) : { x: -46.5, z: 44.5 };
   const ang = t * 0.08;
@@ -336,17 +315,17 @@ function switchToFollowSurvivor(s, titleOverride = null, subOverride = null) {
   ds.subject = s;
   ds.other = null;
   ds.shotElapsed = 0;
-  ds.followYaw = (s.facing || 0) + Math.PI;
+  const tTile = worldToTile(s.x, s.z);
+  ds.followYaw = buildingGrid[tTile.tz][tTile.tx] >= 0 ? Math.PI * 0.25 : ((s.facing || 0) + Math.PI);
   ds.hardCut = true;
   const actLabel = s.action ? s.action.type : 'scouting';
   setCaption(
     titleOverride || `${s.name} [${s.roleLabel}]`,
-    subOverride || `${actLabel} · HP ${Math.round(s.health)} · Armor T${s.armorTier}`
+    subOverride || `${actLabel} · HP ${Math.round(s.health)} · Water ${Math.round(s.thirst)}%`
   );
 }
 
 function updateStoryDirector(dt) {
-  // Update UI fade timers regardless of mode
   if (dayTitleHideTimer > 0) {
     dayTitleHideTimer -= dt;
     if (dayTitleHideTimer <= 0) dayTitleCardEl.classList.remove('show');
@@ -368,13 +347,11 @@ function updateStoryDirector(dt) {
   ds.shotElapsed += dt;
   if (ds.eventHoldTimer > 0) ds.eventHoldTimer -= dt;
 
-  // --- RULE A: Active Fight / Shooting -> Hold ONE fixed fightMidLow angle for the whole fight + 2s after! ---
   const activeFight = findActiveFightPair();
   const pe = ds.pendingEvent;
   const pendingFight = pe && (pe.type === 'combat' || pe.type === 'kill') && pe.subject && isSurvivorAwake(pe.subject);
 
   if (ds.shotType === 'fightMidLow') {
-    // Check if current fight is still going
     const curS = ds.subject;
     const curZ = ds.other;
     const stillFighting = curS && isSurvivorAwake(curS) && (
@@ -390,7 +367,6 @@ function updateStoryDirector(dt) {
     } else {
       ds.fightHoldTimer -= dt;
       if (ds.fightHoldTimer <= 0) {
-        // 2s post-fight hold finished -> return cleanly to follow rotation!
         const nextAwake = isSurvivorAwake(curS) ? curS : getNextAwakeSurvivorInOrder();
         if (nextAwake) switchToFollowSurvivor(nextAwake);
         else ds.shotType = 'nightBaseWide';
@@ -413,7 +389,6 @@ function updateStoryDirector(dt) {
     );
     ds.pendingEvent = null;
   } else if (pe && ds.eventHoldTimer <= 0) {
-    // --- RULE D: Other Events (death, build_done, armor_equip, conversation/dispute) ---
     ds.pendingEvent = null;
     if ((pe.type === 'conversation' || pe.type === 'social_chat' || pe.type === 'dispute') && pe.subject && pe.other && isSurvivorAwake(pe.subject) && isSurvivorAwake(pe.other)) {
       ds.shotType = 'twoShot';
@@ -421,15 +396,14 @@ function updateStoryDirector(dt) {
       ds.subject = pe.subject;
       ds.other = pe.other;
       ds.shotElapsed = 0;
-      ds.eventHoldTimer = 4.5;
+      ds.eventHoldTimer = 4.6;
       ds.hardCut = true;
       setCaption(pe.captionTitle || `${pe.subject.name} & ${pe.other.name}`, pe.captionSub || 'Talking');
     } else if (pe.subject && (isSurvivorAwake(pe.subject) || pe.type === 'death')) {
       switchToFollowSurvivor(pe.subject, pe.captionTitle, pe.captionSub);
-      ds.eventHoldTimer = pe.type === 'death' ? 4.5 : 3.5;
+      ds.eventHoldTimer = pe.type === 'death' ? 4.5 : 4.2;
     }
   } else {
-    // --- RULE B & C: Idle third-person follow rotating Rex -> Maya -> Cole (8s each), skipping sleepers! ---
     const currentValid = ds.shotType === 'thirdPersonFollow' && isSurvivorAwake(ds.subject);
     if (ds.shotType === 'twoShot') {
       if (ds.eventHoldTimer <= 0 || !isSurvivorAwake(ds.subject)) {
@@ -457,7 +431,7 @@ function updateStoryDirector(dt) {
     }
   }
 
-  // Evaluate fixed preset shot + per-frame anti-clipping raycast & final-position wall/roof check!
+  // Evaluate desired preset ONCE and apply smooth damping — NO fighting double-raycast bounce!
   const tNow = performance.now() * 0.001;
   let desired;
   if (ds.shotType === 'fightMidLow') desired = shotFightMidLow(ds);
@@ -467,7 +441,7 @@ function updateStoryDirector(dt) {
 
   const safe = resolveCameraObstruction(
     desired.look.x, desired.look.y, desired.look.z,
-    clamp(desired.pos.x, -84, 84), Math.max(0.85, desired.pos.y), clamp(desired.pos.z, -84, 84)
+    clamp(desired.pos.x, -84, 84), Math.max(1.0, desired.pos.y), clamp(desired.pos.z, -84, 84)
   );
 
   if (ds.hardCut) {
@@ -475,19 +449,15 @@ function updateStoryDirector(dt) {
     ds.curLook.copy(desired.look);
     ds.hardCut = false;
   } else {
-    const ease = Math.min(1, dt * 5.0);
-    ds.curPos.lerp(new THREE.Vector3(safe.x, safe.y, safe.z), ease);
-    ds.curLook.lerp(desired.look, ease);
-    // Final frame safety check even during lerp so camera NEVER clips through a wall/roof mid-transition!
-    const finalSafe = resolveCameraObstruction(
-      ds.curLook.x, ds.curLook.y, ds.curLook.z,
-      ds.curPos.x, ds.curPos.y, ds.curPos.z
-    );
-    ds.curPos.set(finalSafe.x, finalSafe.y, finalSafe.z);
+    const ease = Math.min(1, dt * 4.2);
+    ds.curPos.x += (safe.x - ds.curPos.x) * ease;
+    ds.curPos.y += (safe.y - ds.curPos.y) * Math.min(1, dt * 3.4);
+    ds.curPos.z += (safe.z - ds.curPos.z) * ease;
+    ds.curLook.lerp(desired.look, Math.min(1, dt * 5.2));
   }
 
   camera.position.copy(ds.curPos);
-  camera.up.set(0, 1, 0); // Strictly zero dutch tilt!
+  camera.up.set(0, 1, 0);
   camera.lookAt(ds.curLook);
 }
 
@@ -498,7 +468,7 @@ const clipsDrawerEl = document.getElementById('clips-drawer');
 const clipsListEl = document.getElementById('clips-list');
 const dlAllClipsBtn = document.getElementById('dl-all-clips-btn');
 
-const savedClips = []; // { id, name, meta, url, filename }
+const savedClips = [];
 let fullRecorder = null;
 let fullChunks = [];
 let highlightRecorder = null;
@@ -516,7 +486,7 @@ function pickSupportedMimeType() {
 function renderClipsDrawer() {
   clipsBtn.textContent = `Clips (${savedClips.length})`;
   if (!savedClips.length) {
-    clipsListEl.innerHTML = '<div style="font-size:11px;color:#9fb3cc;">High-action events auto-save here (6–10s .webm).</div>';
+    clipsListEl.innerHTML = '<div style="font-size:11px;color:#9fb3cc;">Key moments (fights, roads, building, betrayals) auto-save here.</div>';
     return;
   }
   clipsListEl.innerHTML = '';
@@ -603,9 +573,7 @@ function triggerAutoHighlight(eventType, label) {
         highlightRecorder.stop();
       }
     }, 7000);
-  } catch {
-    // Gracefully skip auto-highlight if browser restricts concurrent captureStream
-  }
+  } catch { /* skip if browser restricts concurrent captureStream */ }
 }
 
 recStoryBtn.addEventListener('click', toggleFullStoryRecording);

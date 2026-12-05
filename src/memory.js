@@ -6,6 +6,7 @@ const opinionSprites = new Map(); // survivorId -> { sprite, canvas, ctx, tex, l
 
 const MOOD_ICONS = {
   trust:   '❤️',
+  ally:    '🤝',
   grudge:  '😠',
   fear:    '😨',
   neutral: '😐'
@@ -13,19 +14,22 @@ const MOOD_ICONS = {
 
 function initSurvivorMemory(s) {
   s.memory = {
-    events: [],          // rolling last ~30 short event strings
-    recentHeard: [],     // last 3 things spoken to them
-    knownPlaces: {},     // { 'Police Station': 'pistols & locked armoury', ... }
-    lootedPlaces: {},    // { 'Maple House': 1, ... } — building name -> day looted
+    events: [],          // rolling last ~30 routine event strings
+    keyEvents: [],       // PERMANENT major events (betrayals, thefts, attacks, saves, witnesses) — never overwritten!
+    recentHeard: [],     // last 4 things spoken to them
+    knownPlaces: {},     // { 'Grocery Store': '...', ... }
+    lootedPlaces: {},    // { 'Maple House': 1, ... }
     longTerm: `${s.name} woke up in Maple Suburb after the outbreak began.`,
-    plan: 'Fortify Maple House and scavenge nearby supplies.',
+    plan: 'Secure water and food, check the Police Station for pistols, and fortify Maple House.',
     opinions: {},        // { [otherName]: { text: '...', mood: 'neutral' } }
     diaries: []
   };
-  s.memory.knownPlaces['Maple House'] = 'Our starter home base in Maple Suburb.';
-  s.memory.knownPlaces['Police Station'] = 'Nearby precinct (~30 tiles NE) with pistols, vests & locked armoury.';
-  s.memory.knownPlaces['St. Jude Hospital'] = 'NW district hospital with medkits & antibiotics (dangerous zombies).';
-  s.memory.knownPlaces['Fort Echo Army Base'] = 'Far NE corner behind fence — rifles, shotguns, military armour, soldier zombies.';
+  s.memory.knownPlaces['Maple House'] = 'Starter home base in Maple Suburb.';
+  s.memory.knownPlaces['Grocery Store'] = 'Downtown NW — best source of WATER and FOOD.';
+  s.memory.knownPlaces['Edgewater Farm Water Pump'] = 'SE Farm yard (tile 132,133) — UNLIMITED drinkable water pump + food.';
+  s.memory.knownPlaces['Police Station'] = 'Nearby (~31 tiles NE) — pistols, ammo, vests & locked armoury.';
+  s.memory.knownPlaces['St. Jude Hospital'] = 'NW district — medkits & ANTIBIOTICS (only infection cure, zombies inside).';
+  s.memory.knownPlaces['Fort Echo Army Base'] = 'Far NE behind fence — rifles, shotguns, military armour, tough soldier zombies.';
   s.lastActionError = '';
 }
 
@@ -39,10 +43,43 @@ function recordMemoryEvent(s, text) {
   if (evs.length > 30) evs.shift();
 }
 
+// === PERMANENT_BETRAYAL_MEMORY === (Never pushed out by routine walking/looting!)
+function recordPermanentMemory(s, text, dayNum = 1) {
+  if (!s || !s.memory || !text) return;
+  if (!s.memory.keyEvents) s.memory.keyEvents = [];
+  const clean = `D${dayNum}: ${String(text).trim().slice(0, 115)}`;
+  if (s.memory.keyEvents.includes(clean)) return;
+  s.memory.keyEvents.push(clean);
+  if (s.memory.keyEvents.length > 18) s.memory.keyEvents.shift();
+  recordMemoryEvent(s, clean);
+}
+
+// Anyone in line-of-sight who sees a theft, PvP attack, or betrayal permanently remembers it!
+function recordWitnessedCrime(actor, victim, crimeDesc, allSurvivors, dayNum, hasLOSFn) {
+  if (!actor || !victim) return;
+  for (const other of allSurvivors) {
+    if (other.dead || other.id === actor.id || other.id === victim.id) continue;
+    const d = Math.hypot(other.x - actor.x, other.z - actor.z);
+    if (d <= 22 && (!hasLOSFn || hasLOSFn(other.x, other.z, actor.x, actor.z, false))) {
+      recordPermanentMemory(other, `WITNESSED: ${actor.name} ${crimeDesc} ${victim.name}!`, dayNum);
+      const curOp = other.memory?.opinions?.[actor.name];
+      if (!curOp || curOp.mood !== 'grudge') {
+        setSurvivorOpinion(other, actor.name, { text: `Saw them ${crimeDesc} ${victim.name}`, mood: 'grudge' });
+      }
+    }
+  }
+}
+
+function hasGrudgeAgainst(s, otherName) {
+  if (!s || !s.memory || !s.memory.opinions || !otherName) return false;
+  const op = s.memory.opinions[otherName];
+  return Boolean(op && (op.mood === 'grudge' || op.mood === 'fear'));
+}
+
 function recordHeardSpeech(s, speakerName, text) {
   if (!s || !s.memory || !text) return;
-  s.memory.recentHeard.push(`${speakerName}: "${String(text).trim().slice(0, 95)}"`);
-  if (s.memory.recentHeard.length > 3) s.memory.recentHeard.shift();
+  s.memory.recentHeard.push(`${speakerName} said: "${String(text).trim().slice(0, 95)}"`);
+  if (s.memory.recentHeard.length > 4) s.memory.recentHeard.shift();
 }
 
 function recordKnownPlace(s, placeName, note) {
@@ -68,8 +105,9 @@ function getLootedPlacesList(s) {
 function inferMoodFromText(text, explicitMood = null) {
   if (explicitMood && MOOD_ICONS[explicitMood]) return explicitMood;
   const t = String(text || '').toLowerCase();
-  if (/trust|friend|ally|kind|saved|helpful|love|depend|good/.test(t)) return 'trust';
-  if (/hate|angry|stole|thief|betray|grudge|rival|liar|shot me|attacked/.test(t)) return 'grudge';
+  if (/ally|team up|pact|partner|together/.test(t)) return 'ally';
+  if (/trust|friend|kind|saved|helpful|love|depend|good/.test(t)) return 'trust';
+  if (/hate|angry|stole|thief|betray|grudge|rival|liar|shot|attack|refus|abandon|enemy/.test(t)) return 'grudge';
   if (/scared|fear|afraid|infected|bitten|creepy|dangerous|unhinged/.test(t)) return 'fear';
   return 'neutral';
 }
@@ -110,7 +148,6 @@ function getAllDiaries() {
   return allDiaries;
 }
 
-// Procedural nightly fallback summary & diary entry (used when AI is off or rate-limited)
 function writeFallbackNightDiary(s, dayNum) {
   if (!s || !s.memory) return;
   const recent = s.memory.events.slice(-4);
@@ -129,7 +166,6 @@ function writeFallbackNightDiary(s, dayNum) {
   }
 }
 
-// Overhead opinion icon sprite (❤️ trust, 😠 grudge, 😨 fear, 😐 neutral) toward the current camera focus subject!
 function ensureOpinionSprite(s) {
   let obj = opinionSprites.get(s.id);
   if (obj) return obj;
@@ -179,7 +215,6 @@ function updateOpinionIcons(allSurvivors, activeFocusSurvivor) {
   }
 }
 
-// Diaries UI Drawer bindings
 function renderDiariesDrawer() {
   const listEl = document.getElementById('diaries-list');
   const btnFree = document.getElementById('diaries-btn');
@@ -224,8 +259,9 @@ function initDiariesDrawerUI() {
 }
 
 export {
-  MOOD_ICONS, addDiaryEntry, getAllDiaries, getLatestDiaryQuote, getLootedPlacesList, markPlaceLooted,
-  initDiariesDrawerUI, initSurvivorMemory, recordHeardSpeech,
-  recordKnownPlace, recordMemoryEvent, renderDiariesDrawer,
-  setSurvivorOpinion, updateOpinionIcons, writeFallbackNightDiary
+  MOOD_ICONS, addDiaryEntry, getAllDiaries, getLatestDiaryQuote, getLootedPlacesList,
+  hasGrudgeAgainst, initDiariesDrawerUI, initSurvivorMemory, markPlaceLooted,
+  recordHeardSpeech, recordKnownPlace, recordMemoryEvent, recordPermanentMemory,
+  recordWitnessedCrime, renderDiariesDrawer, setSurvivorOpinion,
+  updateOpinionIcons, writeFallbackNightDiary
 };

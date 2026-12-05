@@ -31,6 +31,7 @@
     <button id="ai-key-btn" type="button" aria-label="AI API key settings">🔑 AI</button>
     <button id="speed-btn" type="button" aria-label="Cycle simulation speed">1x</button>
     <button id="mute-btn" type="button" aria-label="Toggle sound">Sound: ON</button>
+    <button id="fs-btn" type="button" aria-label="Toggle fullscreen">⛶</button>
   </div>
   <div id="stats-panel" aria-live="polite">
     <div class="sp-head"><span id="sp-name">Rex [GUN]</span><span class="sp-act" id="sp-act">SCOUT</span></div>
@@ -74,6 +75,7 @@
     <button id="clips-btn" class="sc-btn" type="button" title="View auto-saved highlight clips">Clips (0)</button>
     <button id="story-diaries-btn" class="sc-btn" type="button" title="Read & copy survivor diaries">Diaries (0)</button>
     <button id="story-ai-btn" class="sc-btn" type="button" title="Local AI API key settings">🔑 AI</button>
+    <button id="story-fs-btn" class="sc-btn" type="button" title="Toggle fullscreen">⛶</button>
     <button id="clean-btn" class="sc-btn" type="button" title="Hide all UI for clean recording">Clean</button>
   </div>
   <div id="clean-restore-hotspot" title="Tap to restore UI"></div>
@@ -87,30 +89,42 @@
   </div>
   <div id="rec-toast"></div>
 
-  <!-- === LOCAL_AI_KEY_UI === (Stored ONLY in this phone's localStorage; never in code/GitHub) -->
+  <!-- === MULTI_AI_LOCAL_KEY_UI === (Stored ONLY in phone localStorage; mix different AIs per survivor!) -->
   <div id="ai-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="ai-modal-title">
     <div id="ai-modal">
       <div class="aim-head">
-        <span id="ai-modal-title">🔑 Local AI Key (Device Only)</span>
+        <span id="ai-modal-title">🔑 Multi-AI Brains (Device Only)</span>
         <button id="ai-close-x" class="aim-x" type="button" aria-label="Close">✕</button>
       </div>
-      <div class="aim-note">Saved only in your phone's browser <code>localStorage</code>. Never sent to GitHub.</div>
+      <div class="aim-note">Keys stay strictly in phone <code>localStorage</code>. Mix Gemini, Groq, Grok, OpenRouter, GPT or DeepSeek per survivor!</div>
       <div id="ai-status-pill" class="aim-status">No key saved · Built-in AI active</div>
+      <div id="ai-saved-badges" class="aim-badges">Saved keys: none yet</div>
 
-      <label class="aim-label" for="ai-provider">AI Provider</label>
+      <label class="aim-label" for="ai-provider">1. Select Provider to Add/Edit Key (Default Brain)</label>
       <select id="ai-provider" class="aim-input">
-        <option value="gemini">Google Gemini (Free tier friendly)</option>
-        <option value="openai">OpenAI</option>
-        <option value="openrouter">OpenRouter</option>
+        <option value="gemini">Google Gemini (Free tier)</option>
+        <option value="groq">Groq (Free &amp; Fast Llama 70B)</option>
+        <option value="openrouter">OpenRouter (Claude/Grok/DeepSeek/Free)</option>
+        <option value="openai">OpenAI (GPT)</option>
+        <option value="xai">xAI (Grok)</option>
+        <option value="deepseek">DeepSeek</option>
       </select>
 
-      <label class="aim-label" for="ai-model">Model</label>
+      <label class="aim-label" for="ai-model">Default Model for Selected Provider</label>
       <input id="ai-model" class="aim-input" type="text" value="gemini-flash-lite-latest" autocomplete="off" spellcheck="false" />
 
-      <label class="aim-label" for="ai-key-input">API Key</label>
+      <label class="aim-label" for="ai-key-input">API Key for Selected Provider</label>
       <div class="aim-key-row">
-        <input id="ai-key-input" class="aim-input" type="password" placeholder="Paste API key here..." autocomplete="off" spellcheck="false" />
+        <input id="ai-key-input" class="aim-input" type="password" placeholder="Paste provider API key..." autocomplete="off" spellcheck="false" />
         <button id="ai-toggle-vis" class="aim-small-btn" type="button" title="Show or hide key">Show</button>
+      </div>
+
+      <div class="aim-divider">2. Assign Different AI Per Survivor (Optional)</div>
+      <div class="aim-surv-grid">
+        <div class="aim-surv-row"><span class="aim-s-name" style="color:#ff7a8a;">Rex</span><select id="ai-surv-prov-Rex" class="aim-mini-sel"><option value="default">Default</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option><option value="openai">OpenAI</option><option value="xai">Grok</option><option value="deepseek">DeepSeek</option></select><input id="ai-surv-mod-Rex" class="aim-mini-in" type="text" placeholder="model (auto)" spellcheck="false" /></div>
+        <div class="aim-surv-row"><span class="aim-s-name" style="color:#68e8b8;">Maya</span><select id="ai-surv-prov-Maya" class="aim-mini-sel"><option value="default">Default</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option><option value="openai">OpenAI</option><option value="xai">Grok</option><option value="deepseek">DeepSeek</option></select><input id="ai-surv-mod-Maya" class="aim-mini-in" type="text" placeholder="model (auto)" spellcheck="false" /></div>
+        <div class="aim-surv-row"><span class="aim-s-name" style="color:#ffd966;">Cole</span><select id="ai-surv-prov-Cole" class="aim-mini-sel"><option value="default">Default</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option><option value="openai">OpenAI</option><option value="xai">Grok</option><option value="deepseek">DeepSeek</option></select><input id="ai-surv-mod-Cole" class="aim-mini-in" type="text" placeholder="model (auto)" spellcheck="false" /></div>
+        <div class="aim-surv-row"><span class="aim-s-name" style="color:#c59cff;">Others</span><select id="ai-surv-prov-Strangers" class="aim-mini-sel"><option value="default">Default</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option><option value="openai">OpenAI</option><option value="xai">Grok</option><option value="deepseek">DeepSeek</option></select><input id="ai-surv-mod-Strangers" class="aim-mini-in" type="text" placeholder="model (auto)" spellcheck="false" /></div>
       </div>
 
       <div class="aim-two-col">
@@ -133,7 +147,6 @@
       </div>
     </div>
   </div>
-
 
   <!-- Tiny AI Status + Call Counter -->
   <div id="ai-status-hud" class="ai-hud off">AI OFF (no key) · 0</div>
