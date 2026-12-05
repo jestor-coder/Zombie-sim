@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { GAME_SECONDS_PER_REAL_SEC, HIGH_QUALITY, START_DAY, START_HOUR, clamp, rng, tileToWorld, worldToTile } from './config.js';
 import { camera, ensureAudio, playSound, renderer, scene } from './engine.js';
-import { DISTRICTS, bedsideLampMat, buildingRoomLights, bulbMat, getDistrictAtTile, intersectionLights, lightPoolMat, roomGlowMats, windowMat } from './world.js';
+import { DISTRICTS, bedsideLampMat, buildingGrid, buildingRoomLights, bulbMat, getDistrictAtTile, intersectionLights, lightPoolMat, roomGlowMats, updateIndoorCutaway, windowMat } from './world.js';
 import { getAmmoForWeapon, getEquippedWeapon } from './weapons.js';
 import { baseStash, homeBase } from './base.js';
 import { damp, getInventoryCount, survivors } from './survivors.js';
@@ -160,15 +160,39 @@ const spGearEl = document.getElementById('sp-gear');
 const spBagEl = document.getElementById('sp-bag');
 const spMatsEl = document.getElementById('sp-mats');
 
+function refreshStatsPanelFor(s) {
+  if (!s) return;
+  const actName = s.dead ? 'DECEASED' : (s.action ? s.action.type.toUpperCase() : 'SCOUT');
+  const sAi = getSurvivorAIConfig(s.name);
+  const provTag = (sAi.enabled || sAi.apiKey.length >= 8) ? ` · ${sAi.shortLabel}` : '';
+  spNameEl.textContent = `${s.name} [${s.roleLabel}${provTag}]`;
+  spHpEl.style.width = `${Math.round(clamp(s.health, 0, 100))}%`;
+  spHngEl.style.width = `${Math.round(clamp(s.hunger, 0, 100))}%`;
+  spThrEl.style.width = `${Math.round(clamp(s.thirst, 0, 100))}%`;
+  spEngEl.style.width = `${Math.round(clamp(s.energy, 0, 100))}%`;
+  spFerEl.style.width = `${Math.round(clamp(s.fear, 0, 100))}%`;
+  const eqW = getEquippedWeapon(s);
+  const eqAm = eqW.ammoType ? getAmmoForWeapon(s, eqW.id) : '∞';
+  const curT = worldToTile(s.x, s.z);
+  const dObj = DISTRICTS.find((d) => d.id === getDistrictAtTile(curT.tx, curT.tz));
+  const infFlag = s.infected ? ` · ☣${s.infectionHours.toFixed(0)}h` : '';
+  spGearEl.textContent = `${eqW.id.toUpperCase()}(${eqAm}) ARM:T${s.armorTier}${infFlag}`;
+  spActEl.textContent = `${actName} · ${dObj ? dObj.id.toUpperCase() : ''}`;
+  spMatsEl.textContent = `W:${s.inventory.wood} S:${s.inventory.scrap} N:${s.inventory.nails} C:${s.inventory.concrete} CL:${s.inventory.cloth} T:${s.inventory.tyres}`;
+  spBagEl.textContent = `BAG:${getInventoryCount(s)}/${s.capacity} BAT:${Math.round(s.battery)}%`;
+}
+
 function setFollowMode(index) {
   camState.followIndex = index;
   camState.followYawOffset = 0;
-  if (index === -1) {
+  if (index === -1 || !survivors[index]) {
+    camState.followIndex = -1;
     camBtnEl.textContent = 'Cam: Free';
     camBtnEl.classList.remove('locked');
     statsPanelEl.style.display = 'none';
     camState.distance = clamp(camState.distance, 12, 96);
     camState.pitch = clamp(camState.pitch, 0.45, 1.35);
+    updateIndoorCutaway(0, 0, 0, 0, -1);
   } else {
     const s = survivors[index];
     camBtnEl.textContent = `Cam: ${s.name}`;
@@ -176,8 +200,12 @@ function setFollowMode(index) {
     statsPanelEl.style.display = 'block';
     camState.followDist = 7.2;
     camState.followPitch = 0.48;
-    // Start smoothly aligned behind survivor's back
     camState.curFollowYaw = s.facing + Math.PI;
+    camState.target.x = s.rig.root.position.x;
+    camState.target.z = s.rig.root.position.z;
+    refreshStatsPanelFor(s);
+    const st = worldToTile(s.x, s.z);
+    updateIndoorCutaway(camera.position.x, camera.position.z, s.x, s.z, buildingGrid[st.tz][st.tx], true);
   }
 }
 
@@ -249,25 +277,9 @@ function updateCamera(dt) {
   camera.up.set(0, 1, 0);
   camera.lookAt(camState.lookTarget);
 
-  // Update compact corner full-stats panel (no giant box over head!)
-  const actName = s.dead ? 'DECEASED' : (s.action ? s.action.type.toUpperCase() : 'SCOUT');
-  const sAi = getSurvivorAIConfig(s.name);
-  spNameEl.textContent = `${s.name} [${s.roleLabel}${sAi.enabled ? ' · ' + sAi.shortLabel : ''}]`;
-  spActEl.textContent = actName;
-  spHpEl.style.width = `${Math.round(clamp(s.health, 0, 100))}%`;
-  spHngEl.style.width = `${Math.round(clamp(s.hunger, 0, 100))}%`;
-  spThrEl.style.width = `${Math.round(clamp(s.thirst, 0, 100))}%`;
-  spEngEl.style.width = `${Math.round(clamp(s.energy, 0, 100))}%`;
-  spFerEl.style.width = `${Math.round(clamp(s.fear, 0, 100))}%`;
-  const eqW = getEquippedWeapon(s);
-  const eqAm = eqW.ammoType ? getAmmoForWeapon(s, eqW.id) : '∞';
   const curT = worldToTile(s.x, s.z);
-  const dObj = DISTRICTS.find((d) => d.id === getDistrictAtTile(curT.tx, curT.tz));
-  const infFlag = s.infected ? ` · ☣${s.infectionHours.toFixed(0)}h` : '';
-  spGearEl.textContent = `${eqW.id.toUpperCase()}(${eqAm}) ARM:T${s.armorTier}${infFlag}`;
-  spActEl.textContent = `${actName} · ${dObj ? dObj.id.toUpperCase() : ''}`;
-  spMatsEl.textContent = `W:${s.inventory.wood} S:${s.inventory.scrap} N:${s.inventory.nails} C:${s.inventory.concrete} CL:${s.inventory.cloth} T:${s.inventory.tyres}`;
-  spBagEl.textContent = `BAG:${getInventoryCount(s)}/${s.capacity} BAT:${Math.round(s.battery)}%`;
+  updateIndoorCutaway(camera.position.x, camera.position.z, s.x, s.z, buildingGrid[curT.tz][curT.tx]);
+  refreshStatsPanelFor(s);
 }
 
 function panByPixels(dx, dy) {
@@ -402,4 +414,4 @@ window.addEventListener('resize', () => {
   renderer.setSize(window.innerWidth, window.innerHeight);
 });
 
-export { applyFreeCamera, camState, currentLampPower, dayCount, setOnDawnCallback, timeOfDaySec, updateCamera, updateDayNight };
+export { applyFreeCamera, camState, currentLampPower, dayCount, refreshStatsPanelFor, setOnDawnCallback, timeOfDaySec, updateCamera, updateDayNight };

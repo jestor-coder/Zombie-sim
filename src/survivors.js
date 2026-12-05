@@ -1291,6 +1291,13 @@ function updateSurvivors(dt, worldState) {
           playSound('eat');
         }
       }
+      // If arriving inside a building that has 0 un-taken supplies left, mark it looted!
+      if (act.target.buildingId >= 0) {
+        const anyLeft = supplies.some((it) => !it.taken && it.buildingId === act.target.buildingId);
+        if (!anyLeft) {
+          markPlaceLooted(s, buildings[act.target.buildingId].name, worldState.dayCount);
+        }
+      }
       clearSurvivorAction(s);
       s.idleTimer = 0.8 + rng() * 1.1;
     } else if (act.type === 'eat') {
@@ -1393,7 +1400,17 @@ function updateSurvivors(dt, worldState) {
           if (item.buildingId >= 0) {
             const anyLeft = supplies.some((it) => !it.taken && it.buildingId === item.buildingId);
             if (!anyLeft) {
-              markPlaceLooted(s, buildings[item.buildingId].name, worldState.dayCount);
+              const emptyName = buildings[item.buildingId].name;
+              markPlaceLooted(s, emptyName, worldState.dayCount);
+              // Also notify any awake teammate currently inside this same emptied building
+              for (const other of survivors) {
+                if (!other.dead && other.id !== s.id) {
+                  const ot = worldToTile(other.x, other.z);
+                  if (buildingGrid[ot.tz][ot.tx] === item.buildingId) {
+                    markPlaceLooted(other, emptyName, worldState.dayCount);
+                  }
+                }
+              }
             }
           }
           playSound('loot');

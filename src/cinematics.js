@@ -1,12 +1,12 @@
 import * as THREE from 'three';
 import { clamp, rng, tileToWorld, worldToTile } from './config.js';
 import { camera, ensureAudio, playSound, renderer } from './engine.js';
-import { TILE_WALL, buildingGrid, mapGrid } from './world.js';
+import { TILE_WALL, buildingGrid, mapGrid, updateIndoorCutaway } from './world.js';
 import { homeBase, raycastWalls } from './base.js';
 import { damp, survivors } from './survivors.js';
 import { zombies } from './zombies.js';
-import { applyFreeCamera, camState, dayCount } from './environment.js';
-import { formatTimestamp } from './ui.js';
+import { applyFreeCamera, camState, dayCount, refreshStatsPanelFor } from './environment.js';
+import { formatTimestamp, getSurvivorAIConfig } from './ui.js';
 
 // === STORY_DIRECTOR ===
 let storyMode = true;
@@ -66,7 +66,10 @@ function setStoryMode(enabled) {
     simTimeScale = 1.0;
     slowMoTimer = 0;
     dayTitleCardEl.classList.remove('show');
-    if (camState.followIndex === -1) applyFreeCamera();
+    if (camState.followIndex === -1) {
+      updateIndoorCutaway(0, 0, 0, 0, -1);
+      applyFreeCamera();
+    }
   } else {
     directorState.shotElapsed = 99;
     showDayTitleCard(`DAY ${dayCount}`, 'STORY MODE');
@@ -152,6 +155,8 @@ const directorState = {
   fightHoldTimer: 0,
   fightSideSign: 1,
   fightYaw: 0,
+  fightIndoorYaw: null,
+  lastCutawayBId: -1,
   lastFightMid: new THREE.Vector3(-46.5, 0.95, 44.5),
   lastFightDist: 6.0,
   pendingEvent: null,
@@ -168,15 +173,41 @@ function isSurvivorAwake(s) {
   return Boolean(s && !s.dead && !s.sleepingBed && !(s.action && s.action.type === 'sleep'));
 }
 
-function getNextAwakeSurvivorInOrder() {
+function isSurvivorOutdoors(s) {
+  if (!s) return false;
+  const t = worldToTile(s.x, s.z);
+  return buildingGrid[t.tz][t.tx] < 0;
+}
+
+function formatSurvivorTag(s) {
+  const sAi = getSurvivorAIConfig(s.name);
+  const provTag = (sAi.enabled || sAi.apiKey.length >= 8) ? ` · ${sAi.shortLabel}` : '';
+  return `${s.name} [${s.roleLabel}${provTag}]`;
+}
+
+// Strict rotation Rex -> Maya -> Cole -> repeat: prefers OUTDOORS awake survivors; uses dollhouse indoors ONLY if nobody awake is outside!
+function getNextAwakeSurvivorInOrder(excludeId = -1) {
   if (!survivors.length) return null;
+  const awakeList = survivors.filter((s) => isSurvivorAwake(s));
+  if (!awakeList.length) return null;
+
+  const outdoorAwake = awakeList.filter((s) => isSurvivorOutdoors(s));
+  const pool = outdoorAwake.length > 0 ? outdoorAwake : awakeList;
+
+  // Advance cursor strictly through survivors in order Rex -> Maya -> Cole -> repeat
+  let fallbackCandidate = null;
   for (let tries = 0; tries < survivors.length; tries++) {
     const idx = directorState.rotationCursor % survivors.length;
     directorState.rotationCursor = (idx + 1) % survivors.length;
     const s = survivors[idx];
-    if (isSurvivorAwake(s)) return s;
+    if (!pool.includes(s)) continue;
+    if (s.id === excludeId && pool.length > 1) {
+      if (!fallbackCandidate) fallbackCandidate = s;
+      continue;
+    }
+    return s;
   }
-  return null;
+  return fallbackCandidate || pool[0];
 }
 
 function findActiveFightPair() {
@@ -218,6 +249,30 @@ function getSubjectPos(s, fallback) {
   return { x: fallback.x, y: fallback.y || 1.0, z: fallback.z, facing: 0 };
 }
 
+const INDOOR_DIAGONAL_YAWS = [Math.PI * 0.25, Math.PI * 0.75, -Math.PI * 0.75, -Math.PI * 0.25];
+
+function pickClearestIndoorDiagonalYaw(midX, midZ, sx, sz, zx, zz, dist) {
+  let bestYaw = INDOOR_DIAGONAL_YAWS[0];
+  let bestScore = Infinity;
+  for (const yaw of INDOOR_DIAGONAL_YAWS) {
+    const cx = midX + Math.sin(yaw) * dist;
+    const cz = midZ + Math.cos(yaw) * dist;
+    let score = 0;
+    // Prefer camera looking cleanly into the room with fewest walls between camera and BOTH survivor + zombie
+    const hitS = raycastWalls(sx, sz, cx, cz, false);
+    const hitZ = raycastWalls(zx, zz, cx, cz, false);
+    if (hitS.hit) score += 2.0 + (1.0 - clamp(hitS.dist / Math.max(1, dist), 0, 1));
+    if (hitZ.hit) score += 2.0 + (1.0 - clamp(hitZ.dist / Math.max(1, dist), 0, 1));
+    const ct = worldToTile(cx, cz);
+    if (mapGrid[ct.tz][ct.tx] === TILE_WALL) score += 1.5;
+    if (score < bestScore) {
+      bestScore = score;
+      bestYaw = yaw;
+    }
+  }
+  return bestYaw;
+}
+
 function shotFightMidLow(ctx) {
   const s = ctx.subject;
   const z = ctx.other;
@@ -231,21 +286,43 @@ function shotFightMidLow(ctx) {
     const dx = zx - sx;
     const dz = zz - sz;
     const gap = Math.hypot(dx, dz);
+    const mt = worldToTile(midX, midZ);
+    const st = worldToTile(sx, sz);
+    const indoors = buildingGrid[mt.tz][mt.tx] >= 0 || buildingGrid[st.tz][st.tx] >= 0;
+
+    ctx.lastFightMid.set(midX, 0.95, midZ);
+
+    if (indoors) {
+      // Indoor fight: 5.8m dollhouse height, aim at midpoint, lock clearest of 4 diagonal yaws for entire fight!
+      const dist = clamp(gap * 1.45 + 3.2, 5.2, 9.2);
+      if (ctx.fightIndoorYaw === null) {
+        ctx.fightIndoorYaw = pickClearestIndoorDiagonalYaw(midX, midZ, sx, sz, zx, zz, dist);
+      }
+      ctx.lastFightDist = dist;
+      ctx.fightYaw = ctx.fightIndoorYaw;
+      return {
+        pos: new THREE.Vector3(midX + Math.sin(ctx.fightIndoorYaw) * dist, 5.8, midZ + Math.cos(ctx.fightIndoorYaw) * dist),
+        look: new THREE.Vector3(midX, 0.95, midZ)
+      };
+    }
+
+    // Outdoor fight: mid-low ~1.3m side-on shot keeping BOTH survivor & zombie in frame!
     const dist = clamp(gap * 1.6, 4.2, 10.0);
     const lineAng = Math.atan2(dx, dz);
     const sideAng = lineAng + (Math.PI * 0.5) * ctx.fightSideSign;
-    ctx.lastFightMid.set(midX, 0.95, midZ);
     ctx.lastFightDist = dist;
     ctx.fightYaw = sideAng;
     return {
-      pos: new THREE.Vector3(midX + Math.sin(sideAng) * dist, 1.35, midZ + Math.cos(sideAng) * dist),
+      pos: new THREE.Vector3(midX + Math.sin(sideAng) * dist, 1.3, midZ + Math.cos(sideAng) * dist),
       look: new THREE.Vector3(midX, 0.95, midZ)
     };
   }
   const p = getSubjectPos(s, ctx.lastFightMid);
-  const dist = clamp(ctx.lastFightDist, 4.4, 8.0);
+  const pt = worldToTile(p.x, p.z);
+  const indoors = buildingGrid[pt.tz][pt.tx] >= 0;
+  const dist = clamp(ctx.lastFightDist, 4.4, 8.2);
   return {
-    pos: new THREE.Vector3(p.x + Math.sin(ctx.fightYaw) * dist, 1.35, p.z + Math.cos(ctx.fightYaw) * dist),
+    pos: new THREE.Vector3(p.x + Math.sin(ctx.fightYaw) * dist, indoors ? 5.8 : 1.3, p.z + Math.cos(ctx.fightYaw) * dist),
     look: new THREE.Vector3(p.x, 0.95, p.z)
   };
 }
@@ -320,9 +397,10 @@ function switchToFollowSurvivor(s, titleOverride = null, subOverride = null) {
   ds.hardCut = true;
   const actLabel = s.action ? s.action.type : 'scouting';
   setCaption(
-    titleOverride || `${s.name} [${s.roleLabel}]`,
+    titleOverride || formatSurvivorTag(s),
     subOverride || `${actLabel} · HP ${Math.round(s.health)} · Water ${Math.round(s.thirst)}%`
   );
+  refreshStatsPanelFor(s);
 }
 
 function updateStoryDirector(dt) {
@@ -367,9 +445,16 @@ function updateStoryDirector(dt) {
     } else {
       ds.fightHoldTimer -= dt;
       if (ds.fightHoldTimer <= 0) {
-        const nextAwake = isSurvivorAwake(curS) ? curS : getNextAwakeSurvivorInOrder();
+        ds.fightIndoorYaw = null;
+        const nextAwake = getNextAwakeSurvivorInOrder(curS ? curS.id : -1);
         if (nextAwake) switchToFollowSurvivor(nextAwake);
-        else ds.shotType = 'nightBaseWide';
+        else {
+          ds.shotType = 'nightBaseWide';
+          ds.subject = null;
+          ds.other = null;
+          ds.hardCut = true;
+          setCaption(`NIGHT ${dayCount}`, 'All survivors asleep inside base');
+        }
       }
     }
   } else if (activeFight || pendingFight) {
@@ -381,12 +466,14 @@ function updateStoryDirector(dt) {
     ds.other = fZmb || null;
     ds.fightHoldTimer = FIGHT_HOLD_AFTER_SEC;
     ds.fightSideSign = rng() < 0.5 ? 1 : -1;
+    ds.fightIndoorYaw = null;
     ds.shotElapsed = 0;
     ds.hardCut = true;
     setCaption(
-      (pe && pe.captionTitle) || `${fSub.name} IN COMBAT`,
+      (pe && pe.captionTitle) || `${formatSurvivorTag(fSub)} · COMBAT`,
       (pe && pe.captionSub) || 'Engaging zombie threat'
     );
+    refreshStatsPanelFor(fSub);
     ds.pendingEvent = null;
   } else if (pe && ds.eventHoldTimer <= 0) {
     ds.pendingEvent = null;
@@ -417,7 +504,7 @@ function updateStoryDirector(dt) {
         }
       }
     } else if (!currentValid || ds.shotElapsed >= IDLE_ROTATE_SEC) {
-      const nextS = getNextAwakeSurvivorInOrder();
+      const nextS = getNextAwakeSurvivorInOrder(ds.subject ? ds.subject.id : -1);
       if (nextS) {
         switchToFollowSurvivor(nextS);
       } else if (ds.shotType !== 'nightBaseWide') {
@@ -444,11 +531,19 @@ function updateStoryDirector(dt) {
     clamp(desired.pos.x, -84, 84), Math.max(1.0, desired.pos.y), clamp(desired.pos.z, -84, 84)
   );
 
+  const lookTile = worldToTile(desired.look.x, desired.look.z);
+  const activeBId = ds.shotType === 'nightBaseWide' ? -1 : buildingGrid[lookTile.tz][lookTile.tx];
   if (ds.hardCut) {
     ds.curPos.set(safe.x, safe.y, safe.z);
     ds.curLook.copy(desired.look);
+    ds.lastCutawayBId = activeBId;
+    updateIndoorCutaway(safe.x, safe.z, desired.look.x, desired.look.z, activeBId, true);
     ds.hardCut = false;
   } else {
+    if (activeBId !== ds.lastCutawayBId) {
+      ds.lastCutawayBId = activeBId;
+      updateIndoorCutaway(safe.x, safe.z, desired.look.x, desired.look.z, activeBId, true);
+    }
     const ease = Math.min(1, dt * 4.2);
     ds.curPos.x += (safe.x - ds.curPos.x) * ease;
     ds.curPos.y += (safe.y - ds.curPos.y) * Math.min(1, dt * 3.4);

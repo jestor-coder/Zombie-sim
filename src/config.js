@@ -12,7 +12,7 @@ const AI_PROVIDERS = {
   },
   groq: {
     id: 'groq',
-    label: 'Groq (Free & Fast 70B)',
+    label: 'Groq (Free & Fast gpt-oss)',
     short: 'GRQ',
     defaultModel: 'openai/gpt-oss-120b',
     endpoint: 'https://api.groq.com/openai/v1/chat/completions',

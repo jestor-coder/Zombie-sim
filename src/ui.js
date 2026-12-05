@@ -215,7 +215,55 @@ function saveAISettings(next) {
   try {
     window.localStorage.setItem(AI_STORAGE_KEY, JSON.stringify(cachedAISettings));
   } catch { /* ignore private browsing quota errors */ }
-  syncAIKeyUI();
+  
+async function fetchLiveModelsForProvider(prov, apiKey) {
+  if (prov === 'gemini') {
+    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
+      headers: { 'x-goog-api-key': apiKey }
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    return (data.models || [])
+      .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+      .map((m) => String(m.name || '').replace(/^models\//, ''))
+      .filter(Boolean);
+  }
+  const pMeta = AI_PROVIDERS[prov];
+  const baseEndpoint = pMeta?.endpoint || 'https://api.openai.com/v1/chat/completions';
+  const modelsUrl = baseEndpoint.replace(/\/chat\/completions$/, '/models');
+  const res = await fetch(modelsUrl, {
+    headers: { Authorization: `Bearer ${apiKey}` }
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  return (data.data || []).map((m) => m.id).filter(Boolean);
+}
+
+if (aiListModelsBtnEl) {
+  aiListModelsBtnEl.addEventListener('click', async () => {
+    const prov = aiProviderEl ? aiProviderEl.value : 'gemini';
+    const apiKey = (aiKeyInputEl ? aiKeyInputEl.value : '').trim();
+    if (apiKey.length < 8) {
+      if (aiTestMsgEl) aiTestMsgEl.textContent = `Paste a ${AI_PROVIDERS[prov].label} key first.`;
+      return;
+    }
+    if (aiTestMsgEl) aiTestMsgEl.textContent = `Fetching live ${AI_PROVIDERS[prov].short} models...`;
+    try {
+      const ids = await fetchLiveModelsForProvider(prov, apiKey);
+      const preview = ids.slice(0, 10).join(', ');
+      if (aiTestMsgEl) {
+        aiTestMsgEl.textContent = ids.length
+          ? `${AI_PROVIDERS[prov].short} (${ids.length}): ${preview}${ids.length > 10 ? ' ...' : ''}`
+          : `${AI_PROVIDERS[prov].short}: 0 models returned.`;
+      }
+      playSound('loot');
+    } catch (err) {
+      if (aiTestMsgEl) aiTestMsgEl.textContent = `List failed (${err.message || 'network'}).`;
+    }
+  });
+}
+
+syncAIKeyUI();
 }
 
 function clearAISettings() {
@@ -241,6 +289,7 @@ const aiEnabledEl = document.getElementById('ai-enabled');
 const aiTestMsgEl = document.getElementById('ai-test-msg');
 const aiSaveBtnEl = document.getElementById('ai-save-btn');
 const aiTestBtnEl = document.getElementById('ai-test-btn');
+const aiListModelsBtnEl = document.getElementById('ai-list-models-btn');
 const aiClearBtnEl = document.getElementById('ai-clear-btn');
 
 // Working draft of keys while modal is open so switching providers in dropdown saves each key cleanly!

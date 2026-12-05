@@ -185,18 +185,26 @@ async function callProviderOnce(provider, model, apiKey, systemPrompt, userPromp
     headers['HTTP-Referer'] = window.location.origin || 'https://localhost';
     headers['X-Title'] = 'Zombie Survival Sim';
   }
+  // === GROQ_GPT_OSS_JSON_FIX === (gpt-oss spends tokens on reasoning; low effort + 700 max_tokens + json_object fixes empty replies!)
+  const payload = {
+    model,
+    max_tokens: provider === 'groq' ? 700 : 320,
+    temperature: 0.72,
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt }
+    ]
+  };
+  if (provider === 'groq') {
+    payload.response_format = { type: 'json_object' };
+    if (/gpt-oss/i.test(model)) {
+      payload.reasoning_effort = 'low';
+    }
+  }
   const res = await fetch(url, {
     method: 'POST',
     headers,
-    body: JSON.stringify({
-      model,
-      max_tokens: 280,
-      temperature: 0.72,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt }
-      ]
-    })
+    body: JSON.stringify(payload)
   });
   if (!res.ok) {
     const bodyText = await res.text().catch(() => '');
@@ -206,7 +214,9 @@ async function callProviderOnce(provider, model, apiKey, systemPrompt, userPromp
     throw err;
   }
   const data = await res.json();
-  return data?.choices?.[0]?.message?.content || '';
+  const choice = data?.choices?.[0];
+  const content = choice?.message?.content;
+  return typeof content === 'string' ? content.trim() : '';
 }
 
 async function sendRateLimitedAIRequest(s, sCfg, bucket, systemPrompt, userPrompt, tagLabel) {
@@ -344,6 +354,10 @@ function processAllProviderQueues(worldState) {
       sendRateLimitedAIRequest(s, sCfg, bucket, sysPrompt, userPrompt, tag)
         .then(({ raw, model }) => {
           if (s.dead) return;
+          if (!raw || !raw.trim()) {
+            appendDebugLog(`ERR ← empty reply (${s.name} [${sCfg.shortLabel}:${model}])`, 'Empty content returned — falling back to rule brain.');
+            return;
+          }
           appendDebugLog(`REPLY ← ${s.name} [${sCfg.shortLabel}:${model}]`, raw);
           const parsed = parseAIJsonReply(raw);
           if (!parsed) {
@@ -385,6 +399,11 @@ function processAllProviderQueues(worldState) {
 
       sendRateLimitedAIRequest(s, sCfg, bucket, sysPrompt, userPrompt, `[DIARY D${dayNum}]`)
         .then(({ raw, model }) => {
+          if (!raw || !raw.trim()) {
+            appendDebugLog(`ERR ← empty reply (${s.name} [${sCfg.shortLabel}:${model}] diary)`, 'Empty content — using fallback diary.');
+            writeFallbackNightDiary(s, dayNum);
+            return;
+          }
           appendDebugLog(`DIARY ← ${s.name} [${sCfg.shortLabel}:${model}]`, raw);
           const parsed = parseAIJsonReply(raw);
           if (parsed && parsed.diary && s.memory) {

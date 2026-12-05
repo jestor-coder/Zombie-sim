@@ -477,7 +477,7 @@ for (const w of innerWallInstances) {
   ];
   for (const [dx, dz, ox, oz, horiz] of dirs) {
     if (isSameBuildingWallOrDoor(w.tx + dx, w.tz + dz, bId)) {
-      innerSegments.push({ x: x + ox, z: z + oz, horiz });
+      innerSegments.push({ x: x + ox, z: z + oz, horiz, buildingId: bId });
     }
   }
 }
@@ -535,10 +535,13 @@ if (trimInst.instanceColor) trimInst.instanceColor.needsUpdate = true;
 worldGroup.add(extArmInst, extPillarInst, plinthInst, trimInst);
 
 // Thin inner partition walls + cozy wood baseboards
+let innerArmInst = null;
+let innerCapInst = null;
+let innerPostInst = null;
 if (innerSegments.length) {
   const innerMat = new THREE.MeshLambertMaterial({ color: 0xeee8dc, map: texPlasterWall });
-  const innerArmInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.54, INNER_H, 0.17), innerMat, innerSegments.length);
-  const innerCapInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.54, 0.08, 0.20), new THREE.MeshLambertMaterial({ color: 0x7d6552 }), innerSegments.length);
+  innerArmInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.54, INNER_H, 0.17), innerMat, innerSegments.length);
+  innerCapInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.54, 0.08, 0.20), new THREE.MeshLambertMaterial({ color: 0x7d6552 }), innerSegments.length);
   innerArmInst.castShadow = HIGH_QUALITY;
   innerArmInst.receiveShadow = HIGH_QUALITY;
   innerSegments.forEach((s, i) => {
@@ -555,7 +558,7 @@ if (innerSegments.length) {
   innerArmInst.instanceMatrix.needsUpdate = true;
   innerCapInst.instanceMatrix.needsUpdate = true;
 
-  const innerPostInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.20, INNER_H, 0.20), innerMat, innerPillars.length);
+  innerPostInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.20, INNER_H, 0.20), innerMat, innerPillars.length);
   innerPillars.forEach((w, i) => {
     const { x, z } = tileToWorld(w.tx, w.tz);
     dummy.position.set(x, INNER_H * 0.5 + 0.06, z);
@@ -855,6 +858,9 @@ function addFurnitureInst(list, geo, mat, yOffset) {
 }
 
 // Open 3-Tier Display Shelves (slender posts + 3 open planks + decorative lower-tier goods!)
+let shelfPostInst = null;
+let shelfTierInst = null;
+let shelfDecorInst = null;
 if (furnitureInstances.shelf.length) {
   const shList = furnitureInstances.shelf;
   const postMat = new THREE.MeshLambertMaterial({ color: 0x5c4b3c });
@@ -862,6 +868,9 @@ if (furnitureInstances.shelf.length) {
   const postInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.055, 1.12, 0.055), postMat, shList.length * 4);
   const tierInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.84, 0.05, 0.56), plankMat, shList.length * 3);
   const decorInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.14, 0.16, 0.14), new THREE.MeshLambertMaterial({ color: 0xffffff }), shList.length * 4);
+  shelfPostInst = postInst;
+  shelfTierInst = tierInst;
+  shelfDecorInst = decorInst;
 
   const decorColors = {
     grocery:  [0xf27d42, 0x4eb5f1, 0x73c96b, 0xf5d15b],
@@ -1458,6 +1467,124 @@ for (const [tx, tz, ry] of [
   tryPlaceClutter(tx, tz, 'barrier', ry, 0.85, 1.2, 1.2, 0.7, makeBarrierFallback, false);
 }
 
+// === INDOOR_CUTAWAY === (Hides/lowers blocking interior/exterior walls & tall shelves while indoors — runs ONLY on shot/building change, NOT per frame!)
+const cutawayByBuilding = new Map();
+function _regCutaway(bId, inst, idx, x, z, hideOnly, isExterior, stubH = 0.14) {
+  if (!inst || bId < 0) return;
+  if (!cutawayByBuilding.has(bId)) cutawayByBuilding.set(bId, []);
+  const baseMat = new THREE.Matrix4();
+  inst.getMatrixAt(idx, baseMat);
+  cutawayByBuilding.get(bId).push({ inst, idx, x, z, baseMat, hideOnly, isExterior, stubH });
+}
+
+extWallSegments.forEach((s, i) => {
+  _regCutaway(s.buildingId, extArmInst, i, s.x, s.z, false, true, 0.14);
+  _regCutaway(s.buildingId, trimInst, i, s.x, s.z, true, true);
+});
+extPillars.forEach((w, i) => {
+  const { x, z } = tileToWorld(w.tx, w.tz);
+  _regCutaway(w.buildingId, extPillarInst, i, x, z, false, true, 0.14);
+});
+if (innerArmInst && innerCapInst) {
+  innerSegments.forEach((s, i) => {
+    _regCutaway(s.buildingId, innerArmInst, i, s.x, s.z, false, false, 0.15);
+    _regCutaway(s.buildingId, innerCapInst, i, s.x, s.z, true, false);
+  });
+}
+if (innerPostInst) {
+  innerPillars.forEach((w, i) => {
+    const { x, z } = tileToWorld(w.tx, w.tz);
+    _regCutaway(w.buildingId, innerPostInst, i, x, z, false, false, 0.15);
+  });
+}
+doors.forEach((dr, i) => {
+  const { x, z } = tileToWorld(dr.tx, dr.tz);
+  _regCutaway(dr.buildingId, doorLintelInst, i, x, z, true, dr.isExterior);
+});
+windowPanes.forEach((wp, i) => {
+  const { x, z } = tileToWorld(wp.tx, wp.tz);
+  _regCutaway(wp.buildingId, windowInst, i, x, z, true, true);
+  _regCutaway(wp.buildingId, windowFrameInst, i, x, z, true, true);
+});
+if (shelfPostInst && shelfTierInst && shelfDecorInst) {
+  furnitureInstances.shelf.forEach((sh, i) => {
+    const { x, z } = tileToWorld(sh.tx, sh.tz);
+    for (let k = 0; k < 4; k++) {
+      _regCutaway(sh.buildingId, shelfPostInst, i * 4 + k, x, z, true, false);
+      _regCutaway(sh.buildingId, shelfDecorInst, i * 4 + k, x, z, true, false);
+    }
+    for (let k = 0; k < 3; k++) {
+      _regCutaway(sh.buildingId, shelfTierInst, i * 3 + k, x, z, true, false);
+    }
+  });
+}
+
+let _lastCutawayKey = 'out';
+let _activeCutawayEntries = [];
+const _cwPos = new THREE.Vector3();
+const _cwQuat = new THREE.Quaternion();
+const _cwScale = new THREE.Vector3();
+const _cwMat = new THREE.Matrix4();
+
+function updateIndoorCutaway(camX, camZ, focusX, focusZ, buildingId, force = false) {
+  const bId = typeof buildingId === 'number' ? buildingId : -1;
+  const key = bId < 0
+    ? 'out'
+    : `${bId}:${Math.round(camX / 2.5)}:${Math.round(camZ / 2.5)}:${Math.round(focusX / 2.5)}:${Math.round(focusZ / 2.5)}`;
+  if (!force && key === _lastCutawayKey) return;
+  _lastCutawayKey = key;
+
+  const touchedInsts = new Set();
+  // Restore previous cutaway instances
+  for (const e of _activeCutawayEntries) {
+    e.inst.setMatrixAt(e.idx, e.baseMat);
+    touchedInsts.add(e.inst);
+  }
+  _activeCutawayEntries = [];
+
+  if (bId >= 0) {
+    const entries = cutawayByBuilding.get(bId);
+    const b = buildings[bId];
+    if (entries && b) {
+      const bCenter = tileToWorld(b.x + (b.w - 1) * 0.5, b.z + (b.d - 1) * 0.5);
+      const vx = camX - focusX;
+      const vz = camZ - focusZ;
+      const vLen = Math.max(0.01, Math.hypot(vx, vz));
+      const vLenSq = vLen * vLen;
+      const cvx = camX - bCenter.x;
+      const cvz = camZ - bCenter.z;
+
+      for (const e of entries) {
+        const dx = e.x - focusX;
+        const dz = e.z - focusZ;
+        const t = (dx * vx + dz * vz) / vLenSq;
+        const perp = Math.abs(dx * vz - dz * vx) / vLen;
+        const betweenCamAndSubject = t > 0.02 && t < 1.08 && perp < 4.2;
+        const frontFacade = e.isExterior && ((e.x - bCenter.x) * cvx + (e.z - bCenter.z) * cvz) > 0.4;
+
+        if (betweenCamAndSubject || frontFacade) {
+          if (e.hideOnly) {
+            _cwMat.makeScale(0.0001, 0.0001, 0.0001);
+            _cwMat.setPosition(0, -50, 0);
+          } else {
+            e.baseMat.decompose(_cwPos, _cwQuat, _cwScale);
+            _cwScale.y = e.stubH;
+            _cwPos.y = 0.22;
+            _cwMat.compose(_cwPos, _cwQuat, _cwScale);
+          }
+          e.inst.setMatrixAt(e.idx, _cwMat);
+          touchedInsts.add(e.inst);
+          _activeCutawayEntries.push(e);
+        }
+      }
+    }
+  }
+
+  for (const inst of touchedInsts) {
+    inst.instanceMatrix.needsUpdate = true;
+  }
+}
+
 export {
   DISTRICTS, POLICE_ARMOURY_DOOR, STARTER_BASE_NAME,
   TILE_DOOR, TILE_FLOOR, TILE_GRASS, TILE_PARK_PATH, TILE_ROAD, TILE_SIDEWALK, TILE_WALL,
@@ -1466,6 +1593,6 @@ export {
   doors, dummy, extWallSegments, farmWaterPumpTile, forestWoodSpots, getDistrictAtTile, getDistrictAtWorld,
   intersectionLights, lightPoolMat, lockedDoors, makeContactShadow, mapGrid,
   poleInst, roomGlowMats, shelfSpots, swappableProps, tmpColor,
-  updateBuildingRoofs, updateDistrictChunks, updateGasCanopyFade, validLights,
+  updateBuildingRoofs, updateDistrictChunks, updateGasCanopyFade, updateIndoorCutaway, validLights,
   windowMat, worldGroup
 };
