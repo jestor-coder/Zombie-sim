@@ -173,6 +173,20 @@ function runCloseRangeVerbNow(s, verb, target, args, worldState, onHeardInterrup
     let item = String(args.item || args.offer || '').toLowerCase();
     if (item === 'medkit') item = 'bandage';
     if (!item || !(s.inventory[item] > 0)) return { status: 'invalid', reason: `You do not have ${item}` };
+    // === FIX_V098_6_GIVE_LOOP_GUARD === (Block repeat give of same item to same person within 3 game hours!)
+    const nowGSec = (worldState.dayCount || dayCount) * 86400 + (worldState.hour || 8) * 3600;
+    if (!Array.isArray(s.recentGiveLog)) s.recentGiveLog = [];
+    if (verb === 'give') {
+      const dup = s.recentGiveLog.find((g) => g.item === item && g.targetId === target.id && (nowGSec - g.gameSec) < 10800);
+      if (dup) {
+        return { status: 'invalid', reason: `Already gave ${item} to ${target.name} within the last 3 hours — pick a different action!` };
+      }
+      s.recentGiveLog.push({ item, targetId: target.id, gameSec: nowGSec });
+      if (s.recentGiveLog.length > 10) s.recentGiveLog.shift();
+      if (!Array.isArray(s.recentGivePairs)) s.recentGivePairs = [];
+      s.recentGivePairs.push(`give(${item}→${target.name})`);
+      if (s.recentGivePairs.length > 6) s.recentGivePairs.shift();
+    }
     s.inventory[item]--;
     target.inventory[item] = (target.inventory[item] || 0) + 1;
     recordPermanentMemory(s, `Shared ${item} with ${target.name}.`, dayNum);
@@ -372,6 +386,14 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     const targetName = args.survivor || args.target || args.to || args.with || args.from;
     const target = findSurvivorByName(targetName, s.id);
     if (!target) return { status: 'invalid', reason: `Survivor "${targetName || ''}" not found` };
+    if (verb === 'give') {
+      let gItem = String(args.item || args.offer || '').toLowerCase();
+      if (gItem === 'medkit') gItem = 'bandage';
+      const nowGSec = (worldState.dayCount || dayCount) * 86400 + (worldState.hour || 8) * 3600;
+      if (Array.isArray(s.recentGiveLog) && s.recentGiveLog.some((g) => g.item === gItem && g.targetId === target.id && (nowGSec - g.gameSec) < 10800)) {
+        return { status: 'invalid', reason: `Already gave ${gItem} to ${target.name} within the last 3 hours — pick a different action!` };
+      }
+    }
     const dist = Math.hypot(target.x - s.x, target.z - s.z);
     if (dist <= 3.4) {
       return runCloseRangeVerbNow(s, verb, target, args, worldState, onHeardInterruptFn);
@@ -650,6 +672,8 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
       if (dr) return { status: 'action', action: { type: 'barricade', target: { kind: 'door', obj: dr } } };
       const wn = homeBase.windows.find((w) => !w.barricade || w.barricade.hp < w.barricade.maxHp);
       if (wn) return { status: 'action', action: { type: 'barricade', target: { kind: 'window', obj: wn } } };
+      const missBp = baseBlueprints.find((bp) => !structures.some((st) => st.hp > 0 && st.tx === bp.tx && st.tz === bp.tz && st.type === bp.structureType) && hasResources(s, bp.cost));
+      if (missBp) return { status: 'action', action: { type: 'build', target: { ...missBp } } };
     }
     return { status: 'invalid', reason: 'No damaged structures or open base doors/windows to repair' };
   }

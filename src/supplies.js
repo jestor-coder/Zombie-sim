@@ -224,6 +224,8 @@ function spawnGroundSupply(tx, tz, type, buildingId = -1, labelHint = 'the stree
 let backpacksSpawned = 0;
 let hwIdx = 0;
 let mallIdx = 0;
+let barnAxePlaced = false;
+let farmAxePlaced = false;
 let policeIdx = 0;
 let hospIdx = 0;
 let armyIdx = 0;
@@ -268,10 +270,17 @@ for (const sh of shelfSpots) {
       spawnSupplyOnShelf(sh, bA, 0);
       spawnSupplyOnShelf(sh, bB, 1);
     }
+  // === FIX_V098_2_GUARANTEED_AXES_AND_HINT === (Guarantee 1 Fire Axe in Red Barn and 1 in Edgewater Farmhouse!)
   } else if (sh.buildingType === 'farmhouse' || sh.buildingType === 'barn') {
-    // Edgewater Farm: food, water, Fire Axe, wood, concrete!
-    spawnSupplyOnShelf(sh, sh.buildingType === 'barn' ? pick(['wood', 'concrete', 'axe', 'wood']) : 'food', 0);
-    spawnSupplyOnShelf(sh, sh.buildingType === 'barn' ? pick(['wood', 'concrete', 'food']) : 'water', 1);
+    if (sh.buildingType === 'barn') {
+      const slot0 = !barnAxePlaced ? (barnAxePlaced = true, 'axe') : pick(['wood', 'concrete', 'axe', 'wood']);
+      spawnSupplyOnShelf(sh, slot0, 0);
+      spawnSupplyOnShelf(sh, pick(['wood', 'concrete', 'food']), 1);
+    } else {
+      const slot0 = !farmAxePlaced ? (farmAxePlaced = true, 'axe') : 'food';
+      spawnSupplyOnShelf(sh, slot0, 0);
+      spawnSupplyOnShelf(sh, 'water', 1);
+    }
   } else if (sh.buildingType === 'mall') {
     // Small Mall: Axes, Backpacks, scarce Wood, Bandages, Food, Water!
     const mA = ['axe', 'backpack', 'wood', 'backpack', 'food', 'wood', 'axe', 'bandage'][mallIdx % 8];

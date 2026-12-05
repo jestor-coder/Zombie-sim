@@ -310,16 +310,17 @@ function spawnDistrictGarrisons() {
       createZombieEntityAt(p.x, p.z, 'soldier');
     }
   }
-  // 2. St. Jude Hospital (6 zombies inside wards & hallway — risky antibiotics run!)
-  const hospTiles = [[20, 54], [26, 54], [30, 54], [24, 49], [28, 59], [20, 60]];
+  // === FIX_V098_9_DAY1_WARMUP === (Warm-up Day 1: halve Hospital & Police starter spawns so Day 1 is survivable!)
+  // 2. St. Jude Hospital (3 zombies on Day 1 instead of 6)
+  const hospTiles = [[20, 54], [26, 54], [28, 59]];
   for (const [tx, tz] of hospTiles) {
     if (isWalkable(tx, tz, false)) {
       const p = tileToWorld(tx, tz);
       createZombieEntityAt(p.x, p.z, rng() < 0.4 ? 'fast' : 'shambler');
     }
   }
-  // 3. Police Station (3 zombies patrolling outside/lobby)
-  for (const [tx, tz] of [[52, 106], [58, 108], [47, 103]]) {
+  // 3. Police Station (1 zombie on Day 1 instead of 3)
+  for (const [tx, tz] of [[52, 106]]) {
     if (isWalkable(tx, tz, false)) {
       const p = tileToWorld(tx, tz);
       createZombieEntityAt(p.x, p.z, 'shambler');
@@ -455,7 +456,8 @@ function updateZombieSpawns(hour) {
       waveSize = isMid ? 6 : 11;
       heavyChance = 0.20;
     } else {
-      waveSize = isMid ? 4 : Math.min(8, 2 + dayCount);
+      // === FIX_V098_9_DAY1_WARMUP === (Night 1 = 2, Night 2 = 3, ramping to full 5+ by Day 3!)
+      waveSize = isMid ? 4 : (nightNum <= 1 ? 2 : nightNum === 2 ? 3 : Math.min(8, 2 + nightNum));
       heavyChance = isWeeklySurge ? 0.25 : 0.0;
     }
     if (isWeeklySurge && !isFinalSiege) waveSize += 4;

@@ -1,6 +1,6 @@
 import {
   AI_DEFAULT_COOLDOWN_SEC, AI_INTERRUPT_COOLDOWN_MS, AI_MAX_CALLS_PER_MIN, AI_MIN_GAP_MS,
-  AI_PROVIDERS, DEBUG_MODE, pick, worldToTile
+  AI_PROVIDERS, DEBUG_MODE, pick, tileToWorld, worldToTile
 } from './config.js';
 import { POLICE_ARMOURY_DOOR, STARTER_BASE_NAME, buildings, farmWaterPumpTile } from './world.js';
 import { MATERIAL_KEYS } from './supplies.js';
@@ -91,53 +91,89 @@ function getBucketWaitMs(bucket, now) {
   return waitMs;
 }
 
-// === FIX_V097_8_GROQ_429_GEMINI_FALLBACK === (When Groq hits 429, route survivor's next call to Gemini until Groq cools down!)
+// === FIX_V097_8_GROQ_429_GEMINI_FALLBACK & FIX_V098_4_AI_FALLBACK_AND_SPACING ===
+// Routes Groq 429s to Gemini Flash-Lite, and if main Gemini is ALSO paused, falls back to gemini-3.5-flash-lite (separate quota bucket)!
+function pickBestGeminiFallbackCfg(baseCfg, gemKey) {
+  const now = Date.now();
+  const gemBucket = getProviderBucket('gemini');
+  if (gemBucket.pausedUntilMs > now) {
+    return {
+      ...baseCfg,
+      provider: 'gemini',
+      bucketKey: 'gemini_alt',
+      model: 'gemini-3.5-flash-lite',
+      apiKey: gemKey,
+      shortLabel: 'GEM35'
+    };
+  }
+  return {
+    ...baseCfg,
+    provider: 'gemini',
+    bucketKey: 'gemini',
+    model: 'gemini-flash-lite-latest',
+    apiKey: gemKey,
+    shortLabel: 'GEM*'
+  };
+}
+
 function resolveEffectiveAIConfig(survivorName) {
   const sCfg = getSurvivorAIConfig(survivorName);
   if (!sCfg.enabled) return sCfg;
+  const now = Date.now();
+  const gemKey = getAISettings().providerKeys?.gemini || '';
   if (sCfg.provider === 'groq') {
     const gBucket = getProviderBucket('groq');
-    if (gBucket.pausedUntilMs > Date.now()) {
-      const gemKey = getAISettings().providerKeys?.gemini || '';
-      if (gemKey.length >= 8) {
-        return {
-          ...sCfg,
-          provider: 'gemini',
-          model: 'gemini-flash-lite-latest',
-          apiKey: gemKey,
-          shortLabel: 'GEM*'
-        };
-      }
+    if (gBucket.pausedUntilMs > now && gemKey.length >= 8) {
+      return pickBestGeminiFallbackCfg(sCfg, gemKey);
+    }
+  } else if (sCfg.provider === 'gemini') {
+    const gemBucket = getProviderBucket('gemini');
+    if (gemBucket.pausedUntilMs > now && gemKey.length >= 8) {
+      return {
+        ...sCfg,
+        provider: 'gemini',
+        bucketKey: 'gemini_alt',
+        model: 'gemini-3.5-flash-lite',
+        apiKey: gemKey,
+        shortLabel: 'GEM35'
+      };
     }
   }
-  return sCfg;
+  return { ...sCfg, bucketKey: sCfg.provider };
 }
 
-function migratePausedGroqJobsToGemini(failedJob = null) {
+function migratePausedJobsOn429(sourceBucketKey, failedJob = null) {
   const gemKey = getAISettings().providerKeys?.gemini || '';
   if (gemKey.length < 8) return;
-  const gBucket = getProviderBucket('groq');
-  const gemBucket = getProviderBucket('gemini');
+  const srcBucket = getProviderBucket(sourceBucketKey);
+  const targetBucketKey = (sourceBucketKey === 'groq' && getProviderBucket('gemini').pausedUntilMs <= Date.now())
+    ? 'gemini'
+    : 'gemini_alt';
+  if (sourceBucketKey === 'gemini_alt') return;
+  const dstBucket = getProviderBucket(targetBucketKey);
   const toMove = [];
   if (failedJob && failedJob.kind === 'think' && failedJob.survivor && !failedJob.survivor.dead) {
     toMove.push(failedJob);
   }
-  while (gBucket.jobs.length > 0) {
-    const j = gBucket.jobs.shift();
+  while (srcBucket.jobs.length > 0) {
+    const j = srcBucket.jobs.shift();
     if (j && j.survivor && !j.survivor.dead) toMove.push(j);
   }
+  const targetModel = targetBucketKey === 'gemini_alt' ? 'gemini-3.5-flash-lite' : 'gemini-flash-lite-latest';
+  const targetLabel = targetBucketKey === 'gemini_alt' ? 'GEM35' : 'GEM*';
   for (const j of toMove) {
-    if (gemBucket.jobs.some((x) => x.kind === j.kind && x.survivor.id === j.survivor.id)) continue;
+    if (dstBucket.jobs.some((x) => x.kind === j.kind && x.survivor.id === j.survivor.id)) continue;
     j.sCfg = {
       ...j.sCfg,
       provider: 'gemini',
-      model: 'gemini-flash-lite-latest',
+      bucketKey: targetBucketKey,
+      model: targetModel,
       apiKey: gemKey,
-      shortLabel: 'GEM*'
+      shortLabel: targetLabel
     };
-    if (j.urgent) gemBucket.jobs.unshift(j);
-    else gemBucket.jobs.push(j);
-    appendDebugLog(`429 FALLBACK → ${j.survivor.name} [GEM*:gemini-flash-lite-latest]`, 'Groq cooling — routed to Gemini queue');
+    if (j.urgent) dstBucket.jobs.unshift(j);
+    else dstBucket.jobs.push(j);
+    appendDebugLog(`429 FALLBACK → ${j.survivor.name} [${targetLabel}:${targetModel}]`, `${sourceBucketKey} cooling — routed to ${targetBucketKey}`);
   }
 }
 
@@ -333,7 +369,7 @@ function enqueueSurvivorThink(s, worldState, urgent = false, reason = '') {
   const sCfg = resolveEffectiveAIConfig(s.name);
   if (!sCfg.enabled) return false;
 
-  const bucket = getProviderBucket(sCfg.provider);
+  const bucket = getProviderBucket(sCfg.bucketKey || sCfg.provider);
   const now = Date.now();
 
   if (bucket.inFlight && bucket.activeSurvId === s.id) return true;
@@ -351,8 +387,10 @@ function enqueueSurvivorThink(s, worldState, urgent = false, reason = '') {
   }
 
   if (urgent) {
+    // === FIX_V098_4_AI_FALLBACK_AND_SPACING === (12s urgent spacing per survivor on Groq!)
+    const minUrgGap = sCfg.provider === 'groq' ? Math.max(AI_INTERRUPT_COOLDOWN_MS, 12000) : AI_INTERRUPT_COOLDOWN_MS;
     const lastInt = aiLastInterruptMsBySurvivor.get(s.id) || 0;
-    if (now - lastInt < AI_INTERRUPT_COOLDOWN_MS) return false;
+    if (now - lastInt < minUrgGap) return false;
     aiLastInterruptMsBySurvivor.set(s.id, now);
   } else {
     const nextOk = aiNextCallMsBySurvivor.get(s.id) || 0;
@@ -439,8 +477,8 @@ function processAllProviderQueues(worldState) {
           }
         })
         .catch((err) => {
-          if (err?.status === 429 && sCfg.provider === 'groq') {
-            migratePausedGroqJobsToGemini(job);
+          if (err?.status === 429 && (sCfg.provider === 'groq' || sCfg.provider === 'gemini')) {
+            migratePausedJobsOn429(sCfg.bucketKey || sCfg.provider, job);
           } else if (err?.status !== 429) {
             appendDebugLog(`ERR ← ${s.name} [${sCfg.shortLabel}]`, err?.message || 'Network error');
           }
@@ -565,10 +603,14 @@ function choosePureReflexAction(s, worldState = null) {
         return { type: 'sleep', target: bed };
       }
     }
-    // === FIX_V097_4_BASE_DEFENSE_AND_REPAIR === (Gather inside Maple House base at dusk 19:00-21:00 if idle outdoors!)
-    if (h >= 19 && h < 21 && homeBase && !isSurvivorInSafeBase(s) && !findNearestZombie(s.x, s.z, 8, false)) {
-      const dest = pick(homeBase.interiorTiles);
-      if (dest) return { type: 'goto', target: { tx: dest.tx, tz: dest.tz, buildingId: homeBase.id, label: homeBase.name } };
+    // === FIX_V098_1_RETURN_BEFORE_DUSK & FIX_V097_4_BASE_DEFENSE_AND_REPAIR === (If hour>=16.5 & >40 tiles from base, or 19:00+ dusk, default idle action to goto Maple House!)
+    if (homeBase && !isSurvivorInSafeBase(s) && !findNearestZombie(s.x, s.z, 8, false)) {
+      const bPos = tileToWorld(homeBase.centerTile.tx, homeBase.centerTile.tz);
+      const distBase = Math.hypot(s.x - bPos.x, s.z - bPos.z);
+      if ((h >= 16.5 && h < 21 && distBase > 40) || (h >= 19 && h < 21)) {
+        const dest = pick(homeBase.interiorTiles);
+        if (dest) return { type: 'goto', target: { tx: dest.tx, tz: dest.tz, buildingId: homeBase.id, label: homeBase.name } };
+      }
     }
   }
   // === FIX_1_RESCUE_LZ_PATHING === (If chopper has been landed >= 30 game-minutes and AI hasn't gone to LZ yet, reflex-route them!)
@@ -635,7 +677,13 @@ function tickAIBrain(_dt, worldState) {
     const closeVisZ = findNearestZombie(s.x, s.z, 8, true);
     if (closeVisZ && !s.sawCloseZombie) {
       s.sawCloseZombie = true;
-      if (aiActive) interruptSurvivorAI(s, `zombie spotted ${Math.round(closeVisZ.dist)}m away!`, { keepPath: false });
+      // === FIX_V098_4_AI_FALLBACK_AND_SPACING === (Throttle "zombie spotted 8m" interrupts to max once per 30 real seconds per survivor, and never freeze active fleeing!)
+      const nowMs = Date.now();
+      if (aiActive && nowMs - (s.lastZombieIntMs || 0) >= 30000) {
+        s.lastZombieIntMs = nowMs;
+        const alreadyFleeing = Boolean(s.action && s.action.type === 'hide');
+        interruptSurvivorAI(s, `zombie spotted ${Math.round(closeVisZ.dist)}m away!`, { keepPath: alreadyFleeing });
+      }
     } else if (!closeVisZ) {
       s.sawCloseZombie = false;
     }

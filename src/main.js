@@ -152,7 +152,7 @@ async function startSimulation() {
   document.body.classList.add('story-mode');
   initDiariesDrawerUI();
   updateAIStatusHUD();
-  logEvent(`Zombie Survival Sim v0.9.4 — Pure AI Sandbox (seed ${SEED}, Day ${START_DAY}).`);
+  logEvent(`Zombie Survival Sim v0.9.8 — Pure AI Sandbox (seed ${SEED}, Day ${START_DAY}).`);
   logEvent('Goal: Survive until Day 30 Rescue Helicopter! Wood → Concrete → Steel.', 'build');
 
   await preloadAllModels();
@@ -161,7 +161,8 @@ async function startSimulation() {
   claimHomeBase(starterBase, 'Team', true);
 
   spawnDistrictGarrisons();
-  for (let i = 0; i < 4; i++) spawnZombieAtEdge();
+  // === FIX_V098_9_DAY1_WARMUP === (Half Day 1 startup edge roamers: 2 instead of 4)
+  for (let i = 0; i < 2; i++) spawnZombieAtEdge();
   updateMaterialsBar(survivors[0]);
 
   lastFrameMs = performance.now();

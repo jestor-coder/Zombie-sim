@@ -18,7 +18,18 @@ function formatCarriedItems(s) {
 }
 
 
-// === FIX_V097_5_AXE_CHOP_TREE === (Always show exact chop_tree command & nearest tree distance when holding Fire Axe!)
+// === FIX_V097_5_AXE_CHOP_TREE & FIX_V098_2_GUARANTEED_AXES_AND_HINT ===
+function getAxeLocationsInfo(s) {
+  const hw = buildings.find((b) => b.type === 'hardware');
+  const mall = buildings.find((b) => b.type === 'mall');
+  const hwPos = hw ? tileToWorld(hw.centerTile.tx, hw.centerTile.tz) : null;
+  const mallPos = mall ? tileToWorld(mall.centerTile.tx, mall.centerTile.tz) : null;
+  const hwDist = hwPos ? Math.round(Math.hypot(hwPos.x - s.x, hwPos.z - s.z)) : null;
+  const mallDist = mallPos ? Math.round(Math.hypot(mallPos.x - s.x, mallPos.z - s.z)) : null;
+  const teamHasAxe = survivors.some((o) => !o.dead && !o.extracted && o.weapons && o.weapons.includes('axe'));
+  return { teamHasAxe, hwDist, mallDist };
+}
+
 function buildAxeAndTreeLine(s) {
   const hasAxe = Boolean(s.weapons && s.weapons.includes('axe'));
   let nearestTreeDist = Infinity;
@@ -31,8 +42,12 @@ function buildAxeAndTreeLine(s) {
     const distTxt = Number.isFinite(nearestTreeDist) ? `${Math.round(nearestTreeDist)}m` : 'nearby';
     return `chop_tree available (nearest tree ${distTxt}) — send action {"verb":"chop_tree","args":{}} to chop it for +3 wood!`;
   }
+  const { teamHasAxe, hwDist, mallDist } = getAxeLocationsInfo(s);
+  if (!teamHasAxe) {
+    return `NO AXE YET: Hardware Store (${hwDist !== null ? hwDist + 'm' : 'downtown'}) and Small Mall (${mallDist !== null ? mallDist + 'm' : 'east'}) (plus Red Barn & Edgewater Farmhouse) have Fire Axes — go get one before Day 2!`;
+  }
   const kp = s.memory?.knownPlaces || {};
-  const axePlaces = ['Hardware Store', 'Small Mall', 'Red Barn'].filter((n) => kp[n]);
+  const axePlaces = ['Hardware Store', 'Small Mall', 'Red Barn', 'Edgewater Farmhouse'].filter((n) => kp[n]);
   if (axePlaces.length > 0) {
     return `AXE HINT: Fire Axes for chop_tree can be found at your discovered spot(s): ${axePlaces.join(', ')}.`;
   }
@@ -145,22 +160,50 @@ function buildPriorityWeightsLine(s, worldState, visZ, closestZ, closestZD, chop
     }
   }
 
-  // === FIX_V097_4_BASE_DEFENSE_AND_REPAIR === (Day 1 16:00 barricade push, post-breach REPAIR priority, and dusk gather at base!)
+  // === FIX_V098_5_SHARE_ANTIBIOTICS === (If I hold antibiotics and a teammate is infected, share immediately!)
+  if ((s.inventory.antibiotics || 0) > 0) {
+    const infMate = survivors.find((o) => !o.dead && !o.extracted && o.id !== s.id && o.infected);
+    if (infMate) {
+      pressures.push({ w: 95, text: `CRITICAL (95): ${infMate.name} is INFECTED — give antibiotics to ${infMate.name} now!` });
+    }
+  }
+
+  // === FIX_V098_1_RETURN_BEFORE_DUSK === (Real distance-aware departure timer: hoursToBase = dist / 34 tiles/h!)
+  const curT = worldToTile(s.x, s.z);
+  const inHomeBase = Boolean(homeBase && buildingGrid[curT.tz][curT.tx] === homeBase.id);
+  if (homeBase && !inHomeBase) {
+    const bPos = tileToWorld(homeBase.centerTile.tx, homeBase.centerTile.tz);
+    const distToBase = Math.hypot(s.x - bPos.x, s.z - bPos.z);
+    const hoursToBase = distToBase / 34;
+    if ((hour + hoursToBase) >= 17.5 && hour < 22.0) {
+      pressures.push({ w: 96, text: `CRITICAL (96): Maple House is ${hoursToBase.toFixed(1)}h (${Math.round(distToBase)}m) away — leave NOW or you will be caught outside at dusk!` });
+    } else if (hour >= 18.0 || hour < 5.0) {
+      pressures.push({ w: 83, text: `HIGH (83): Dusk/Night — gather inside Maple House base and prepare to sleep!` });
+    }
+  }
+
+  // === FIX_V098_2_GUARANTEED_AXES_AND_HINT === (Push grabbing a Fire Axe on Day 1 afternoon if nobody holds one!)
+  const axeInfo = getAxeLocationsInfo(s);
+  if (!axeInfo.teamHasAxe && dayCount === 1 && hour >= 12 && hour < 17) {
+    pressures.push({ w: 80, text: `HIGH (80): NO AXE YET — Hardware Store (${axeInfo.hwDist !== null ? axeInfo.hwDist + 'm' : 'downtown'}) / Small Mall / Red Barn have Fire Axes; go get one before Day 2!` });
+  }
+
+  // === FIX_V098_3_REPAIR_WOOD_CHECK & FIX_V097_4_BASE_DEFENSE_AND_REPAIR === (Only push REPAIR when wood >= 1; otherwise GATHER WOOD!)
   const repairList = getBaseRepairTargets();
   if (repairList.length > 0) {
     const rep = repairList[0];
-    pressures.push({ w: 85, text: `HIGH (85): REPAIR ${rep.name} (base breached/damaged — use ${rep.action}!)` });
+    const availWood = (s.inventory.wood || 0) + (baseStash.wood || 0);
+    if (availWood >= 1) {
+      pressures.push({ w: 85, text: `HIGH (85): REPAIR ${rep.name} — use repair!` });
+    } else {
+      pressures.push({ w: 84, text: `GATHER WOOD (84): need wood to repair ${rep.name} — loot planks or chop_tree!` });
+    }
   }
   if (homeBase && dayCount === 1 && hour >= 16 && hour < 21) {
     const openDoorOrWin = homeBase.doors.some((d) => !d.barricade) || homeBase.windows.some((w) => !w.barricade);
     if (openDoorOrWin) {
       pressures.push({ w: 84, text: `HIGH (84): Before dusk: barricade Maple House doors/windows (use barricade / build wall)!` });
     }
-  }
-  const curT = worldToTile(s.x, s.z);
-  const inHomeBase = Boolean(homeBase && buildingGrid[curT.tz][curT.tx] === homeBase.id);
-  if (homeBase && !inHomeBase && (hour >= 18.0 || hour < 5.0)) {
-    pressures.push({ w: 83, text: `HIGH (83): Dusk/Night — gather inside Maple House base and prepare to sleep!` });
   }
 
   // 8. Base Defense / Gear / Exploration baseline (rises to 75 during Final 5 Days!)
@@ -182,8 +225,19 @@ function buildAntiLoopNotice(s) {
   const counts = {};
   for (const v of tail) counts[v] = (counts[v] || 0) + 1;
   const stuck = Object.entries(counts).find(([v, c]) => c >= 3 && !['move_to', 'scout', 'attack', 'shoot', 'search', 'build'].includes(v));
-  if (!stuck) return '';
-  return `ANTI-LOOP NOTICE: You repeated "${stuck[0]}" ${stuck[1]} times recently — break the loop and take a different productive action!`;
+  if (stuck) {
+    return `ANTI-LOOP NOTICE: You repeated "${stuck[0]}" ${stuck[1]} times recently — break the loop and take a different productive action!`;
+  }
+  // === FIX_V098_6_GIVE_LOOP_GUARD === (Detect give ping-pong of the same item to the same target!)
+  const gp = s.recentGivePairs || [];
+  if (gp.length >= 2) {
+    const lastKey = gp[gp.length - 1];
+    const sameCnt = gp.filter((k) => k === lastKey).length;
+    if (sameCnt >= 2) {
+      return `ANTI-LOOP NOTICE: You already did "${lastKey}" ${sameCnt} times — stop trading the same item back and forth and do something else!`;
+    }
+  }
+  return '';
 }
 
 function buildObservationReport(s, worldState) {
@@ -198,7 +252,14 @@ function buildObservationReport(s, worldState) {
   const dId = getDistrictAtTile(curTile.tx, curTile.tz);
   const dObj = DISTRICTS.find((d) => d.id === dId);
   const bId = buildingGrid[curTile.tz][curTile.tx];
-  const locStr = `${dObj ? dObj.name : dId}${bId >= 0 ? ` inside ${buildings[bId].name}` : ' outdoors'}`;
+  const baseDistNote = homeBase && bId !== homeBase.id
+    ? (() => {
+        const bp = tileToWorld(homeBase.centerTile.tx, homeBase.centerTile.tz);
+        const dBase = Math.round(Math.hypot(s.x - bp.x, s.z - bp.z));
+        return ` · Maple House ${dBase}m (${(dBase / 34).toFixed(1)}h) away`;
+      })()
+    : '';
+  const locStr = `${dObj ? dObj.name : dId}${bId >= 0 ? ` inside ${buildings[bId].name}` : ' outdoors'}${baseDistNote}`;
 
   const injuries = s.health < 35 ? 'critical wounds' : s.health < 70 ? 'wounded' : 'none';
   const infectLine = s.infected

@@ -36,9 +36,10 @@ function getBaseRepairTargets() {
       }
     }
   }
+  // === FIX_V098_3_REPAIR_WOOD_CHECK === (Always report 'repair' verb for damaged/breached base defenses!)
   for (const br of recentBaseBreaches) {
     if (!list.some((x) => x.name === br.name)) {
-      list.push({ name: br.name, action: br.kind === 'barricade' ? 'barricade' : 'build' });
+      list.push({ name: br.name, action: 'repair', kind: br.kind });
     }
   }
   return list;

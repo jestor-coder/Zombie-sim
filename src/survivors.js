@@ -1,10 +1,10 @@
 import * as THREE from 'three';
-import { HIGH_QUALITY, clamp, rng, tileToWorld, worldToTile } from './config.js';
+import { HIGH_QUALITY, MAP_SIZE, clamp, pick, rng, tileToWorld, worldToTile } from './config.js';
 import { playSound, scene } from './engine.js';
 import { bedSpots, buildingGrid, buildings, chopTreeAt, farmWaterPumpTile, makeContactShadow } from './world.js';
 import { ITEM_META, supplies, takeSupplyItem } from './supplies.js';
 import { WEAPONS, computeWeaponShot, consumeWeaponAmmo, getAmmoForWeapon, getBestAvailableWeapon, getCombatRange, getEquippedWeapon, getTotalAmmo, isGunWeapon, syncSurvivorWeaponVisual } from './weapons.js';
-import { ARMOR_TIERS, baseStash, breakInDoor, buildBarricade, buildFarmAndWater, buildGate, buildSafeRoad, buildSpikeTrap, buildTyreWall, buildWatchtower, buildWorkbench, claimHomeBase, consumeResources, createOrRepairBarricade, getAdjacentWalkableTile, getIndoorAdjacentWalkableTile, hasLineOfSight, hasResources, homeBase, raycastWalls, repairStructure, spawnArmorDebris, spawnImpactSpark, structures, syncSurvivorArmorVisual, upgradeHomeBase, upgradeStructure } from './base.js';
+import { ARMOR_TIERS, baseStash, breakInDoor, buildBarricade, buildFarmAndWater, buildGate, buildSafeRoad, buildSpikeTrap, buildTyreWall, buildWatchtower, buildWorkbench, claimHomeBase, consumeResources, createOrRepairBarricade, getAdjacentWalkableTile, getIndoorAdjacentWalkableTile, hasLineOfSight, hasResources, homeBase, isWalkable, raycastWalls, repairStructure, spawnArmorDebris, spawnImpactSpark, structures, syncSurvivorArmorVisual, upgradeHomeBase, upgradeStructure } from './base.js';
 import { assignActionPath, chooseAction, clearSurvivorAction, interruptSurvivorAI } from './ai.js';
 import { runCloseRangeVerbNow } from './actions.js';
 import { discoverNearbyPlaces, hasGrudgeAgainst, initSurvivorMemory, markPlaceLooted, recordMemoryEvent } from './memory.js';
@@ -671,6 +671,10 @@ function createSurvivorFromDef(def, idx) {
   s.exhaustionCollapseAccum = 0;
   s.exhaustedCollapseTimer = 0;
   s.collapsedAsleep = false;
+  s.lastZombieIntMs = 0;
+  s.dangerReflexCd = 0;
+  s.recentGiveLog = [];
+  s.recentGivePairs = [];
   initSurvivorMemory(s);
   initInfectionState(s);
   syncSurvivorWeaponVisual(s);
@@ -730,7 +734,8 @@ function hurtSurvivor(s, rawDamage, sourceLabel = 'damage') {
   s.hitJiggle = 0.55;
   s.fear = clamp(s.fear + 14, 0, 100);
   recordMemoryEvent(s, `Took ${Math.round(dmg)} damage from ${sourceLabel} (HP ${Math.round(s.health)}).`);
-  interruptSurvivorAI(s, `took damage from ${sourceLabel} (HP ${Math.round(s.health)})`);
+  const keepFleeing = Boolean(s.action && s.action.type === 'hide');
+  interruptSurvivorAI(s, `took damage from ${sourceLabel} (HP ${Math.round(s.health)})`, { keepPath: keepFleeing });
   if (s.health > 0 && s.health < 32) {
     reportDirectorEvent('near_death', 88, { subject: s, captionTitle: s.name, captionSub: `critically wounded (${Math.round(s.health)} HP)!` });
   }
@@ -1227,8 +1232,106 @@ function updateSurvivors(dt, worldState) {
       s.statsRedrawTimer = 0.28;
     }
 
+    // === DANGER_REFLEX === (Instant zero-AI-delay survival reflex: flee if zombie <=6m & hurt/unarmed/outnumbered, or fight if cornered & armed!)
+    if (s.dangerReflexCd > 0) s.dangerReflexCd = Math.max(0, s.dangerReflexCd - dt);
+    if (!sleeping && !s.collapsedAsleep) {
+      let near8Count = 0;
+      let closest6 = null;
+      let closest6D = 6.0;
+      let sumZx = 0;
+      let sumZz = 0;
+      for (const zmb of zombies) {
+        if (zmb.dead) continue;
+        const d = Math.hypot(zmb.x - s.x, zmb.z - s.z);
+        if (d <= 8.0) {
+          near8Count++;
+          sumZx += zmb.x;
+          sumZz += zmb.z;
+          if (d < closest6D) {
+            closest6D = d;
+            closest6 = zmb;
+          }
+        }
+      }
+      const isUnarmed = !s.weapons || s.weapons.every((w) => w === 'fists');
+      const inDanger = Boolean(closest6 && (s.health < 50 || isUnarmed || near8Count >= 2));
+      const alreadyFleeing = Boolean(s.action && s.action.type === 'hide' && s.pathIndex < s.path.length);
+      if (inDanger && !alreadyFleeing && s.dangerReflexCd <= 0) {
+        let escaped = false;
+        // 1. Prefer fleeing indoors into Home Base (if not already inside and reasonably close) or nearest indoor building away from pack
+        const curT = worldToTile(s.x, s.z);
+        const curBId = buildingGrid[curT.tz][curT.tx];
+        let fleeDest = null;
+        if (homeBase && curBId !== homeBase.id) {
+          const hbPos = tileToWorld(homeBase.centerTile.tx, homeBase.centerTile.tz);
+          if (Math.hypot(hbPos.x - s.x, hbPos.z - s.z) <= 55) {
+            const tile = pick(homeBase.interiorTiles) || homeBase.centerTile;
+            fleeDest = { tx: tile.tx, tz: tile.tz, buildingId: homeBase.id, label: homeBase.name };
+          }
+        }
+        if (!fleeDest) {
+          const avgZx = sumZx / Math.max(1, near8Count);
+          const avgZz = sumZz / Math.max(1, near8Count);
+          const awayX = s.x - avgZx;
+          const awayZ = s.z - avgZz;
+          const awayLen = Math.max(0.1, Math.hypot(awayX, awayZ));
+          // Try nearest indoor building in the escape direction first, then open walkable tile 10-14m away!
+          let bestB = null;
+          let bestBScore = Infinity;
+          for (const b of buildings) {
+            if (b.id === curBId || !b.interiorTiles || !b.interiorTiles.length) continue;
+            const bp = tileToWorld(b.centerTile.tx, b.centerTile.tz);
+            const db = Math.hypot(bp.x - s.x, bp.z - s.z);
+            if (db > 36 || db < 4) continue;
+            const dot = ((bp.x - s.x) * awayX + (bp.z - s.z) * awayZ) / (db * awayLen);
+            if (dot < -0.25) continue;
+            const sc = db - dot * 10;
+            if (sc < bestBScore) { bestBScore = sc; bestB = b; }
+          }
+          if (bestB) {
+            const tile = pick(bestB.interiorTiles) || bestB.centerTile;
+            fleeDest = { tx: tile.tx, tz: tile.tz, buildingId: bestB.id, label: bestB.name };
+          } else {
+            for (const stepD of [12, 9, 6]) {
+              for (const angOff of [0, 0.55, -0.55, 1.1, -1.1]) {
+                const baseAng = Math.atan2(awayX, awayZ) + angOff;
+                const ft = worldToTile(s.x + Math.sin(baseAng) * stepD, s.z + Math.cos(baseAng) * stepD);
+                const tx = clamp(ft.tx, 2, MAP_SIZE - 3);
+                const tz = clamp(ft.tz, 2, MAP_SIZE - 3);
+                if (isWalkable(tx, tz, false)) {
+                  fleeDest = { tx, tz, buildingId: -1, label: 'away from zombies' };
+                  break;
+                }
+              }
+              if (fleeDest) break;
+            }
+          }
+        }
+        if (fleeDest) {
+          clearSurvivorAction(s);
+          escaped = assignActionPath(s, { type: 'hide', target: fleeDest });
+        }
+        if (escaped) {
+          s.dangerReflexCd = 2.0;
+          s.running = true;
+          logEvent(`${s.name} fled from ${near8Count} zombie(s) (${Math.round(closest6D)}m away)!`, 'warn');
+          // Queue ONE urgent AI call AFTER reflex is already moving (keepPath: true so fleeing never stops!)
+          const nowMs = Date.now();
+          if (nowMs - (s.lastZombieIntMs || 0) >= 30000) {
+            s.lastZombieIntMs = nowMs;
+            interruptSurvivorAI(s, `fleeing ${near8Count} zombie(s) (${Math.round(s.health)} HP) — decide next move!`, { keepPath: true });
+          }
+        } else if (!isUnarmed && s.shootCooldown <= 0 && s.jamTimer <= 0) {
+          // Cornered and armed -> fight back immediately!
+          s.dangerReflexCd = 1.0;
+          clearSurvivorAction(s);
+          s.action = { type: 'shoot', target: closest6 };
+        }
+      }
+    }
+
     // Opportunistic self-defense interrupt while walking or working
-    if (s.action && s.action.type !== 'shoot' && s.action.type !== 'break_in' && !sleeping) {
+    if (s.action && s.action.type !== 'shoot' && s.action.type !== 'hide' && s.action.type !== 'break_in' && !sleeping) {
       const combatRange = getCombatRange(s, 0);
       const nearby = findNearestZombie(s.x, s.z, Math.max(combatRange, 5.5));
       if (nearby && nearby.dist <= combatRange && s.shootCooldown <= 0 && s.jamTimer <= 0) {
