@@ -69,15 +69,15 @@ function buildCanBuildNowLine(s) {
     if (hasResources(s, bp.cost)) {
       seenTypes.add(bp.structureType);
       const w = bp.cost.wood || 0;
-      const lbl = bp.structureType === 'spiketrap' ? 'spike trap' : bp.structureType;
-      canDo.push(`${lbl} (${w}🪵)`);
+      // === FIX_V0913_3_BUILD_WALLS_AND_UPGRADES === (Show exact callable JSON verb so LLMs actually build outer walls/gates/watchtowers!)
+      canDo.push(`build("${bp.structureType}") (${w}🪵)`);
     }
   }
   // Check upgrades (Concrete -> Steel)
   const canConc = structures.some((st) => st.hp > 0 && (st.type === 'wall' || st.type === 'gate') && st.tier === 1) && hasResources(s, { concrete: 2 });
   const canSteel = structures.some((st) => st.hp > 0 && (((st.type === 'wall' || st.type === 'gate') && st.tier === 2) || (st.type === 'watchtower' && st.tier === 1))) && hasResources(s, { steel: 2 });
-  if (canConc) canDo.push('upgrade concrete (2🧱)');
-  if (canSteel) canDo.push('upgrade steel (2🔩)');
+  if (canConc) canDo.push('upgrade("wall") to Concrete (2🧱)');
+  if (canSteel) canDo.push('upgrade("wall") to Steel (2🔩)');
   // Check armour crafting
   if (s.armorTier < 1 && hasResources(s, ARMOR_TIERS[1].cost)) canDo.push('wood armour (2🪵)');
   if (s.armorTier < 3 && hasResources(s, ARMOR_TIERS[3].cost)) canDo.push('steel armour (2🔩)');
@@ -206,12 +206,20 @@ function buildPriorityWeightsLine(s, worldState, visZ, closestZ, closestZD, chop
     }
   }
 
-  // === FIX_V0910_2_UPGRADE_GOAL & FIX_V0910_3_ANTIBIOTICS_STOCKPILE === (Short upgrade & antibiotics-stockpile hints for Live AI!)
-  if (!isNight && (isStarterBaseShellReady() || dayCount >= 3)) {
-    const hasWoodWall = structures.some((st) => st.hp > 0 && (st.type === 'wall' || st.type === 'gate') && st.tier === 1);
-    if (hasWoodWall) {
-      pressures.push({ w: 68, text: `MED (68): Upgrade wood walls/gates with concrete (Construction Yard/Hardware) & steel (Police Armoury/Fort Echo) before next RAID night!` });
-    }
+  // === FIX_V0910_2_UPGRADE_GOAL & FIX_V0913_3_BUILD_WALLS_AND_UPGRADES === (Push building outer walls/gates first, then upgrading with concrete/steel!)
+  const alivePerimeter = structures.filter((st) => st.hp > 0 && (st.type === 'wall' || st.type === 'gate' || st.type === 'watchtower')).length;
+  const totalWoodAvail = (s.inventory.wood || 0) + (baseStash.wood || 0);
+  const totalConcAvail = (s.inventory.concrete || 0) + (baseStash.concrete || 0);
+  const hasWoodWall = structures.some((st) => st.hp > 0 && (st.type === 'wall' || st.type === 'gate') && st.tier === 1);
+  if (hasWoodWall && totalConcAvail >= 2) {
+    pressures.push({ w: 82, text: `HIGH (82): You have ${totalConcAvail} concrete — call upgrade("wall") or upgrade("gate") NOW before RAID night!` });
+  } else if (alivePerimeter < 4 && (dayCount >= 2 || totalWoodAvail >= 2 || totalConcAvail >= 2)) {
+    const buildHint = totalWoodAvail >= 2
+      ? `You have ${totalWoodAvail} wood — call build("wall") or build("gate") NOW (barricading windows is NOT enough for raids)!`
+      : `Chop trees with an axe for wood, then call build("wall") and build("gate") around Maple House (you have ${alivePerimeter} outer structures)!`;
+    pressures.push({ w: 78, text: `HIGH (78): FORTIFY BASE PERIMETER — ${buildHint}` });
+  } else if (!isNight && (isStarterBaseShellReady() || dayCount >= 3) && hasWoodWall) {
+    pressures.push({ w: 68, text: `MED (68): Upgrade wood walls/gates with concrete (Construction Yard/Hardware) & steel (Police Armoury/Fort Echo) before next RAID night!` });
   }
   if (!isNight && (baseStash.antibiotics || 0) < 2 && (s.inventory.antibiotics || 0) === 0) {
     pressures.push({ w: 64, text: `MED (64): Stockpile antibiotics from St. Jude Hospital / Pharmacy in daytime so bites never kill the team at night.` });

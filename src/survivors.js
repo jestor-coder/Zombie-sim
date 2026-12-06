@@ -12,7 +12,7 @@ import { cureInfectionWithAntibiotics, getInfectionSpeedMultiplier, initInfectio
 import { emitNoise } from './noise.js';
 import { alertZombiesToNoise, damageZombie, zombies } from './zombies.js';
 import { camState, dayCount, timeOfDaySec } from './environment.js';
-import { logEvent } from './ui.js';
+import { getAISettings, hasAnySavedAIKey, logEvent } from './ui.js';
 import { playEntityClip } from './modelLoader.js';
 import { directorState, reportDirectorEvent, storyMode, triggerSlowMo } from './cinematics.js';
 import { incStat, recordDeathStat, recordSleepNight } from './telemetry.js';
@@ -1168,9 +1168,9 @@ function updateSurvivors(dt, worldState) {
       discoverNearbyPlaces(s, buildings, zombies, farmWaterPumpTile);
     }
 
-    // Stat drains (balanced for multi-day survival)
-    s.hunger = clamp(s.hunger - dt * (sleeping ? 0.10 : 0.21), 0, 100);
-    s.thirst = clamp(s.thirst - dt * (sleeping ? 0.13 : 0.26), 0, 100);
+    // === FIX_V0913_1_SURVIVAL_REFLEX_NO_CANCEL === (~35% slower hunger/thirst drain so survivors spend time building, fighting & interacting instead of constant drinking!)
+    s.hunger = clamp(s.hunger - dt * (sleeping ? 0.065 : 0.135), 0, 100);
+    s.thirst = clamp(s.thirst - dt * (sleeping ? 0.085 : 0.17), 0, 100);
     if (!sleeping) {
       s.energy = clamp(s.energy - dt * (s.running ? 0.34 : 0.18), 0, 100);
       if (inBase && s.hunger > 35 && s.thirst > 35 && s.health < 100) {
@@ -1452,7 +1452,10 @@ function updateSurvivors(dt, worldState) {
         }
         if (!assigned) s.idleTimer = 0.9;
       }
-      if (!s.action && s.noActionRealSec > 10) {
+      // === FIX_V0913_1_SURVIVAL_REFLEX_NO_CANCEL === (Never rubber-band Live AI survivors back to Maple House while waiting for an AI plan!)
+      const _aiCfgNow = getAISettings();
+      const _liveAIOn = Boolean(_aiCfgNow && _aiCfgNow.enabled && hasAnySavedAIKey(_aiCfgNow));
+      if (!s.action && !_liveAIOn && s.noActionRealSec > 10) {
         s.noActionRealSec = 0;
         if (s.badTargets) s.badTargets.clear();
         if (homeBase && !inBase) {

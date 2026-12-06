@@ -74,6 +74,77 @@ function describeNearestSources(s, itemType, nowGH) {
   return hints.length ? hints.join(', ') : 'scout for new buildings';
 }
 
+// === FIX_V0913_2_SMART_PICKUP_AND_SEARCH === (Normalize natural LLM item names like "Fire Axe" / "fire_axe" / "9mm pistol" to exact ITEM_META keys!)
+function normalizeItemAlias(raw) {
+  const s = String(raw || '').trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
+  if (!s) return '';
+  if (ITEM_META[s]) return s;
+  const compact = s.replace(/\s+/g, '_');
+  if (ITEM_META[compact]) return compact;
+  if (s.includes('axe')) return 'axe';
+  if (s.includes('pistol') && s.includes('ammo')) return 'ammo_pistol';
+  if (s.includes('shotgun') && (s.includes('ammo') || s.includes('shell'))) return 'ammo_shotgun';
+  if (s.includes('rifle') && s.includes('ammo')) return 'ammo_rifle';
+  if (s === 'ammo' || s.includes('bullet') || s.includes('round')) return 'ammo_pistol';
+  if (s.includes('pistol') || s.includes('handgun') || s === 'gun') return 'pistol';
+  if (s.includes('shotgun')) return 'shotgun';
+  if (s.includes('rifle') || s.includes('assault')) return 'rifle';
+  if (s.includes('grenade')) return 'grenade';
+  if (s.includes('antibiot') || s.includes('cure') || s.includes('pill')) return 'antibiotics';
+  if (s.includes('bandage') || s.includes('medkit') || s.includes('med')) return 'bandage';
+  if (s.includes('water') || s.includes('bottle')) return 'water';
+  if (s.includes('food') || s.includes('can') || s.includes('ration')) return 'food';
+  if (s.includes('wood') || s.includes('plank') || s.includes('lumber')) return 'wood';
+  if (s.includes('concrete') || s.includes('cement')) return 'concrete';
+  if (s.includes('steel') || s.includes('metal')) return 'steel';
+  if (s.includes('mil') && s.includes('arm')) return 'mil_armor';
+  if (s.includes('vest') || s.includes('police') && s.includes('arm')) return 'vest';
+  if (s.includes('backpack') || s.includes('pack') || s.includes('bag')) return 'backpack';
+  if (s.includes('flashlight') || s.includes('torch')) return 'flashlight';
+  if (s.includes('flare')) return 'flare';
+  if (s.includes('pipe')) return 'pipe';
+  if (s.includes('bat')) return 'bat';
+  return '';
+}
+
+function scoreSearchItemForSurvivor(s, item, bType) {
+  const t = item.type;
+  let score = 0;
+  // Urgent survival needs always top priority
+  if (t === 'antibiotics' && (s.infected || (s.inventory.antibiotics || 0) === 0)) score += s.infected ? 1000 : 180;
+  if (t === 'water' && s.thirst < 50 && (s.inventory.water || 0) === 0) score += 400;
+  if (t === 'food' && s.hunger < 50 && (s.inventory.food || 0) === 0) score += 350;
+
+  // Signature building/progression items — never grab flashlights/flares ahead of axes, guns, vests, or steel!
+  const hasAxe = Boolean(s.weapons && s.weapons.includes('axe'));
+  const hasGun = Boolean(s.weapons && s.weapons.some((w) => w === 'pistol' || w === 'shotgun' || w === 'rifle'));
+  if (t === 'axe' && !hasAxe) score += 260;
+  if (t === 'rifle' && !s.weapons?.includes('rifle')) score += 250;
+  if (t === 'shotgun' && !s.weapons?.includes('shotgun')) score += 235;
+  if (t === 'pistol' && !s.weapons?.includes('pistol')) score += 225;
+  if (t === 'mil_armor' && s.armorTier < 3) score += 220;
+  if (t === 'vest' && s.armorTier < 2) score += 195;
+  if (t === 'steel') score += 175;
+  if (t === 'backpack' && !s.hasBackpack) score += 170;
+  if (t === 'grenade') score += 140;
+  if ((t === 'ammo_pistol' || t === 'ammo_shotgun' || t === 'ammo_rifle' || t === 'ammo') && hasGun) score += 145;
+  if (t === 'concrete') score += 120;
+  if (t === 'wood') score += 115;
+  if (t === 'water') score += 110;
+  if (t === 'food') score += 105;
+  if (t === 'bandage' && (s.inventory.bandage || 0) < 2) score += 95;
+  if (t === 'pipe' && !hasAxe && !hasGun && !s.weapons?.includes('pipe')) score += 60;
+  if (t === 'flare' || t === 'flashlight') score += 15;
+  if (t === 'bat' && s.weapons?.includes('bat')) score -= 40;
+  if (t === 'axe' && hasAxe) score -= 50;
+  if (t === 'pistol' && s.weapons?.includes('pistol')) score -= 30;
+  if (bType === 'hardware' && t === 'axe' && !hasAxe) score += 80;
+  if (bType === 'police' && (t === 'pistol' || t === 'vest' || t === 'steel')) score += 60;
+  // Tie-break slightly by distance
+  const dist = Math.hypot(item.wx - s.x, item.wz - s.z);
+  return score - dist * 1.5;
+}
+
 function findBuildingByQuery(placeStr) {
   if (!placeStr) return null;
   const low = String(placeStr).trim().toLowerCase();
@@ -702,15 +773,9 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
       const nowGH = (worldState.dayCount || dayCount) * 24 + (worldState.hour || 8);
       const inBItems = supplies.filter((it) => !it.taken && it.buildingId === b.id && (it.reservedBy === -1 || it.reservedBy === s.id) && !isItemBlacklisted(s, it, nowGH));
       if (inBItems.length > 0) {
-        let chosen = null;
-        if (s.infected && (s.inventory.antibiotics || 0) === 0) chosen = inBItems.find((it) => it.type === 'antibiotics');
-        if (!chosen && s.thirst < 45 && (s.inventory.water || 0) === 0) chosen = inBItems.find((it) => it.type === 'water');
-        if (!chosen && s.hunger < 45 && (s.inventory.food || 0) === 0) chosen = inBItems.find((it) => it.type === 'food');
-        if (!chosen) {
-          inBItems.sort((a, c) => Math.hypot(a.wx - s.x, a.wz - s.z) - Math.hypot(c.wx - s.x, c.wz - s.z));
-          chosen = inBItems[0];
-        }
-        return { status: 'action', action: { type: 'loot', target: chosen } };
+        // === FIX_V0913_2_SMART_PICKUP_AND_SEARCH === (Pick highest-value needed item — Fire Axe in Hardware, Pistol/Vest/Steel in Police, Water/Food when hungry/thirsty — never random flashlights first!)
+        inBItems.sort((a, c) => scoreSearchItemForSurvivor(s, c, b.type) - scoreSearchItemForSurvivor(s, a, b.type));
+        return { status: 'action', action: { type: 'loot', target: inBItems[0] } };
       }
       markPlaceLooted(s, b.name, worldState.dayCount);
       return { status: 'invalid', reason: `${b.name} has nothing left (marked looted day ${worldState.dayCount})` };
@@ -718,16 +783,18 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     const dest = pick(b.interiorTiles) || b.centerTile;
     return { status: 'action', action: { type: 'goto', target: { tx: dest.tx, tz: dest.tz, buildingId: b.id, label: b.name } } };
   }
-  // === FIX_V096_EDGE_CASES === (Local-only pick_up respects Fog-of-War: current building or within 28m!)
+  // === FIX_V096_EDGE_CASES & FIX_V0913_2_SMART_PICKUP_AND_SEARCH === (Normalize aliases like "fire axe"/"9mm pistol", check Base Crate if in base, never grab random trash!)
   if (verb === 'pick_up') {
-    let want = String(args.item || '').toLowerCase();
-    if (want === 'medkit') want = 'bandage';
-    const list = want && ITEM_META[want] ? [want] : Object.keys(ITEM_META);
+    const rawWant = String(args.item || '').trim();
+    const want = normalizeItemAlias(rawWant);
+    if (rawWant && !want) {
+      return { status: 'invalid', reason: `Unknown item "${rawWant}" — valid items: axe, pistol, shotgun, rifle, vest, water, food, bandage, antibiotics, wood, concrete, steel, backpack` };
+    }
+    const list = want ? [want] : Object.keys(ITEM_META);
     const curT = worldToTile(s.x, s.z);
     const curBId = buildingGrid[curT.tz][curT.tx];
-    let bestLocal = null;
-    let bestD = Infinity;
     const nowGH = (worldState.dayCount || dayCount) * 24 + (worldState.hour || 8);
+    const candidates = [];
     for (const item of supplies) {
       if (item.taken) continue;
       if (item.reservedBy !== -1 && item.reservedBy !== s.id) continue;
@@ -736,12 +803,26 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
       const d = Math.hypot(item.wx - s.x, item.wz - s.z);
       const inSameB = curBId >= 0 && item.buildingId === curBId;
       if (!inSameB && d > 28) continue;
-      if (d < bestD) { bestD = d; bestLocal = item; }
+      candidates.push({ item, d });
     }
-    if (!bestLocal) {
-      return { status: 'invalid', reason: `No ${want || 'item'} seen nearby (within 28m) — search a discovered building or scout(direction)` };
+    if (candidates.length > 0) {
+      if (want) {
+        candidates.sort((a, b) => a.d - b.d);
+      } else {
+        const curBType = curBId >= 0 ? buildings[curBId]?.type : '';
+        candidates.sort((a, b) => scoreSearchItemForSurvivor(s, b.item, curBType) - scoreSearchItemForSurvivor(s, a.item, curBType));
+      }
+      return { status: 'action', action: { type: 'loot', target: candidates[0].item } };
     }
-    return { status: 'action', action: { type: 'loot', target: bestLocal } };
+    // Fallback: if inside Maple House and Base Crate holds the requested item, take it from Base Crate!
+    if (want && homeBase && curBId === homeBase.id && baseCrateTile) {
+      const hasStock = (want === 'ammo_pistol' || want === 'ammo') ? ((baseStash.ammo_pistol || baseStash.ammo || 0) > 0) : ((baseStash[want] || 0) > 0);
+      if (hasStock) {
+        const stashKey = (want === 'ammo_pistol' || want === 'ammo') ? 'ammo' : want;
+        return { status: 'action', action: { type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, takeStash: stashKey, label: `Base Crate (${stashKey})` } } };
+      }
+    }
+    return { status: 'invalid', reason: `No ${want || 'item'} seen nearby (within 28m) — search a discovered building or scout(direction)` };
   }
   if (verb === 'break_in') {
     const ldr = doors.find((d) => d.locked && (!args.door || (d.lockLabel || '').toLowerCase().includes(String(args.door).toLowerCase()))) || POLICE_ARMOURY_DOOR;
@@ -764,9 +845,20 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     s.aiNeedsThink = false;
     return { status: 'action', action: { type: 'sleep', target: bed } };
   }
+  // === FIX_V0913_3_BUILD_WALLS_AND_UPGRADES === (Handle build("barricade") cleanly and allow walls/gates/watchtowers/traps!)
   if (verb === 'build') {
     if (args._bp && hasResources(s, args._bp.cost)) return { status: 'action', action: { type: 'build', target: { ...args._bp } } };
-    const wantType = String(args.type || '').toLowerCase();
+    let wantType = String(args.type || args.structure || args.item || '').toLowerCase().trim();
+    if (wantType.includes('barricade')) {
+      const openDr = homeBase?.doors?.find((d) => !d.barricade || d.barricade.hp < d.barricade.maxHp);
+      if (openDr && hasResources(s, { wood: 1 })) {
+        return { status: 'action', action: { type: 'barricade', target: { kind: 'door', obj: openDr } } };
+      }
+      wantType = 'wall'; // Doors already barricaded -> build real perimeter wooden wall!
+    } else if (wantType.includes('tower')) wantType = 'watchtower';
+    else if (wantType.includes('spike') || wantType.includes('trap')) wantType = 'spiketrap';
+    else if (wantType.includes('gate')) wantType = 'gate';
+    else if (wantType.includes('wall') || wantType.includes('fence')) wantType = 'wall';
     const bp = baseBlueprints.find((x) => {
       const exists = structures.some((st) => st.hp > 0 && st.tx === x.tx && st.tz === x.tz && st.type === x.structureType);
       if (exists) return false;
@@ -791,6 +883,10 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
       if (cost && hasResources(s, cost)) {
         return { status: 'action', action: { type: 'upgrade', target: { structureId: st.id, cost, buildingId: homeBase ? homeBase.id : -1 } } };
       }
+    }
+    const hasAnyBuilt = structures.some((st) => st.hp > 0 && (st.type === 'wall' || st.type === 'gate' || st.type === 'watchtower'));
+    if (!hasAnyBuilt) {
+      return { status: 'invalid', reason: '0 perimeter walls/gates built yet! Call build("wall") or build("gate") (2 wood) first before upgrading with concrete/steel.' };
     }
     return { status: 'invalid', reason: `Need 2 concrete (for Tier 2) or 2 steel (for Tier 3) to upgrade ${wantType || 'structure'}` };
   }

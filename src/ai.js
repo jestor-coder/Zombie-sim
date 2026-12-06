@@ -1026,12 +1026,53 @@ function tickAIBrain(_dt, worldState) {
             }
           }
         }
-        // 5. None within 10m -> push high-priority goal to Live AI (throttled every 20 game-min)
-        if (aiActive && nowGSec - (s.lastSurvivalReflexGoalGameSec || -9999) >= 1200) {
+        // === FIX_V0913_1_SURVIVAL_REFLEX_NO_CANCEL === (NEVER cancel an active walk! If none within 10m, walk directly to nearest shelf/crate/pump and consume on arrival!)
+        const alreadyWalking = Boolean(s.action && Array.isArray(s.path) && s.pathIndex < s.path.length);
+        if (alreadyWalking) {
+          const destLbl = String(s.action.target?.label || '').toLowerCase();
+          const headingForNeed = Boolean(
+            s.action.type === 'drink_pump' ||
+            s.action.target?.consumeOnArrival === itemType ||
+            s.action.target?.takeStash === itemType ||
+            (s.action.type === 'loot' && (s.action.target?._srcItem?.type === itemType || s.action.target?.type === itemType)) ||
+            destLbl.includes('grocery') || destLbl.includes('pump') || destLbl.includes('farm') || destLbl.includes(itemType)
+          );
+          if (headingForNeed) return false;
+        }
+        // Try routing directly to nearest available consumable on map (shelf, Base Crate, or Farm Water Pump) so they NEVER ping-pong or die en route!
+        let farBest = null;
+        let farBestD = Infinity;
+        for (const it of supplies) {
+          if (it.taken || it.type !== itemType) continue;
+          if (it.reservedBy !== -1 && it.reservedBy !== s.id) continue;
+          if (isItemBlacklisted(s, it, nowGH)) continue;
+          const d = Math.hypot(it.wx - s.x, it.wz - s.z);
+          if (d < farBestD) { farBestD = d; farBest = it; }
+        }
+        const pumpPos = itemType === 'water' ? tileToWorld(farmWaterPumpTile.tx, farmWaterPumpTile.tz) : null;
+        const pumpD = pumpPos && !isTargetKeyBlacklisted(s, 'pump', nowGH) ? Math.hypot(pumpPos.x - s.x, pumpPos.z - s.z) : Infinity;
+        if (itemType === 'water' && pumpD < farBestD) {
+          const curT = worldToTile(s.x, s.z);
+          const pAdj = getAdjacentWalkableTile(farmWaterPumpTile.tx, farmWaterPumpTile.tz, curT.tx, curT.tz, false);
+          if (pAdj && setSurvivorAction(s, { type: 'drink_pump', target: { tx: pAdj.tx, tz: pAdj.tz, buildingId: -1, label: 'Farm Water Pump' } }, ACTION_PRIORITY.REFLEX, 'reflex_water_pump_far', { pausePlan: true })) {
+            return true;
+          }
+        }
+        if (farBest) {
+          const bLbl = farBest.buildingId >= 0 ? buildings[farBest.buildingId].name : 'nearby';
+          const ok = setSurvivorAction(s, { type: 'loot', target: { ...farBest, _srcItem: farBest, consumeOnArrival: itemType, label: `${bLbl} (${itemType})` } }, ACTION_PRIORITY.REFLEX, `reflex_${itemType}_far_shelf`, { pausePlan: true });
+          if (ok) return true;
+        }
+        if (homeBase && baseCrateTile && (baseStash[itemType] || 0) > 0) {
+          const ok = setSurvivorAction(s, { type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, takeStash: itemType, consumeOnArrival: itemType, label: `Base Crate (${itemType})` } }, ACTION_PRIORITY.REFLEX, `reflex_${itemType}_far_stash`, { pausePlan: true });
+          if (ok) return true;
+        }
+        // Only if zero reachable sources exist anywhere -> notify AI once per game-hour without cancelling active walk
+        if (aiActive && !alreadyWalking && nowGSec - (s.lastSurvivalReflexGoalGameSec || -9999) >= 3600) {
           s.lastSurvivalReflexGoalGameSec = nowGSec;
           const needVerb = itemType === 'water' ? 'get water' : 'get food';
-          s.lastPlanResult = `URGENT SURVIVAL NEED: ${itemType === 'water' ? `Thirst ${Math.round(s.thirst)}%` : `Hunger ${Math.round(s.hunger)}%`} and 0 ${itemType} within 10m — ${needVerb} NOW!`;
-          interruptSurvivorAI(s, `critical ${itemType} (<15%) — ${needVerb}!`, { keepPath: false, hardBreak: true });
+          s.lastPlanResult = `URGENT SURVIVAL NEED: ${itemType === 'water' ? `Thirst ${Math.round(s.thirst)}%` : `Hunger ${Math.round(s.hunger)}%`} and no reachable ${itemType} found — ${needVerb}!`;
+          interruptSurvivorAI(s, `critical ${itemType} (<15%) — ${needVerb}!`, { keepPath: true, hardBreak: false });
         }
         return false;
       };
