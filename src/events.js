@@ -3,12 +3,13 @@ import { MIGRATION_MIN_DAY, pick, randInt, rng, tileToWorld } from './config.js'
 import { playSound } from './engine.js';
 import { worldGroup } from './world.js';
 import { spawnSupplyDropAt } from './supplies.js';
+import { getAdjacentWalkableTile, isWalkable } from './base.js';
 import { ACTION_PRIORITY, clearSurvivorAction, interruptSurvivorAI, setSurvivorAction } from './ai.js';
 import { spawnStrangerSurvivor, survivors } from './survivors.js';
 import { spawnZombieAtWorld } from './zombies.js';
 import { logEvent } from './ui.js';
 import { reportDirectorEvent } from './cinematics.js';
-import { recordKnownPlace, recordMemoryEvent } from './memory.js';
+import { recordKnownPlace, recordMemoryEvent, removeKnownPlace } from './memory.js';
 import { emitNoise } from './noise.js';
 import { RUN_LENGTH_DAYS } from './overlay.js';
 
@@ -16,6 +17,42 @@ import { RUN_LENGTH_DAYS } from './overlay.js';
 let nextEventDay = randInt(2, 4);
 let activeEventSummary = '';
 const airdropBeacons = [];
+// === FIX_V0915_1_AIRDROP_PLACE === (Temporary named places for active Supply Airdrops so move_to/search/pick_up work!)
+const activeAirdrops = [];
+let airdropSeq = 0;
+
+function getActiveAirdrops() {
+  return activeAirdrops;
+}
+
+function pruneEmptyAirdrops() {
+  for (let i = activeAirdrops.length - 1; i >= 0; i--) {
+    const ad = activeAirdrops[i];
+    const hasLeft = ad.items.some((it) => it && !it.taken);
+    if (!hasLeft) {
+      activeAirdrops.splice(i, 1);
+      for (const s of survivors) {
+        removeKnownPlace(s, ad.name);
+      }
+    }
+  }
+}
+
+function findActiveAirdropByQuery(queryStr) {
+  pruneEmptyAirdrops();
+  if (!activeAirdrops.length || !queryStr) return null;
+  const low = String(queryStr).trim().toLowerCase();
+  if (!low) return null;
+  // Exact/substring match on name or spot label first
+  const byLabel = activeAirdrops.find(
+    (ad) => ad.name.toLowerCase().includes(low) || ad.spotLabel.toLowerCase().includes(low) || low.includes(ad.spotLabel.toLowerCase())
+  );
+  if (byLabel) return byLabel;
+  if (low.includes('airdrop') || low.includes('air drop') || low.includes('supply drop') || low.includes('flare crate') || low === 'drop') {
+    return activeAirdrops[activeAirdrops.length - 1];
+  }
+  return null;
+}
 
 // === FIX_1_RESCUE_LZ_PATHING === (Placed on walkable Downtown Park path beside the pond — NOT in TILE_WATER!)
 const RESCUE_LZ_TILE = { tx: 96, tz: 107, label: 'Downtown Park LZ' };
@@ -175,14 +212,35 @@ function triggerSupplyAirdrop() {
   worldGroup.add(g);
   airdropBeacons.push({ group: g, life: 95 });
 
-  spawnSupplyDropAt(spot.tx, spot.tz, 'steel', 'Supply Airdrop');
-  spawnSupplyDropAt(spot.tx + 1, spot.tz, 'antibiotics', 'Supply Airdrop');
-  spawnSupplyDropAt(spot.tx - 1, spot.tz, 'ammo_rifle', 'Supply Airdrop');
-  spawnSupplyDropAt(spot.tx, spot.tz + 1, rng() < 0.5 ? 'shotgun' : 'rifle', 'Supply Airdrop');
+  // === FIX_V0915_1_AIRDROP_PLACE === (Register temporary named Airdrop place with walkable tile & add to all survivors' DISCOVERED PLACES!)
+  const dropName = `Airdrop (${spot.label})`;
+  const gunType = rng() < 0.5 ? 'shotgun' : 'rifle';
+  const dropItems = [
+    spawnSupplyDropAt(spot.tx, spot.tz, 'steel', dropName),
+    spawnSupplyDropAt(spot.tx + 1, spot.tz, 'antibiotics', dropName),
+    spawnSupplyDropAt(spot.tx - 1, spot.tz, 'ammo_rifle', dropName),
+    spawnSupplyDropAt(spot.tx, spot.tz + 1, gunType, dropName)
+  ].filter(Boolean);
+  const walkGoal = isWalkable(spot.tx, spot.tz, false)
+    ? { tx: spot.tx, tz: spot.tz }
+    : (getAdjacentWalkableTile(spot.tx, spot.tz, spot.tx, spot.tz, false) || { tx: spot.tx, tz: spot.tz });
+  activeAirdrops.push({
+    id: ++airdropSeq,
+    name: dropName,
+    spotLabel: spot.label,
+    tx: walkGoal.tx,
+    tz: walkGoal.tz,
+    items: dropItems
+  });
+  for (const s of survivors) {
+    if (!s.dead && !s.extracted) {
+      recordKnownPlace(s, dropName, `Supply Airdrop (tile ${walkGoal.tx},${walkGoal.tz}) — steel, antibiotics, ammo & ${gunType}!`);
+    }
+  }
 
   emitNoise(pos.x, pos.z, 'airdrop', 55, `loud supply airdrop at ${spot.label}`);
   playSound('flare');
-  const msg = `Supply Airdrop landed at ${spot.label} (tile ${spot.tx},${spot.tz}) — Steel, Antibiotics & weapons inside (loud)!`;
+  const msg = `Supply Airdrop landed at ${dropName} (tile ${walkGoal.tx},${walkGoal.tz}) — Steel, Antibiotics & weapons inside (loud)!`;
   broadcastEventToAllSurvivors(msg);
   logEvent(`EVENT: ${msg}`, 'flare');
   reportDirectorEvent('build_done', 86, { targetPos: pos, captionTitle: 'SUPPLY AIRDROP', captionSub: `Crate landed at ${spot.label} — loud!` });
@@ -256,6 +314,7 @@ function checkRandomDayEvent(dayNum) {
 }
 
 function updateEvents(dt, dayNum = 1, hour = 8) {
+  pruneEmptyAirdrops();
   for (let i = airdropBeacons.length - 1; i >= 0; i--) {
     airdropBeacons[i].life -= dt;
     if (airdropBeacons[i].life <= 0) {
@@ -333,4 +392,4 @@ function updateEvents(dt, dayNum = 1, hour = 8) {
   }
 }
 
-export { RESCUE_LZ_TILE, checkRandomDayEvent, getActiveEventSummary, getRescueChopperState, updateEvents };
+export { RESCUE_LZ_TILE, checkRandomDayEvent, findActiveAirdropByQuery, getActiveAirdrops, getActiveEventSummary, getRescueChopperState, pruneEmptyAirdrops, updateEvents };

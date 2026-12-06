@@ -48,6 +48,8 @@ function initSurvivorMemory(s) {
     discoveredBuildingIds: new Set(),
     exploredDirs: new Set(),
     lootedPlaces: {},    // { 'Maple House': 1, ... }
+    // === FIX_V0915_2_EMPTY_PLACE_MEMORY === (Per-building depleted item memory: { 'St. Jude Hospital': ['antibiotics'] })
+    depletedItems: {},
     lastBaseStashNote: 'not checked yet (check Maple House Base Crate)',
     longTerm: `${s.name} woke up in Maple House after the outbreak. Rescue helicopter arrives Day 30 dawn.`,
     plan: 'Check supplies at Maple House, scout beyond the suburbs for better gear, and survive until Day 30.',
@@ -171,7 +173,12 @@ function discoverNearbyPlaces(s, buildings, zombies, farmWaterPumpTile) {
   return newlyFound;
 }
 
-// === LOOTED_PLACES_MEMORY ===
+// === LOOTED_PLACES_MEMORY & FIX_V0915_2_EMPTY_PLACE_MEMORY ===
+function removeKnownPlace(s, placeName) {
+  if (!s || !s.memory || !s.memory.knownPlaces || !placeName) return;
+  delete s.memory.knownPlaces[placeName];
+}
+
 function markPlaceLooted(s, placeName, dayNum) {
   if (!s || !s.memory || !placeName) return;
   if (!s.memory.lootedPlaces) s.memory.lootedPlaces = {};
@@ -181,9 +188,60 @@ function markPlaceLooted(s, placeName, dayNum) {
   recordMemoryEvent(s, `Marked ${placeName} as looted (day ${dayNum}).`);
 }
 
+function isPlaceFullyLooted(s, placeName) {
+  return Boolean(s && s.memory && s.memory.lootedPlaces && s.memory.lootedPlaces[placeName] !== undefined);
+}
+
+function markPlaceItemGone(s, placeName, itemType) {
+  if (!s || !s.memory || !placeName || !itemType) return;
+  if (!s.memory.depletedItems) s.memory.depletedItems = {};
+  if (!Array.isArray(s.memory.depletedItems[placeName])) s.memory.depletedItems[placeName] = [];
+  if (!s.memory.depletedItems[placeName].includes(itemType)) {
+    s.memory.depletedItems[placeName].push(itemType);
+    recordMemoryEvent(s, `${placeName}: ${itemType} GONE.`);
+  }
+}
+
+function isPlaceItemGone(s, placeName, itemType) {
+  if (!s || !s.memory || !placeName) return false;
+  if (isPlaceFullyLooted(s, placeName)) return true;
+  const arr = s.memory.depletedItems?.[placeName];
+  return Boolean(Array.isArray(arr) && arr.includes(itemType));
+}
+
+function shareDepletedMemory(speaker, listener, text = '') {
+  if (!speaker?.memory || !listener?.memory) return;
+  const low = String(text || '').toLowerCase();
+  const talksMedsOrEmpty = /antibiot|cure|hospital|pharmacy|police|empty|gone|looted|nothing|none left|out of/.test(low);
+  if (!talksMedsOrEmpty) return;
+  for (const [place, items] of Object.entries(speaker.memory.depletedItems || {})) {
+    if (!Array.isArray(items)) continue;
+    for (const it of items) {
+      if (it === 'antibiotics' || low.includes(place.toLowerCase().split(' ')[0])) {
+        markPlaceItemGone(listener, place, it);
+      }
+    }
+  }
+  for (const [place, day] of Object.entries(speaker.memory.lootedPlaces || {})) {
+    if (low.includes(place.toLowerCase().split(' ')[0])) {
+      markPlaceLooted(listener, place, day);
+    }
+  }
+}
+
 function getLootedPlacesList(s) {
-  if (!s || !s.memory || !s.memory.lootedPlaces) return [];
-  return Object.entries(s.memory.lootedPlaces).map(([name, day]) => `${name} (looted day ${day})`);
+  if (!s || !s.memory) return [];
+  const list = [];
+  for (const [name, day] of Object.entries(s.memory.lootedPlaces || {})) {
+    list.push(`${name} (looted day ${day})`);
+  }
+  for (const [name, items] of Object.entries(s.memory.depletedItems || {})) {
+    if (s.memory.lootedPlaces && s.memory.lootedPlaces[name] !== undefined) continue;
+    if (Array.isArray(items) && items.length > 0) {
+      list.push(`${name}: ${items.join(', ')} GONE`);
+    }
+  }
+  return list;
 }
 
 function inferMoodFromText(text, explicitMood = null) {
@@ -347,7 +405,8 @@ function initDiariesDrawerUI() {
 export {
   MOOD_ICONS, addDiaryEntry, discoverNearbyPlaces, getAllDiaries, getLatestDiaryQuote,
   getLootedPlacesList, getRecentHeardLines, hasGrudgeAgainst, initDiariesDrawerUI,
-  initSurvivorMemory, markPlaceLooted, recordHeardSpeech, recordKnownPlace,
-  recordMemoryEvent, recordPermanentMemory, recordWitnessedCrime, renderDiariesDrawer,
-  setSurvivorOpinion, updateOpinionIcons, writeFallbackNightDiary
+  initSurvivorMemory, isPlaceFullyLooted, isPlaceItemGone, markPlaceItemGone, markPlaceLooted,
+  recordHeardSpeech, recordKnownPlace, recordMemoryEvent, recordPermanentMemory,
+  recordWitnessedCrime, removeKnownPlace, renderDiariesDrawer, setSurvivorOpinion,
+  shareDepletedMemory, updateOpinionIcons, writeFallbackNightDiary
 };

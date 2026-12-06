@@ -7,7 +7,7 @@ import { WEAPONS, computeWeaponShot, consumeWeaponAmmo, getAmmoForWeapon, getBes
 import { ARMOR_TIERS, baseStash, breakInDoor, buildBarricade, buildFarmAndWater, buildGate, buildSafeRoad, buildSpikeTrap, buildTyreWall, buildWatchtower, buildWorkbench, claimHomeBase, consumeResources, createOrRepairBarricade, getAdjacentWalkableTile, getIndoorAdjacentWalkableTile, hasLineOfSight, hasResources, homeBase, isWalkable, raycastWalls, repairStructure, spawnArmorDebris, spawnImpactSpark, structures, syncSurvivorArmorVisual, upgradeHomeBase, upgradeStructure } from './base.js';
 import { ACTION_PRIORITY, assignActionPath, chooseAction, clearSurvivorAction, failActivePlanStep, interruptSurvivorAI, recordStepResult, setSurvivorAction } from './ai.js';
 import { runCloseRangeVerbNow } from './actions.js';
-import { discoverNearbyPlaces, hasGrudgeAgainst, initSurvivorMemory, markPlaceLooted, recordMemoryEvent } from './memory.js';
+import { discoverNearbyPlaces, hasGrudgeAgainst, initSurvivorMemory, markPlaceItemGone, markPlaceLooted, recordMemoryEvent } from './memory.js';
 import { cureInfectionWithAntibiotics, getInfectionSpeedMultiplier, initInfectionState } from './infection.js';
 import { emitNoise } from './noise.js';
 import { alertZombiesToNoise, damageZombie, zombies } from './zombies.js';
@@ -16,6 +16,7 @@ import { getAISettings, hasAnySavedAIKey, logEvent } from './ui.js';
 import { playEntityClip } from './modelLoader.js';
 import { directorState, reportDirectorEvent, storyMode, triggerSlowMo } from './cinematics.js';
 import { incStat, recordDeathStat, recordSleepNight } from './telemetry.js';
+import { pruneEmptyAirdrops } from './events.js';
 
 // === SURVIVORS ===
 const projectiles = [];
@@ -784,7 +785,7 @@ function hurtSurvivor(s, rawDamage, sourceLabel = 'damage') {
     const dtTile = worldToTile(s.x, s.z);
     const dBId = buildingGrid[dtTile.tz][dtTile.tx];
     const dLoc = dBId >= 0 ? buildings[dBId].name : `outdoors (${Math.round(s.x)},${Math.round(s.z)})`;
-    if (s.infected) incStat('infectionsTurned', s.name);
+    // === FIX_V0915_6_TURNED_STAT === (Do NOT increment infectionsTurned on combat death — infection.js increments it only when actually turning!)
     recordDeathStat(s.name, dayCount, timeOfDaySec / 3600, sourceLabel, dLoc);
     logEvent(`${s.name} melted after ${sourceLabel}!`, 'warn');
     reportDirectorEvent('death', 100, { subject: s, captionTitle: s.name, captionSub: `fell to ${sourceLabel}` });
@@ -1758,11 +1759,10 @@ function updateSurvivors(dt, worldState) {
             recordStepResult(s, `${verb} ${item.type} at ${bName}: OK`);
           }
           if (item.buildingId >= 0) {
+            const emptyName = buildings[item.buildingId].name;
             const anyLeft = supplies.some((it) => !it.taken && it.buildingId === item.buildingId);
             if (!anyLeft) {
-              const emptyName = buildings[item.buildingId].name;
               markPlaceLooted(s, emptyName, worldState.dayCount);
-              // Also notify any awake teammate currently inside this same emptied building
               for (const other of survivors) {
                 if (!other.dead && other.id !== s.id) {
                   const ot = worldToTile(other.x, other.z);
@@ -1771,7 +1771,24 @@ function updateSurvivors(dt, worldState) {
                   }
                 }
               }
+            } else if (item.type === 'antibiotics') {
+              // === FIX_V0915_2_EMPTY_PLACE_MEMORY === (Record "<place>: antibiotics GONE" the moment the last bottle in that building is taken!)
+              const anyAbLeft = supplies.some((it) => !it.taken && it.buildingId === item.buildingId && it.type === 'antibiotics');
+              if (!anyAbLeft) {
+                markPlaceItemGone(s, emptyName, 'antibiotics');
+                for (const other of survivors) {
+                  if (!other.dead && other.id !== s.id) {
+                    const ot = worldToTile(other.x, other.z);
+                    if (buildingGrid[ot.tz][ot.tx] === item.buildingId) {
+                      markPlaceItemGone(other, emptyName, 'antibiotics');
+                    }
+                  }
+                }
+              }
             }
+          } else {
+            // === FIX_V0915_1_AIRDROP_PLACE === (Remove temporary Airdrop place immediately once its last item is taken!)
+            pruneEmptyAirdrops();
           }
           playSound('loot');
           clearSurvivorAction(s);

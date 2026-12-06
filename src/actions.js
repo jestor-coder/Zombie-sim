@@ -9,10 +9,10 @@ import { dayCount, timeOfDaySec } from './environment.js';
 import { formatTimestamp, logEvent } from './ui.js';
 import { formatSurvivorTag, reportDirectorEvent } from './cinematics.js';
 import { showSpeechBubble } from './bubbles.js';
-import { addDiaryEntry, markPlaceLooted, recordHeardSpeech, recordKnownPlace, recordMemoryEvent, recordPermanentMemory, recordWitnessedCrime, setSurvivorOpinion } from './memory.js';
+import { addDiaryEntry, isPlaceFullyLooted, markPlaceItemGone, markPlaceLooted, recordHeardSpeech, recordKnownPlace, recordMemoryEvent, recordPermanentMemory, recordWitnessedCrime, setSurvivorOpinion, shareDepletedMemory } from './memory.js';
 import { emitNoise } from './noise.js';
 import { clearWitnessSuspicion, cureInfectionWithAntibiotics, inspectSurvivorForInfection } from './infection.js';
-import { RESCUE_LZ_TILE } from './events.js';
+import { RESCUE_LZ_TILE, findActiveAirdropByQuery, getActiveAirdrops, pruneEmptyAirdrops } from './events.js';
 
 // === FREE_VERB_ACTIONS ===
 // Physics checks ONLY — never morals! Betrayal, stealing, lying, hoarding, refusing help, teaming up, scouting, tree-chopping, and PvP are all allowed.
@@ -145,6 +145,38 @@ function scoreSearchItemForSurvivor(s, item, bType) {
   return score - dist * 1.5;
 }
 
+// === FIX_V0915_5_BARRICADE_NULL_GOAL === (Pick weakest door/window with a GUARANTEED walkable goal tile — never path to null!)
+function findReachableBarricadeOpening(s, preferredBuilding = null) {
+  const cur = worldToTile(s.x, s.z);
+  const curBId = buildingGrid[cur.tz]?.[cur.tx] ?? -1;
+  const order = [];
+  if (preferredBuilding) order.push(preferredBuilding);
+  if (curBId >= 0 && buildings[curBId] && !order.includes(buildings[curBId])) order.push(buildings[curBId]);
+  if (homeBase && !order.includes(homeBase)) order.push(homeBase);
+
+  for (const b of order) {
+    const candidates = [];
+    for (const d of b.doors || []) {
+      const hpRatio = d.barricade ? (d.barricade.hp / Math.max(1, d.barricade.maxHp)) : 0;
+      if (hpRatio >= 0.99) continue;
+      const canReach = isWalkable(d.tx, d.tz, false) || Boolean(getAdjacentWalkableTile(d.tx, d.tz, cur.tx, cur.tz, false));
+      if (canReach) candidates.push({ kind: 'door', obj: d, hpRatio });
+    }
+    for (const w of b.windows || []) {
+      const hpRatio = w.barricade ? (w.barricade.hp / Math.max(1, w.barricade.maxHp)) : 0;
+      if (hpRatio >= 0.99) continue;
+      if (getAdjacentWalkableTile(w.tx, w.tz, cur.tx, cur.tz, false)) {
+        candidates.push({ kind: 'window', obj: w, hpRatio });
+      }
+    }
+    if (candidates.length > 0) {
+      candidates.sort((a, c) => (a.hpRatio - c.hpRatio) || (a.kind === 'door' ? -1 : 1));
+      return { kind: candidates[0].kind, obj: candidates[0].obj };
+    }
+  }
+  return null;
+}
+
 function findBuildingByQuery(placeStr) {
   if (!placeStr) return null;
   const low = String(placeStr).trim().toLowerCase();
@@ -221,6 +253,8 @@ function deliverSpeech(speaker, text, isShout, targetName, onHeardInterruptFn, t
       if (mentionedBuilding && !other.memory?.knownPlaces?.[mentionedBuilding.name]) {
         recordKnownPlace(other, mentionedBuilding.name, `Heard about it from ${speaker.name}.`);
       }
+      // === FIX_V0915_2_EMPTY_PLACE_MEMORY === (Share GONE / looted knowledge with nearby allies who are told!)
+      shareDepletedMemory(speaker, other, clean);
       if (announcingClean && explicitTarget && other.id !== explicitTarget.id) {
         if (explicitTarget.witnessedBiteBy && explicitTarget.witnessedBiteBy.has(other.id) && !explicitTarget.hasSymptoms) {
           clearWitnessSuspicion(other, explicitTarget, nowGameSec / 3600);
@@ -703,6 +737,21 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     const place = args.place || args.building || args.to || args.destination || args.location || args.target || args.survivor;
     if (typeof place === 'string') {
       const pLow = place.toLowerCase().trim();
+      // === FIX_V0915_1_AIRDROP_PLACE === (Resolve active Supply Airdrops like "Airdrop (Main Avenue South)" or "Main Avenue South"!)
+      const activeAd = findActiveAirdropByQuery(place);
+      if (activeAd && !pLow.includes('helicopter') && !pLow.includes('chopper') && !/(^|\b)lz(\b|$)/.test(pLow)) {
+        if (verb === 'search') {
+          const nowGH = (worldState.dayCount || dayCount) * 24 + (worldState.hour || 8);
+          const avail = activeAd.items.filter((it) => it && !it.taken && (it.reservedBy === -1 || it.reservedBy === s.id) && !isItemBlacklisted(s, it, nowGH));
+          if (avail.length > 0) {
+            avail.sort((a, c) => scoreSearchItemForSurvivor(s, c, 'airdrop') - scoreSearchItemForSurvivor(s, a, 'airdrop'));
+            return { status: 'action', action: { type: 'loot', target: avail[0] } };
+          }
+          pruneEmptyAirdrops();
+          return { status: 'invalid', reason: `${activeAd.name} is already empty!` };
+        }
+        return { status: 'action', action: { type: 'goto', target: { tx: activeAd.tx, tz: activeAd.tz, buildingId: -1, label: activeAd.name } } };
+      }
       if (
         pLow.includes('helicopter') || pLow.includes('chopper') || pLow.includes('rescue') ||
         pLow.includes('helipad') || pLow.includes('park') || /(^|\b)lz(\b|$)/.test(pLow)
@@ -765,13 +814,38 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
         }
         b = nearB;
       }
-      if (!b) return { status: 'invalid', reason: 'You are outdoors and not inside or within 5m of a building — move_to a building first' };
+      if (!b) {
+        // === FIX_V0915_1_AIRDROP_PLACE === (If standing near an active Airdrop crate, search() grabs from it!)
+        const nowGH = (worldState.dayCount || dayCount) * 24 + (worldState.hour || 8);
+        for (const ad of getActiveAirdrops()) {
+          const ap = tileToWorld(ad.tx, ad.tz);
+          if (Math.hypot(ap.x - s.x, ap.z - s.z) <= 8.0) {
+            const avail = ad.items.filter((it) => it && !it.taken && (it.reservedBy === -1 || it.reservedBy === s.id) && !isItemBlacklisted(s, it, nowGH));
+            if (avail.length > 0) {
+              avail.sort((a, c) => scoreSearchItemForSurvivor(s, c, 'airdrop') - scoreSearchItemForSurvivor(s, a, 'airdrop'));
+              return { status: 'action', action: { type: 'loot', target: avail[0] } };
+            }
+          }
+        }
+        return { status: 'invalid', reason: 'You are outdoors and not inside or within 5m of a building — move_to a building first' };
+      }
     }
     if (!b) return { status: 'invalid', reason: `Unknown place "${rawPlaceStr || 'none'}" — use scout(north|east|northeast|...) to discover new places` };
     if (verb === 'search') {
-      // === FIX_V099_1_UNREACHABLE_TARGET_BLACKLIST & FIX_V0912_4_SEARCH_UNDEFINED === (Prefer water/food if thirsty/hungry instead of always grabbing food slot-0 first!)
+      // === FIX_V0915_2_EMPTY_PLACE_MEMORY === (Fail fast on already fully looted places instead of re-walking/re-searching!)
+      if (isPlaceFullyLooted(s, b.name)) {
+        return { status: 'invalid', reason: `${b.name} is already marked fully looted — skip it and try another place` };
+      }
       const nowGH = (worldState.dayCount || dayCount) * 24 + (worldState.hour || 8);
       const inBItems = supplies.filter((it) => !it.taken && it.buildingId === b.id && (it.reservedBy === -1 || it.reservedBy === s.id) && !isItemBlacklisted(s, it, nowGH));
+      // Record antibiotics GONE when an infected survivor searches a medical/police building with 0 antibiotics left!
+      const hasAbHere = inBItems.some((it) => it.type === 'antibiotics');
+      if (!hasAbHere && (b.type === 'hospital' || b.type === 'pharmacy' || (b.type === 'police' && (!POLICE_ARMOURY_DOOR || !POLICE_ARMOURY_DOOR.locked)))) {
+        markPlaceItemGone(s, b.name, 'antibiotics');
+        if (s.infected && (s.inventory.antibiotics || 0) === 0 && (b.type === 'hospital' || b.type === 'pharmacy')) {
+          return { status: 'invalid', reason: `${b.name}: antibiotics GONE — go to the next antibiotics source (Pharmacy, Police Station, Airdrop, Base Crate, or ally)!` };
+        }
+      }
       if (inBItems.length > 0) {
         // === FIX_V0913_2_SMART_PICKUP_AND_SEARCH === (Pick highest-value needed item — Fire Axe in Hardware, Pistol/Vest/Steel in Police, Water/Food when hungry/thirsty — never random flashlights first!)
         inBItems.sort((a, c) => scoreSearchItemForSurvivor(s, c, b.type) - scoreSearchItemForSurvivor(s, a, b.type));
@@ -914,24 +988,22 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
       if (!hasResources(s, { wood: 1 })) return { status: 'invalid', reason: 'Need 1 wood to repair' };
       return { status: 'action', action: { type: 'repair', target: { structureId: dmg.id, buildingId: homeBase ? homeBase.id : -1 } } };
     }
-    if (homeBase && hasResources(s, { wood: 1 })) {
-      const dr = homeBase.doors.find((d) => !d.barricade || d.barricade.hp < d.barricade.maxHp);
-      if (dr) return { status: 'action', action: { type: 'barricade', target: { kind: 'door', obj: dr } } };
-      const wn = homeBase.windows.find((w) => !w.barricade || w.barricade.hp < w.barricade.maxHp);
-      if (wn) return { status: 'action', action: { type: 'barricade', target: { kind: 'window', obj: wn } } };
+    if (hasResources(s, { wood: 1 })) {
+      // === FIX_V0915_5_BARRICADE_NULL_GOAL === (Default to weakest reachable door/window of current building or Maple House!)
+      const opening = findReachableBarricadeOpening(s, homeBase);
+      if (opening) return { status: 'action', action: { type: 'barricade', target: opening } };
       const missBp = baseBlueprints.find((bp) => !structures.some((st) => st.hp > 0 && st.tx === bp.tx && st.tz === bp.tz && st.type === bp.structureType) && hasResources(s, bp.cost));
       if (missBp) return { status: 'action', action: { type: 'build', target: { ...missBp } } };
     }
-    return { status: 'invalid', reason: 'No damaged structures or open base doors/windows to repair' };
+    return { status: 'invalid', reason: 'No damaged structures or open reachable doors/windows to repair' };
   }
   if (verb === 'barricade') {
-    if (!homeBase || !hasResources(s, { wood: 1 })) return { status: 'invalid', reason: 'Need 1 wood to barricade Maple House' };
-    if (args._barricade) return { status: 'action', action: { type: 'barricade', target: args._barricade } };
-    const dr = homeBase.doors.find((d) => !d.barricade || d.barricade.hp < d.barricade.maxHp);
-    if (dr) return { status: 'action', action: { type: 'barricade', target: { kind: 'door', obj: dr } } };
-    const wn = homeBase.windows.find((w) => !w.barricade || w.barricade.hp < w.barricade.maxHp);
-    if (wn) return { status: 'action', action: { type: 'barricade', target: { kind: 'window', obj: wn } } };
-    return { status: 'invalid', reason: 'All Maple House doors and windows are already barricaded' };
+    if (!hasResources(s, { wood: 1 })) return { status: 'invalid', reason: 'Need 1 wood to barricade' };
+    if (args._barricade && args._barricade.obj) return { status: 'action', action: { type: 'barricade', target: args._barricade } };
+    // === FIX_V0915_5_BARRICADE_NULL_GOAL === (Default to survivor's current building's or Maple House's weakest reachable door/window!)
+    const opening = findReachableBarricadeOpening(s, null);
+    if (opening) return { status: 'action', action: { type: 'barricade', target: opening } };
+    return { status: 'invalid', reason: 'All reachable doors and windows are already barricaded' };
   }
   if (verb === 'craft') {
     // No Workbench needed! Craft Wood Armour (2 wood) or Steel Armour (2 steel) directly!
@@ -955,4 +1027,4 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
   return { status: 'invalid', reason: `Unknown verb "${verb}"` };
 }
 
-export { deliverSpeech, executeVerbAction, findNearestChoppableTree, runCloseRangeVerbNow };
+export { deliverSpeech, executeVerbAction, findNearestChoppableTree, findReachableBarricadeOpening, runCloseRangeVerbNow, scoreSearchItemForSurvivor };

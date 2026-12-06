@@ -4,9 +4,9 @@ import { ARMOR_TIERS, baseBlueprints, baseStash, getBaseRepairTargets, hasLineOf
 import { getInventoryCount, survivors } from './survivors.js';
 import { getEquippedWeapon } from './weapons.js';
 import { compassDirection, getHeardNoisesFor } from './noise.js';
-import { getLootedPlacesList, getRecentHeardLines } from './memory.js';
+import { getLootedPlacesList, getRecentHeardLines, isPlaceItemGone } from './memory.js';
 import { RUN_LENGTH_DAYS } from './overlay.js';
-import { RESCUE_LZ_TILE, getRescueChopperState } from './events.js';
+import { RESCUE_LZ_TILE, getActiveAirdrops, getRescueChopperState } from './events.js';
 
 // === PURE_SANDBOX_OBSERVATION === (3 Materials: Wood/Concrete/Steel, Bandages/Antibiotics, Fog-of-War, Rescue Chopper!)
 function formatCarriedItems(s) {
@@ -108,11 +108,20 @@ function buildPriorityWeightsLine(s, worldState, visZ, closestZ, closestZD, chop
     if ((s.inventory.antibiotics || 0) > 0) {
       pressures.push({ w: 99, text: `CRITICAL (99): YOU ARE INFECTED — antibiotics in bag NOT used yet! Call use("antibiotics") NOW!` });
     } else {
-      // === FIX_V0914_2_INFECTION_OVERRIDES_DUSK === (Infection always outranks dusk/chores — send them straight to Base Crate or St. Jude Hospital!)
+      // === FIX_V0914_2_INFECTION_OVERRIDES_DUSK & FIX_V0915_2_EMPTY_PLACE_MEMORY === (List NEXT available antibiotics source if St. Jude Hospital is marked GONE!)
       const infW = remH < 8 ? 99 : 98;
-      const abHint = (baseStash.antibiotics || 0) > 0
-        ? 'Base Crate has antibiotics — take_stash("antibiotics") & use("antibiotics") NOW!'
-        : 'move_to("St. Jude Hospital") -> search("St. Jude Hospital") -> use("antibiotics") NOW (overrides dusk)!';
+      const nextSources = [];
+      if ((baseStash.antibiotics || 0) > 0) nextSources.push('Base Crate (take_stash("antibiotics"))');
+      const allyWithAb = survivors.find((o) => !o.dead && !o.extracted && o.id !== s.id && (o.inventory?.antibiotics || 0) > 0);
+      if (allyWithAb) nextSources.push(`${allyWithAb.name} (carrying antibiotics — ask/trade)`);
+      const dropWithAb = getActiveAirdrops().find((ad) => ad.items.some((it) => it && !it.taken && it.type === 'antibiotics'));
+      if (dropWithAb) nextSources.push(`${dropWithAb.name}`);
+      if (!isPlaceItemGone(s, 'St. Jude Hospital', 'antibiotics')) nextSources.push('St. Jude Hospital');
+      if (!isPlaceItemGone(s, 'Pharmacy', 'antibiotics')) nextSources.push('Pharmacy');
+      if (!isPlaceItemGone(s, 'Police Station', 'antibiotics')) nextSources.push('Police Station (armoury)');
+      const abHint = nextSources.length > 0
+        ? `Go to ${nextSources[0]} -> search -> use("antibiotics") NOW (other sources: ${nextSources.slice(1).join(', ') || 'none'})!`
+        : 'All known medical spots empty — check Base Crate, ask allies, or watch for Supply Airdrop!';
       pressures.push({ w: infW, text: `CRITICAL (${infW}): INFECTED (${remH.toFixed(0)}h left) — ${abHint}` });
     }
   }

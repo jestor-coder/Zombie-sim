@@ -229,13 +229,22 @@ let farmAxePlaced = false;
 let policeIdx = 0;
 let hospIdx = 0;
 let armyIdx = 0;
+// === FIX_V0915_4_ANTIBIOTICS_SUPPLY === (Exact guaranteed antibiotics counts: St. Jude Lab 4, Pharmacy 2, Police Armoury 1!)
+let hospLabAbCount = 0;
+let pharmAbCount = 0;
+let policeArmAbPlaced = false;
 
 for (const sh of shelfSpots) {
   if (sh.buildingType === 'police') {
     if (sh.roomTag === 'armoury') {
-      // Locked Police Armoury: pistols, pistol ammo, Police Vests + small Steel stash (2-3 bundles)!
+      // Locked Police Armoury: pistols, pistol ammo, Police Vests, Steel + 1 emergency Antibiotics!
       const armA = ['pistol', 'vest', 'steel', 'pistol'][policeIdx % 4];
-      const armB = ['ammo_pistol', 'steel', 'ammo_pistol', 'vest'][policeIdx % 4];
+      let armB = ['ammo_pistol', 'steel', 'ammo_pistol', 'vest'][policeIdx % 4];
+      // === FIX_V0915_4_ANTIBIOTICS_SUPPLY === (1 antibiotics inside Police Station armoury!)
+      if (!policeArmAbPlaced) {
+        armB = 'antibiotics';
+        policeArmAbPlaced = true;
+      }
       policeIdx++;
       spawnSupplyOnShelf(sh, armA, 0);
       spawnSupplyOnShelf(sh, armB, 1);
@@ -247,10 +256,11 @@ for (const sh of shelfSpots) {
       spawnSupplyOnShelf(sh, polB, 1);
     }
   } else if (sh.buildingType === 'hospital') {
-    // Hospital: ANTIBIOTICS (only infection cure!) + Bandages!
+    // === FIX_V0915_4_ANTIBIOTICS_SUPPLY === (St. Jude Hospital lab holds 4 guaranteed antibiotics + bandages!)
     if (sh.roomTag === 'lab') {
-      spawnSupplyOnShelf(sh, 'antibiotics', 0);
-      spawnSupplyOnShelf(sh, hospIdx++ % 2 === 0 ? 'antibiotics' : 'bandage', 1);
+      const labSlot0 = hospLabAbCount < 4 ? (hospLabAbCount++, 'antibiotics') : 'bandage';
+      spawnSupplyOnShelf(sh, labSlot0, 0);
+      spawnSupplyOnShelf(sh, 'bandage', 1);
     } else {
       spawnSupplyOnShelf(sh, 'bandage', 0);
       spawnSupplyOnShelf(sh, 'bandage', 1);
@@ -293,9 +303,10 @@ for (const sh of shelfSpots) {
     spawnSupplyOnShelf(sh, 'food', 0);
     spawnSupplyOnShelf(sh, 'water', 1);
   } else if (sh.buildingType === 'pharmacy') {
-    // === FIX_V0910_3_ANTIBIOTICS_STOCKPILE === (Small antibiotics reserve in Pharmacy alongside St. Jude Hospital!)
+    // === FIX_V0910_3_ANTIBIOTICS_STOCKPILE & FIX_V0915_4_ANTIBIOTICS_SUPPLY === (Guaranteed 2 antibiotics in Pharmacy!)
     spawnSupplyOnShelf(sh, 'bandage', 0);
-    spawnSupplyOnShelf(sh, (hospIdx++ % 3 === 0) ? 'antibiotics' : (rng() < 0.65 ? 'bandage' : 'flare'), 1);
+    const pSlot1 = pharmAbCount < 2 ? (pharmAbCount++, 'antibiotics') : (rng() < 0.65 ? 'bandage' : 'flare');
+    spawnSupplyOnShelf(sh, pSlot1, 1);
   } else if (sh.buildingType === 'gas') {
     spawnSupplyOnShelf(sh, rng() < 0.55 ? 'concrete' : 'flare', 0);
     spawnSupplyOnShelf(sh, rng() < 0.55 ? 'water' : 'bandage', 1);

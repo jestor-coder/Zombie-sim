@@ -10,11 +10,11 @@ import { getBestAvailableWeapon, getCombatRange, isGunWeapon } from './weapons.j
 import { dayCount, timeOfDaySec } from './environment.js';
 import { getAISettings, getSurvivorAIConfig, hasAnySavedAIKey } from './ui.js';
 import { buildObservationReport } from './observe.js';
-import { deliverSpeech, executeVerbAction, findNearestChoppableTree } from './actions.js';
-import { addDiaryEntry, hasGrudgeAgainst, recordMemoryEvent, setSurvivorOpinion, writeFallbackNightDiary } from './memory.js';
+import { deliverSpeech, executeVerbAction, findNearestChoppableTree, findReachableBarricadeOpening, scoreSearchItemForSurvivor } from './actions.js';
+import { addDiaryEntry, hasGrudgeAgainst, isPlaceFullyLooted, isPlaceItemGone, recordMemoryEvent, setSurvivorOpinion, writeFallbackNightDiary } from './memory.js';
 import { onNoiseEmitted } from './noise.js';
 import { setLiveThoughtFor } from './cinematics.js';
-import { RESCUE_LZ_TILE, getRescueChopperState } from './events.js';
+import { RESCUE_LZ_TILE, getActiveAirdrops, getRescueChopperState } from './events.js';
 import { incStat, recordAIDebugLine, recordDetectorLine, recordFullSentPrompt } from './telemetry.js';
 
 // === PURE_SANDBOX_AI_BRAIN ===
@@ -898,16 +898,140 @@ function choosePureReflexAction(s, worldState = null) {
   return null;
 }
 
-function applyReflexIfWaiting(s) {
-  const act = choosePureReflexAction(s);
-  if (!act) return false;
-  if (act.type === 'shoot') {
-    return setSurvivorAction(s, act, ACTION_PRIORITY.REFLEX, 'waiting_shoot_reflex', { direct: true, path: [], workTimer: 0, pausePlan: true });
+function applyReflexIfWaiting(s, worldState = null) {
+  const act = choosePureReflexAction(s, worldState);
+  if (act) {
+    if (act.type === 'shoot') {
+      return setSurvivorAction(s, act, ACTION_PRIORITY.REFLEX, 'waiting_shoot_reflex', { direct: true, path: [], workTimer: 0, pausePlan: true });
+    }
+    if (act.type === 'hide') {
+      return setSurvivorAction(s, act, ACTION_PRIORITY.REFLEX, 'waiting_hide_reflex', { direct: true, path: [{ tx: act.target.tx, tz: act.target.tz }], workTimer: 0, pausePlan: true });
+    }
   }
-  if (act.type === 'hide') {
-    return setSurvivorAction(s, act, ACTION_PRIORITY.REFLEX, 'waiting_hide_reflex', { direct: true, path: [{ tx: act.target.tx, tz: act.target.tz }], workTimer: 0, pausePlan: true });
+  // === FIX_V0915_3_IDLE_DURING_AI_PAUSE === (Run cheap holding task while AI call is in flight so survivor never stands frozen!)
+  if (worldState && !s.action && !s.sleepingBed && !s.collapsedAsleep && !s.indoorRest) {
+    const noPlan = (!s.actionQueue || s.actionQueue.length === 0) && (!s.pausedPlan || s.pausedPlan.length === 0);
+    if (noPlan) return tryStartHoldingTask(s, worldState);
   }
   return false;
+}
+
+// === FIX_V0915_3_IDLE_DURING_AI_PAUSE === (Cheap holding tasks while waiting on queued / 429-paused / 503-retrying AI — never wipes active plans!)
+function isSurvivorAwaitingAI(s) {
+  if (!s || s.dead || s.extracted) return false;
+  if (isSurvivorWaitingOnAI(s.id) || s.aiNeedsThink) return true;
+  const now = Date.now();
+  if ((aiNextCallMsBySurvivor.get(s.id) || 0) > now) return true;
+  for (const b of providerQueues.values()) {
+    if (b.jobs.some((j) => j.survivor && j.survivor.id === s.id)) return true;
+  }
+  const sCfg = resolveEffectiveAIConfig(s.name);
+  if (sCfg.enabled) {
+    const b = getProviderBucket(sCfg.bucketKey || sCfg.provider);
+    if (getBucketWaitMs(b, now) > 0) return true;
+  }
+  return false;
+}
+
+function chooseHoldingTaskAction(s, worldState) {
+  const hNow = worldState.hour;
+  const isNight = hNow >= 19.5 || hNow < 5.5;
+  const cur = worldToTile(s.x, s.z);
+  const curBId = buildingGrid[cur.tz]?.[cur.tx] ?? -1;
+  const nowGH = dayCount * 24 + hNow;
+
+  // 1. Infected + knows a cure source -> keep moving toward it / cure immediately!
+  if (s.infected) {
+    if ((s.inventory.antibiotics || 0) > 0) {
+      return { type: 'eat', target: { item: 'antibiotics' }, _direct: true };
+    }
+    if (homeBase && baseCrateTile && (baseStash.antibiotics || 0) > 0) {
+      return { type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, takeStash: 'antibiotics', label: 'Base Crate (antibiotics)' } };
+    }
+    for (const ad of getActiveAirdrops()) {
+      const abDrop = ad.items.find((it) => it && !it.taken && it.type === 'antibiotics' && (it.reservedBy === -1 || it.reservedBy === s.id) && !isItemBlacklisted(s, it, nowGH));
+      if (abDrop) return { type: 'loot', target: abDrop };
+    }
+    let bestAb = null;
+    let bestAbD = Infinity;
+    for (const it of supplies) {
+      if (it.taken || it.type !== 'antibiotics') continue;
+      if (it.reservedBy !== -1 && it.reservedBy !== s.id) continue;
+      if (isItemBlacklisted(s, it, nowGH)) continue;
+      if (it.buildingId >= 0) {
+        const bName = buildings[it.buildingId]?.name;
+        if (bName && isPlaceItemGone(s, bName, 'antibiotics')) continue;
+      }
+      const d = Math.hypot(it.wx - s.x, it.wz - s.z);
+      if (d < bestAbD) { bestAbD = d; bestAb = it; }
+    }
+    if (bestAb) return { type: 'loot', target: bestAb };
+  }
+
+  // 2. Night -> stay indoors, repair/barricade if wood available, else rest!
+  if (isNight) {
+    if (curBId < 0 && homeBase) {
+      const dest = pick(homeBase.interiorTiles) || homeBase.centerTile;
+      if (dest) return { type: 'goto', target: { tx: dest.tx, tz: dest.tz, buildingId: homeBase.id, label: homeBase.name } };
+    }
+    if (hasResources(s, { wood: 1 })) {
+      const dmg = structures.find((st) => st.hp > 0 && st.hp < st.maxHp * 0.90);
+      if (dmg && homeBase && curBId === homeBase.id) {
+        return { type: 'repair', target: { structureId: dmg.id, buildingId: homeBase.id } };
+      }
+      const openDoorOrWin = findReachableBarricadeOpening(s, homeBase);
+      if (openDoorOrWin) return { type: 'barricade', target: openDoorOrWin };
+    }
+    if (s.sleepCooldown <= 0 && !findNearestZombie(s.x, s.z, 7.5, true)) {
+      const bed = findBestAvailableBed(s, true);
+      if (bed) return { type: 'sleep', target: bed };
+    }
+    if (curBId >= 0 && !findZombieInsideBuilding(curBId)) {
+      return { type: '_indoorRest' };
+    }
+    return null;
+  }
+
+  // 3. Day -> stash surplus in Base Crate, chop nearby tree if holding axe, else loot nearest unlooted building within ~40m!
+  if (homeBase && baseCrateTile && survivorHasSurplusForBase(s)) {
+    return { type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, depositStash: true, depositItem: null, label: 'Base Crate (stash)' } };
+  }
+  if (s.weapons && s.weapons.includes('axe')) {
+    const tr = findNearestChoppableTree(s, 40);
+    if (tr) {
+      const adj = getAdjacentWalkableTile(tr.tx, tr.tz, cur.tx, cur.tz, false);
+      if (adj) return { type: 'chop_tree', target: { tx: adj.tx, tz: adj.tz, tree: tr, buildingId: -1, label: 'chop tree' } };
+    }
+  }
+  if (getInventoryCount(s) < s.capacity) {
+    let bestItem = null;
+    let bestScore = -Infinity;
+    for (const it of supplies) {
+      if (it.taken || it.buildingId < 0) continue;
+      if (it.reservedBy !== -1 && it.reservedBy !== s.id) continue;
+      if (isItemBlacklisted(s, it, nowGH)) continue;
+      const b = buildings[it.buildingId];
+      if (!b || isPlaceFullyLooted(s, b.name)) continue;
+      const d = Math.hypot(it.wx - s.x, it.wz - s.z);
+      if (d > 40) continue;
+      const sc = scoreSearchItemForSurvivor(s, it, b.type);
+      if (sc > bestScore) { bestScore = sc; bestItem = it; }
+    }
+    if (bestItem) return { type: 'loot', target: bestItem };
+  }
+  return null;
+}
+
+function tryStartHoldingTask(s, worldState) {
+  const act = chooseHoldingTaskAction(s, worldState);
+  if (!act) return false;
+  if (act.type === '_indoorRest') {
+    s.indoorRest = true;
+    return true;
+  }
+  act._isHoldingTask = true;
+  const opts = act._direct ? { direct: true, path: [], workTimer: 0.45 } : {};
+  return setSurvivorAction(s, act, ACTION_PRIORITY.BRAIN, 'holding_task', opts);
 }
 
 async function summarizeNightAllSurvivors(dayNum) {
@@ -978,7 +1102,7 @@ function tickAIBrain(_dt, worldState) {
     }
 
     if (isSurvivorWaitingOnAI(s.id)) {
-      applyReflexIfWaiting(s);
+      applyReflexIfWaiting(s, worldState);
       continue;
     }
 
@@ -1173,13 +1297,18 @@ function tickAIBrain(_dt, worldState) {
       }
     }
 
-    // 7. Ask Live AI ONLY when plan is completely done (or hard-broken / step failed)
+    // 7. Ask Live AI ONLY when plan is completely done (or hard-broken / step failed / running a low-priority holding task)
     const noPendingPlan = (!s.actionQueue || s.actionQueue.length === 0) && (!s.pausedPlan || s.pausedPlan.length === 0);
-    if (aiActive && (!s.action || s.aiNeedsThink) && noPendingPlan) {
+    const onHoldingTask = Boolean(s.action && s.action._isHoldingTask);
+    if (aiActive && (!s.action || onHoldingTask || s.aiNeedsThink) && noPendingPlan) {
       const isUrgent = Boolean(s.aiInterruptedReason);
       const reason = s.aiInterruptedReason || '';
       if (enqueueSurvivorThink(s, worldState, isUrgent, reason)) {
         s.aiInterruptedReason = '';
+      }
+      // === FIX_V0915_3_IDLE_DURING_AI_PAUSE === (If still idle while AI is queued/paused/retrying, run a non-destructive holding task!)
+      if (!s.action && isSurvivorAwaitingAI(s)) {
+        tryStartHoldingTask(s, worldState);
       }
     }
   }
@@ -1655,10 +1784,25 @@ function computeActionGoalAndPath(s, act) {
   } else if (act.type === 'break_in') {
     goal = getAdjacentWalkableTile(act.target.tx, act.target.tz, cur.tx, cur.tz, false);
   } else if (act.type === 'barricade') {
-    const obj = act.target.obj;
-    goal = act.target.kind === 'door'
-      ? { tx: obj.tx, tz: obj.tz }
-      : getAdjacentWalkableTile(obj.tx, obj.tz, cur.tx, cur.tz, false);
+    // === FIX_V0915_5_BARRICADE_NULL_GOAL === (Fallback to weakest reachable door/window if target missing or blocked — never path to null!)
+    let bKind = act.target?.kind;
+    let obj = act.target?.obj;
+    goal = obj
+      ? (bKind === 'door'
+        ? (isWalkable(obj.tx, obj.tz, false) ? { tx: obj.tx, tz: obj.tz } : getAdjacentWalkableTile(obj.tx, obj.tz, cur.tx, cur.tz, false))
+        : getAdjacentWalkableTile(obj.tx, obj.tz, cur.tx, cur.tz, false))
+      : null;
+    if (!goal) {
+      const fallback = findReachableBarricadeOpening(s, null);
+      if (fallback) {
+        act.target = fallback;
+        bKind = fallback.kind;
+        obj = fallback.obj;
+        goal = bKind === 'door'
+          ? (isWalkable(obj.tx, obj.tz, false) ? { tx: obj.tx, tz: obj.tz } : getAdjacentWalkableTile(obj.tx, obj.tz, cur.tx, cur.tz, false))
+          : getAdjacentWalkableTile(obj.tx, obj.tz, cur.tx, cur.tz, false);
+      }
+    }
   } else if (act.type === 'build' || act.type === 'craft') {
     goal = getAdjacentWalkableTile(act.target.tx, act.target.tz, cur.tx, cur.tz, false) || { tx: act.target.tx, tz: act.target.tz };
   } else if (act.type === 'repair' || (act.type === 'upgrade' && act.target.structureId !== undefined)) {

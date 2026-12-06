@@ -20,7 +20,7 @@ let _camWallLastLogMs = 0;
 let _lastSimGameSec = -1;
 
 const simStats = {
-  version: 'v0.9.14',
+  version: 'v0.9.15',
   day: 1,
   gameHour: 8,
   realSeconds: 0,
@@ -240,7 +240,8 @@ function runAnomalyDetectors(realDt, gameDtSec, nowGameSec, allSurvivors, allZom
     const isNightWaitWindow = simStats.gameHour >= 19.5 || simStats.gameHour < 6.0;
     const inAnyBuilding = Boolean(_logCtx.buildingGrid && _logCtx.buildingGrid[stTile.tz]?.[stTile.tx] >= 0);
     const restingIndoors = Boolean(s.sleepingBed || s.collapsedAsleep || s.indoorRest || (isNightWaitWindow && inAnyBuilding));
-    const awakeIdle = !s.action && !restingIndoors;
+    // === FIX_V0915_3_IDLE_DURING_AI_PAUSE === (Holding tasks are active work, never counted as IDLE_LONG!)
+    const awakeIdle = !s.action && !restingIndoors && !(s.action && s.action._isHoldingTask);
     let idT = _idleLongTracker.get(s.name);
     if (!idT) {
       idT = { idleGameSec: 0, lastLogGameSec: -9999 };
