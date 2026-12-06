@@ -1,6 +1,6 @@
 import { DEBUG_MODE, FIXED_DT, SEED, START_DAY, worldToTile } from './config.js';
 import { camera, ensureAudio, playSound, renderer, scene } from './engine.js';
-import { STARTER_BASE_NAME, TILE_OBSTACLE, TILE_WALL, buildings, doors, mapGrid, updateBuildingRoofs, updateDistrictChunks, updateGasCanopyFade } from './world.js';
+import { STARTER_BASE_NAME, TILE_OBSTACLE, TILE_WALL, buildingGrid, buildings, doors, mapGrid, updateBuildingRoofs, updateDistrictChunks, updateGasCanopyFade } from './world.js';
 import { TILE_WATER } from './map.js';
 import { supplies } from './supplies.js';
 import { activeFlares, barricades, baseStash, claimHomeBase, homeBase, safeRoadGrid, setBaseSignVisible, structureGrid, structures, updateArmorDebris, updateFlares, updateSparks, updateStructures } from './base.js';
@@ -166,6 +166,7 @@ async function startSimulation() {
     getSurvivorAIConfig,
     getCameraPos: () => camera.position,
     mapGrid,
+    buildingGrid,
     structureGrid,
     TILE_WALL,
     TILE_OBSTACLE,
@@ -176,7 +177,7 @@ async function startSimulation() {
   });
   initTelemetryExportButton();
   updateAIStatusHUD();
-  logEvent(`Zombie Survival Sim v0.9.11 — Pure AI Sandbox (seed ${SEED}, Day ${START_DAY}).`);
+  logEvent(`Zombie Survival Sim v0.9.12 — Pure AI Sandbox (seed ${SEED}, Day ${START_DAY}).`);
   logEvent('Goal: Survive until Day 30 Rescue Helicopter! Wood → Concrete → Steel.', 'build');
 
   await preloadAllModels();

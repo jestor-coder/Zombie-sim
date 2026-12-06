@@ -5,7 +5,7 @@ import { POLICE_ARMOURY_DOOR, TILE_OBSTACLE, bedSpots, buildingGrid, buildings, 
 import { ITEM_META, supplies, takeSupplyItem } from './supplies.js';
 import { WEAPONS, computeWeaponShot, consumeWeaponAmmo, getAmmoForWeapon, getBestAvailableWeapon, getCombatRange, getEquippedWeapon, getTotalAmmo, isGunWeapon, syncSurvivorWeaponVisual } from './weapons.js';
 import { ARMOR_TIERS, baseStash, breakInDoor, buildBarricade, buildFarmAndWater, buildGate, buildSafeRoad, buildSpikeTrap, buildTyreWall, buildWatchtower, buildWorkbench, claimHomeBase, consumeResources, createOrRepairBarricade, getAdjacentWalkableTile, getIndoorAdjacentWalkableTile, hasLineOfSight, hasResources, homeBase, isWalkable, raycastWalls, repairStructure, spawnArmorDebris, spawnImpactSpark, structures, syncSurvivorArmorVisual, upgradeHomeBase, upgradeStructure } from './base.js';
-import { ACTION_PRIORITY, assignActionPath, chooseAction, clearSurvivorAction, interruptSurvivorAI, setSurvivorAction } from './ai.js';
+import { ACTION_PRIORITY, assignActionPath, chooseAction, clearSurvivorAction, failActivePlanStep, interruptSurvivorAI, recordStepResult, setSurvivorAction } from './ai.js';
 import { runCloseRangeVerbNow } from './actions.js';
 import { discoverNearbyPlaces, hasGrudgeAgainst, initSurvivorMemory, markPlaceLooted, recordMemoryEvent } from './memory.js';
 import { cureInfectionWithAntibiotics, getInfectionSpeedMultiplier, initInfectionState } from './infection.js';
@@ -660,8 +660,18 @@ function createSurvivorFromDef(def, idx) {
   };
   s.actionQueue = [];
   s.pausedPlan = [];
+  s.pausedPlanSetGameSec = 0;
   s.currentQueueVerb = null;
+  s.currentPlanStepIndex = 0;
   s.lastDuskBreakDay = -1;
+  // === FIX_V0912_1_STEP_TIMEOUT & FIX_V0912_2_FAILURE_FEEDBACK & FIX_V0912_3_SURVIVAL_REFLEX ===
+  s.lastPlanResult = '';
+  s.recentStepResults = [];
+  s.stepProgressX = pos.x;
+  s.stepProgressZ = pos.z;
+  s.stepProgressGameSec = 0;
+  s.indoorRest = false;
+  s.lastSurvivalReflexGoalGameSec = -9999;
   s.aiNeedsThink = false;
   s.aiInterruptedReason = '';
   s.lastAICallMs = 0;
@@ -737,25 +747,28 @@ function hurtSurvivor(s, rawDamage, sourceLabel = 'damage') {
     syncSurvivorArmorVisual(s);
   }
   s.health = Math.max(0, s.health - dmg);
-  s.flinchAnim = 0.45;
-  s.hitJiggle = 0.55;
-  s.fear = clamp(s.fear + 14, 0, 100);
-  recordMemoryEvent(s, `Took ${Math.round(dmg)} damage from ${sourceLabel} (HP ${Math.round(s.health)}).`);
-  // === FIX_V0910_10_ACTION_OWNER_LADDER === (Damage is a hard plan-breaker; wake sleepers cleanly through setSurvivorAction!)
-  const keepFleeing = Boolean(s.action && s.action.type === 'hide');
-  interruptSurvivorAI(s, `took damage from ${sourceLabel} (HP ${Math.round(s.health)})`, { keepPath: keepFleeing, hardBreak: true });
-  if (s.health > 0 && s.health < 32) {
-    reportDirectorEvent('near_death', 88, { subject: s, captionTitle: s.name, captionSub: `critically wounded (${Math.round(s.health)} HP)!` });
-  }
-
-  // Wake up if attacked while sleeping or collapsed!
-  if (s.collapsedAsleep) {
-    s.collapsedAsleep = false;
-    s.exhaustionCollapseAccum = 0;
-    s.rig.zzzSprite.visible = false;
-  }
-  if (s.sleepingBed) {
-    setSurvivorAction(s, null, ACTION_PRIORITY.REFLEX, 'attacked_while_sleeping', { clearQueue: true, sleepCooldown: 7.0 });
+  const isPassiveDrain = sourceLabel === 'starvation' || sourceLabel === 'dehydration';
+  if (!isPassiveDrain) {
+    s.flinchAnim = 0.45;
+    s.hitJiggle = 0.55;
+    s.fear = clamp(s.fear + 14, 0, 100);
+    recordMemoryEvent(s, `Took ${Math.round(dmg)} damage from ${sourceLabel} (HP ${Math.round(s.health)}).`);
+    // === FIX_V0910_10_ACTION_OWNER_LADDER & FIX_V0912_1_STEP_TIMEOUT === (Only combat hits hard-break plans; starvation/dehydration DoT NEVER wipes walking paths!)
+    const keepFleeing = Boolean(s.action && s.action.type === 'hide');
+    interruptSurvivorAI(s, `took damage from ${sourceLabel} (HP ${Math.round(s.health)})`, { keepPath: keepFleeing, hardBreak: true });
+    if (s.health > 0 && s.health < 32) {
+      reportDirectorEvent('near_death', 88, { subject: s, captionTitle: s.name, captionSub: `critically wounded (${Math.round(s.health)} HP)!` });
+    }
+    // Wake up if physically attacked while sleeping, resting, or collapsed!
+    if (s.collapsedAsleep || s.indoorRest) {
+      s.collapsedAsleep = false;
+      s.indoorRest = false;
+      s.exhaustionCollapseAccum = 0;
+      s.rig.zzzSprite.visible = false;
+    }
+    if (s.sleepingBed) {
+      setSurvivorAction(s, null, ACTION_PRIORITY.REFLEX, 'attacked_while_sleeping', { clearQueue: true, sleepCooldown: 7.0 });
+    }
   }
 
   if (s.health <= 0) {
@@ -1169,6 +1182,21 @@ function updateSurvivors(dt, worldState) {
     if (s.thirst <= 0) hurtSurvivor(s, dt * 1.8, 'dehydration');
     if (s.dead) continue;
 
+    // === FIX_V0912_3_SURVIVAL_REFLEX === (Safe indoor floor rest when energy < 10% at night inside a bedless building — pauses & resumes plan cleanly!)
+    if (s.indoorRest) {
+      s.energy = clamp(s.energy + dt * 3.4, 0, 100);
+      animateSurvivorRig(s, 'sleep', dt);
+      const curRT = worldToTile(s.x, s.z);
+      const curRBId = buildingGrid[curRT.tz][curRT.tx];
+      const intruderHere = curRBId >= 0 ? findZombieInsideBuilding(curRBId) : findNearestZombie(s.x, s.z, 6, true);
+      if (intruderHere || s.energy >= 55 || (!isNight && s.energy >= 35) || s.thirst < 15 || s.hunger < 15) {
+        s.indoorRest = false;
+        s.rig.zzzSprite.visible = false;
+        s.sleepCooldown = intruderHere ? 6.0 : 2.5;
+        logEvent(`${s.name} woke up from resting indoors (Energy ${Math.round(s.energy)}%).`);
+      }
+      continue;
+    }
     // === FIX_V097_1_SLEEP_REFLEX === (0-energy collapse turns into REAL vulnerable sleep on the spot until energy >= 35 or attacked!)
     if (s.collapsedAsleep) {
       s.energy = clamp(s.energy + dt * 2.2, 0, 100);
@@ -1274,10 +1302,17 @@ function updateSurvivors(dt, worldState) {
       let closest6D = 6.0;
       let sumZx = 0;
       let sumZz = 0;
+      const _drTile = worldToTile(s.x, s.z);
+      const _drBId = buildingGrid[_drTile.tz][_drTile.tx];
       for (const zmb of zombies) {
         if (zmb.dead) continue;
         const d = Math.hypot(zmb.x - s.x, zmb.z - s.z);
         if (d <= 8.0) {
+          // === FIX_V0912_1_STEP_TIMEOUT === (Ignore zombies behind solid exterior walls unless inside same building or in LOS!)
+          if (_drBId >= 0) {
+            const zt = worldToTile(zmb.x, zmb.z);
+            if (buildingGrid[zt.tz][zt.tx] !== _drBId && !hasLineOfSight(s.x, s.z, zmb.x, zmb.z, false)) continue;
+          }
           near8Count++;
           sumZx += zmb.x;
           sumZz += zmb.z;
@@ -1453,6 +1488,24 @@ function updateSurvivors(dt, worldState) {
 
     // Travel along A* path
     if (s.pathIndex < s.path.length) {
+      // === FIX_V0912_1_STEP_TIMEOUT === (Progress watchdog: if walking moves < 0.5m in 10 game-min (600 game-sec), fail step, blacklist 2h, and replan!)
+      const nowStepGSec = dayCount * 86400 + timeOfDaySec;
+      if (!s.stepProgressGameSec) {
+        s.stepProgressX = s.x;
+        s.stepProgressZ = s.z;
+        s.stepProgressGameSec = nowStepGSec;
+      } else {
+        const movedSinceCheck = Math.hypot(s.x - s.stepProgressX, s.z - s.stepProgressZ);
+        if (movedSinceCheck >= 0.5) {
+          s.stepProgressX = s.x;
+          s.stepProgressZ = s.z;
+          s.stepProgressGameSec = nowStepGSec;
+        } else if (nowStepGSec - s.stepProgressGameSec >= 600) {
+          s.stepProgressGameSec = 0;
+          failActivePlanStep(s, 'could not reach target (stuck — moved < 0.5m in 10 game-min)', 2);
+          continue;
+        }
+      }
       const wp = s.path[s.pathIndex];
       const tPos = tileToWorld(wp.tx, wp.tz);
       const dx = tPos.x - s.x;
@@ -1489,6 +1542,7 @@ function updateSurvivors(dt, worldState) {
       continue;
     }
 
+    s.stepProgressGameSec = 0;
     // Execute action at target
     const act = s.action;
     if (act.type === 'goto' || act.type === 'hide') {
@@ -1527,10 +1581,25 @@ function updateSurvivors(dt, worldState) {
           playSound('loot');
         } else if (baseStash[k] > 0) {
           baseStash[k]--;
-          s.inventory[k] = (s.inventory[k] || 0) + 1;
-          tookLabel = ITEM_META[k]?.label || k;
-          logEvent(`${s.name} took ${tookLabel} from the Base Crate.`, 'loot');
-          playSound('loot');
+          // === FIX_V0912_3_SURVIVAL_REFLEX === (Consume immediately on arrival when reflex or empty-bag drink/eat!)
+          if (act.target.consumeOnArrival === 'water' && k === 'water') {
+            s.thirst = clamp(s.thirst + 54, 0, 100);
+            tookLabel = 'water (drank)';
+            logEvent(`${s.name} took water from the Base Crate and drank it!`, 'loot');
+            recordStepResult(s, 'drink(Base Crate): OK');
+            playSound('eat');
+          } else if (act.target.consumeOnArrival === 'food' && k === 'food') {
+            s.hunger = clamp(s.hunger + 50, 0, 100);
+            tookLabel = 'food (ate)';
+            logEvent(`${s.name} took food from the Base Crate and ate it!`, 'loot');
+            recordStepResult(s, 'eat(Base Crate): OK');
+            playSound('eat');
+          } else {
+            s.inventory[k] = (s.inventory[k] || 0) + 1;
+            tookLabel = ITEM_META[k]?.label || k;
+            logEvent(`${s.name} took ${tookLabel} from the Base Crate.`, 'loot');
+            playSound('loot');
+          }
         }
         // Witnesses in base notice who takes scarce items from the Base Crate!
         if (tookLabel && ['antibiotics', 'bandage', 'steel', 'concrete', 'water', 'food', 'ammo'].includes(k)) {
@@ -1591,6 +1660,7 @@ function updateSurvivors(dt, worldState) {
           s.inventory.food--;
           s.hunger = clamp(s.hunger + 50, 0, 100);
           logEvent(`${s.name} ate food.`, 'loot');
+          recordStepResult(s, 'eat: OK');
         }
         playSound('eat');
         clearSurvivorAction(s);
@@ -1603,13 +1673,15 @@ function updateSurvivors(dt, worldState) {
           s.inventory.water--;
           s.thirst = clamp(s.thirst + 54, 0, 100);
           logEvent(`${s.name} drank water.`, 'loot');
+          recordStepResult(s, 'drink: OK');
           playSound('eat');
         }
         clearSurvivorAction(s);
         s.idleTimer = 0.5;
       }
     } else if (act.type === 'loot' || act.type === 'gather') {
-      const item = act.type === 'gather' ? act.target.item : act.target;
+      const consumeNow = act.target && act.target.consumeOnArrival ? act.target.consumeOnArrival : null;
+      const item = act.type === 'gather' ? act.target.item : (act.target && act.target._srcItem ? act.target._srcItem : act.target);
       if (!item || item.taken) {
         clearSurvivorAction(s);
         s.idleTimer = 0.25;
@@ -1665,11 +1737,22 @@ function updateSurvivors(dt, worldState) {
             s.battery = 100;
             s.inventory.flashlight = (s.inventory.flashlight || 0) + 1;
             logEvent(`${s.name} grabbed a flashlight at ${bName} (battery 100%).`, 'loot');
+          } else if (consumeNow === 'water' && item.type === 'water') {
+            // === FIX_V0912_3_SURVIVAL_REFLEX === (Consume water straight from shelf — works even when bag is full!)
+            s.thirst = clamp(s.thirst + 54, 0, 100);
+            logEvent(`${s.name} grabbed water at ${bName} and drank it immediately!`, 'loot');
+            recordStepResult(s, `drink(${bName}): OK`);
+          } else if (consumeNow === 'food' && item.type === 'food') {
+            // === FIX_V0912_3_SURVIVAL_REFLEX === (Consume food straight from shelf — works even when bag is full!)
+            s.hunger = clamp(s.hunger + 50, 0, 100);
+            logEvent(`${s.name} grabbed food at ${bName} and ate it immediately!`, 'loot');
+            recordStepResult(s, `eat(${bName}): OK`);
           } else {
             s.inventory[item.type] = (s.inventory[item.type] || 0) + 1;
             if (item.type === 'wood') incStat('woodGathered', s.name, 1);
             const verb = act.type === 'gather' ? 'gathered' : 'looted';
             logEvent(`${s.name} ${verb} ${ITEM_META[item.type].label} at ${bName}.`, 'loot');
+            recordStepResult(s, `${verb} ${item.type} at ${bName}: OK`);
           }
           if (item.buildingId >= 0) {
             const anyLeft = supplies.some((it) => !it.taken && it.buildingId === item.buildingId);

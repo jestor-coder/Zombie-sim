@@ -3,7 +3,7 @@ import {
   AI_PROVIDERS, DEBUG_MODE, pick, tileToWorld, worldToTile
 } from './config.js';
 import { POLICE_ARMOURY_DOOR, STARTER_BASE_NAME, TILE_OBSTACLE, buildingGrid, buildings, farmWaterPumpTile, mapGrid } from './world.js';
-import { MATERIAL_KEYS } from './supplies.js';
+import { MATERIAL_KEYS, supplies } from './supplies.js';
 import { ARMOR_TIERS, activeFlares, baseBlueprints, baseCrateTile, baseStash, findPath, getAdjacentWalkableTile, getIndoorAdjacentWalkableTile, getWatchtowerVisionBonus, hasLineOfSight, hasResources, homeBase, isStarterBaseShellReady, isWalkable, securedRoutes, structures, throwFlare } from './base.js';
 import { findBestAvailableBed, findNearestSupply, findNearestZombie, findTeammateNeedingHeal, findZombieAttackingBase, findZombieInsideBuilding, getInventoryCount, isItemBlacklisted, isSurvivorInSafeBase, isTargetKeyBlacklisted, survivorHasSurplusForBase, survivorNeedsFromBaseStash, survivors } from './survivors.js';
 import { getBestAvailableWeapon, getCombatRange, isGunWeapon } from './weapons.js';
@@ -15,7 +15,7 @@ import { addDiaryEntry, hasGrudgeAgainst, recordMemoryEvent, setSurvivorOpinion,
 import { onNoiseEmitted } from './noise.js';
 import { setLiveThoughtFor } from './cinematics.js';
 import { RESCUE_LZ_TILE, getRescueChopperState } from './events.js';
-import { incStat, recordAIDebugLine, recordDetectorLine } from './telemetry.js';
+import { incStat, recordAIDebugLine, recordDetectorLine, recordFullSentPrompt } from './telemetry.js';
 
 // === PURE_SANDBOX_AI_BRAIN ===
 function buildSystemPrompt(name) {
@@ -245,9 +245,19 @@ function parseRetryDelayMs(errBodyText) {
 }
 
 async function callProviderOnce(provider, model, apiKey, systemPrompt, userPrompt) {
+  // === FIX_V0912_1_STEP_TIMEOUT === (20s AbortController timeout so a hanging fetch never wedges bucket.inFlight!)
+  const fetchWithTimeout = async (url, init, timeoutMs = 20000) => {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    try {
+      return await fetch(url, ctrl ? { ...init, signal: ctrl.signal } : init);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
   if (provider === 'gemini') {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-    const res = await fetch(url, {
+    const res = await fetchWithTimeout(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
       body: JSON.stringify({
@@ -292,7 +302,7 @@ async function callProviderOnce(provider, model, apiKey, systemPrompt, userPromp
       payload.reasoning_effort = 'low';
     }
   }
-  const res = await fetch(url, {
+  const res = await fetchWithTimeout(url, {
     method: 'POST',
     headers,
     body: JSON.stringify(payload)
@@ -318,6 +328,8 @@ async function sendRateLimitedAIRequest(s, sCfg, bucket, systemPrompt, userPromp
   incStat('apiCalls');
   updateAIStatusHUD();
   appendDebugLog(`SENT → ${s.name} [${sCfg.shortLabel}:${sCfg.model}] ${tagLabel}`, userPrompt.slice(0, 420));
+  // === FIX_V0912_6_FULL_PROMPT_LOG === (Archive FULL untruncated last 3 SENT prompts per survivor, zero keys!)
+  recordFullSentPrompt(s.name, `SENT → ${s.name} [${sCfg.shortLabel}:${sCfg.model}] ${tagLabel}`, userPrompt);
 
   try {
     const raw = await callProviderOnce(sCfg.provider, sCfg.model, sCfg.apiKey, systemPrompt, userPrompt);
@@ -393,8 +405,9 @@ function enqueueSurvivorThink(s, worldState, urgent = false, reason = '') {
   }
 
   if (urgent) {
-    // === FIX_V098_4_AI_FALLBACK_AND_SPACING === (12s urgent spacing per survivor on Groq!)
-    const minUrgGap = sCfg.provider === 'groq' ? Math.max(AI_INTERRUPT_COOLDOWN_MS, 12000) : AI_INTERRUPT_COOLDOWN_MS;
+    // === FIX_V098_4_AI_FALLBACK_AND_SPACING & FIX_V0912_1_STEP_TIMEOUT === (Fast 3s replan on plan-step failures; 10-12s on other urgent interrupts!)
+    const isStepFailReplan = typeof reason === 'string' && reason.startsWith('step_failed:');
+    const minUrgGap = isStepFailReplan ? 3000 : (sCfg.provider === 'groq' ? Math.max(AI_INTERRUPT_COOLDOWN_MS, 12000) : AI_INTERRUPT_COOLDOWN_MS);
     const lastInt = aiLastInterruptMsBySurvivor.get(s.id) || 0;
     if (now - lastInt < minUrgGap) return false;
     aiLastInterruptMsBySurvivor.set(s.id, now);
@@ -487,6 +500,8 @@ function processAllProviderQueues(worldState) {
               appendDebugLog(`PLAN → ${s.name} [${sCfg.shortLabel}] (${filtered.length} steps)`, planSummary);
               const hasSubstantiveAction = filtered.some((a) => !['say', 'shout', 'wait', 'set_plan', 'set_opinion', 'write_diary'].includes(String(a.verb).toLowerCase()));
               const keepActive = !hasSubstantiveAction || Boolean(s.action && (s.action.type === 'shoot' || s.action.type === 'approach_verb'));
+              s.currentPlanStepIndex = 0;
+              s.lastPlanResult = '';
               setSurvivorAction(s, null, ACTION_PRIORITY.BRAIN, 'ai_plan_received', { setQueue: filtered, keepActive });
             }
           }
@@ -551,8 +566,9 @@ const ACTION_PRIORITY = {
 
 function releaseActionReservations(s) {
   if (!s) return;
-  if (s.action && s.action.type === 'loot' && s.action.target && s.action.target.reservedBy === s.id) {
-    s.action.target.reservedBy = -1;
+  if (s.action && s.action.type === 'loot' && s.action.target) {
+    const srcIt = s.action.target._srcItem || s.action.target;
+    if (srcIt.reservedBy === s.id) srcIt.reservedBy = -1;
   }
   if (s.action && s.action.type === 'gather' && s.action.target && s.action.target.item && s.action.target.item.reservedBy === s.id) {
     s.action.target.item.reservedBy = -1;
@@ -619,6 +635,7 @@ function setSurvivorAction(s, act, priority = ACTION_PRIORITY.BRAIN, reason = ''
     }
     if (saved.length > 0) {
       s.pausedPlan = saved.slice(0, 6);
+      s.pausedPlanSetGameSec = dayCount * 86400 + timeOfDaySec;
       s.actionQueue = [];
       s.currentQueueVerb = null;
     }
@@ -687,7 +704,73 @@ function setSurvivorAction(s, act, priority = ACTION_PRIORITY.BRAIN, reason = ''
   s.path = resolvedPath;
   s.pathIndex = 0;
   s.workTimer = resolvedWorkTimer;
+  s.stepProgressX = s.x;
+  s.stepProgressZ = s.z;
+  s.stepProgressGameSec = dayCount * 86400 + timeOfDaySec;
   return true;
+}
+
+// === FIX_V0912_1_STEP_TIMEOUT & FIX_V0912_2_FAILURE_FEEDBACK === (Record step results + fail stuck/unreachable plan step, blacklist 2h, and replan!)
+function formatVerbLabel(verbObj) {
+  if (!verbObj || !verbObj.verb) return 'step';
+  const a = verbObj.args || {};
+  const arg = a.place || a.building || a.item || a.target || a.type || a.direction || '';
+  return arg ? `${verbObj.verb}(${arg})` : verbObj.verb;
+}
+
+function recordStepResult(s, text) {
+  if (!s || !text) return;
+  if (!Array.isArray(s.recentStepResults)) s.recentStepResults = [];
+  const clean = String(text).trim().slice(0, 110);
+  if (!clean) return;
+  s.recentStepResults.push(clean);
+  if (s.recentStepResults.length > 3) s.recentStepResults.shift();
+}
+
+function blacklistFailedTarget(s, act, hours = 2) {
+  if (!s || !act) return;
+  if (!s.badTargets) s.badTargets = new Map();
+  const expGH = dayCount * 24 + timeOfDaySec / 3600 + hours;
+  const t = act.target;
+  if (act.type === 'loot' && t) {
+    const srcIt = t._srcItem || t;
+    srcIt.reservedBy = -1;
+    if (srcIt.id !== undefined) s.badTargets.set(`item:${srcIt.id}`, expGH);
+    if (srcIt.tx !== undefined) s.badTargets.set(`tile:${srcIt.tx},${srcIt.tz}`, expGH);
+    incStat('unreachableTargetSkips', s.name);
+  } else if (act.type === 'gather' && t?.item) {
+    t.item.reservedBy = -1;
+    s.badTargets.set(`item:${t.item.id}`, expGH);
+    s.badTargets.set(`tile:${t.item.tx},${t.item.tz}`, expGH);
+    incStat('unreachableTargetSkips', s.name);
+  } else if (act.type === 'chop_tree' && t?.tree) {
+    if (t.tree.reservedBy === s.id) t.tree.reservedBy = -1;
+    s.badTargets.set(`tree:${t.tree.tx},${t.tree.tz}`, expGH);
+    incStat('unreachableTargetSkips', s.name);
+  } else if (act.type === 'drink_pump') {
+    s.badTargets.set('pump', expGH);
+    incStat('unreachableTargetSkips', s.name);
+  } else if ((act.type === 'goto' || act.type === 'hide') && t && t.tx !== undefined) {
+    s.badTargets.set(`goto:${t.tx},${t.tz}`, expGH);
+    incStat('unreachableTargetSkips', s.name);
+  }
+}
+
+function failActivePlanStep(s, reason, blacklistHours = 2) {
+  if (!s) return;
+  const act = s.action;
+  const stepNum = Math.max(1, s.currentPlanStepIndex || 1);
+  const vLabel = s.currentQueueVerb ? formatVerbLabel(s.currentQueueVerb) : (act ? `${act.type}(${act.target?.label || ''})` : 'step');
+  if (act) blacklistFailedTarget(s, act, blacklistHours);
+  const msg = `LAST PLAN FAILED at step ${stepNum} ${vLabel}: ${reason}`;
+  s.lastPlanResult = msg;
+  s.lastActionError = `${vLabel}: ${reason}`;
+  recordStepResult(s, `FAILED ${vLabel}: ${reason}`);
+  recordMemoryEvent(s, msg);
+  recordDetectorLine('STEP_TIMEOUT', `${s.name} ${msg}`);
+  setSurvivorAction(s, null, ACTION_PRIORITY.REFLEX, 'step_timeout_fail', { clearQueue: true, clearPausedPlan: true, hardBreak: true });
+  s.aiInterruptedReason = `step_failed: ${vLabel} (${reason})`;
+  s.aiNeedsThink = true;
 }
 
 // === FIX_V096_SLEEP_KICK & FIX_V0911_4_LIVE_AI_PLANS & FIX_V0911_5_ACTION_OWNER ===
@@ -898,9 +981,92 @@ function tickAIBrain(_dt, worldState) {
       continue;
     }
 
-    // 4. Resume a reflex-paused multi-step plan once the reflex action finished and immediate threat passed!
-    if (!s.action && !s.sleepingBed && !s.collapsedAsleep && (!s.actionQueue || s.actionQueue.length === 0) && s.pausedPlan && s.pausedPlan.length > 0) {
-      if (!findNearestZombie(s.x, s.z, 7.5, false)) {
+    // === FIX_V0912_3_SURVIVAL_REFLEX === (Code-level survival reflex runs regardless of active AI plan; pauses & resumes plan!)
+    const nowGSec = dayCount * 86400 + timeOfDaySec;
+    const nowGH = dayCount * 24 + hNow;
+    const inCombatReflex = Boolean(s.action && (s.action.type === 'shoot' || s.action.type === 'hide') && s.actionPriority >= ACTION_PRIORITY.REFLEX);
+    const alreadySurvivalReflex = Boolean(s.action && s.actionPriority >= ACTION_PRIORITY.REFLEX && (s.action.type === 'drink' || s.action.type === 'eat' || s.action.type === 'drink_pump' || s.action.target?.consumeOnArrival || s.action.type === 'sleep'));
+    if (!inCombatReflex && !alreadySurvivalReflex && !s.sleepingBed && !s.collapsedAsleep && !s.indoorRest) {
+      const tryNearbyConsumeReflex = (itemType) => {
+        // 1. Bag has it -> consume immediately!
+        if ((s.inventory[itemType] || 0) > 0) {
+          const act = itemType === 'water' ? { type: 'drink', target: { item: 'water' } } : { type: 'eat', target: { item: 'food' } };
+          return setSurvivorAction(s, act, ACTION_PRIORITY.REFLEX, `reflex_${itemType}_bag`, { direct: true, path: [], workTimer: 0.45, pausePlan: true });
+        }
+        // 2. Shelf within ~10m -> walk over and consume immediately (works even if bag is full!)
+        let bestIt = null;
+        let bestD = 10.5;
+        for (const it of supplies) {
+          if (it.taken || it.type !== itemType) continue;
+          if (it.reservedBy !== -1 && it.reservedBy !== s.id) continue;
+          if (isItemBlacklisted(s, it, nowGH)) continue;
+          const d = Math.hypot(it.wx - s.x, it.wz - s.z);
+          if (d <= bestD) { bestD = d; bestIt = it; }
+        }
+        if (bestIt) {
+          const ok = setSurvivorAction(s, { type: 'loot', target: { ...bestIt, _srcItem: bestIt, consumeOnArrival: itemType } }, ACTION_PRIORITY.REFLEX, `reflex_${itemType}_shelf`, { pausePlan: true });
+          if (ok) return true;
+        }
+        // 3. Base Crate within ~10m -> take & consume immediately!
+        if (homeBase && baseCrateTile && (baseStash[itemType] || 0) > 0) {
+          const cp = tileToWorld(baseCrateTile.tx, baseCrateTile.tz);
+          if (Math.hypot(cp.x - s.x, cp.z - s.z) <= 10.5) {
+            const ok = setSurvivorAction(s, { type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, takeStash: itemType, consumeOnArrival: itemType, label: `Base Crate (${itemType})` } }, ACTION_PRIORITY.REFLEX, `reflex_${itemType}_stash`, { pausePlan: true });
+            if (ok) return true;
+          }
+        }
+        // 4. Farm Water Pump within ~10m for water!
+        if (itemType === 'water' && !isTargetKeyBlacklisted(s, 'pump', nowGH)) {
+          const pp = tileToWorld(farmWaterPumpTile.tx, farmWaterPumpTile.tz);
+          if (Math.hypot(pp.x - s.x, pp.z - s.z) <= 10.5) {
+            const curT = worldToTile(s.x, s.z);
+            const pAdj = getAdjacentWalkableTile(farmWaterPumpTile.tx, farmWaterPumpTile.tz, curT.tx, curT.tz, false);
+            if (pAdj && setSurvivorAction(s, { type: 'drink_pump', target: { tx: pAdj.tx, tz: pAdj.tz, buildingId: -1 } }, ACTION_PRIORITY.REFLEX, 'reflex_water_pump', { pausePlan: true })) {
+              return true;
+            }
+          }
+        }
+        // 5. None within 10m -> push high-priority goal to Live AI (throttled every 20 game-min)
+        if (aiActive && nowGSec - (s.lastSurvivalReflexGoalGameSec || -9999) >= 1200) {
+          s.lastSurvivalReflexGoalGameSec = nowGSec;
+          const needVerb = itemType === 'water' ? 'get water' : 'get food';
+          s.lastPlanResult = `URGENT SURVIVAL NEED: ${itemType === 'water' ? `Thirst ${Math.round(s.thirst)}%` : `Hunger ${Math.round(s.hunger)}%`} and 0 ${itemType} within 10m — ${needVerb} NOW!`;
+          interruptSurvivorAI(s, `critical ${itemType} (<15%) — ${needVerb}!`, { keepPath: false, hardBreak: true });
+        }
+        return false;
+      };
+
+      if (s.thirst < 15) {
+        if (tryNearbyConsumeReflex('water')) continue;
+      } else if (s.hunger < 15) {
+        if (tryNearbyConsumeReflex('food')) continue;
+      }
+
+      // Energy < 10% at night and inside a building -> sleep now (bed in building, known bed, or safe indoor rest in bedless stores!)
+      const isNightNow = hNow >= 20 || hNow < 5.5;
+      const curTileNow = worldToTile(s.x, s.z);
+      const curBIdNow = buildingGrid[curTileNow.tz][curTileNow.tx];
+      if (isNightNow && curBIdNow >= 0 && s.energy < 10 && s.sleepCooldown <= 0) {
+        const localIntruder = findZombieInsideBuilding(curBIdNow);
+        if (!localIntruder) {
+          const sameB = buildings[curBIdNow];
+          const sameBBed = sameB?.beds?.find((b) => (b.occupantId === -1 || b.occupantId === s.id) && getIndoorAdjacentWalkableTile(b.tx, b.tz, b.buildingId, curTileNow.tx, curTileNow.tz));
+          if (sameBBed && setSurvivorAction(s, { type: 'sleep', target: sameBBed }, ACTION_PRIORITY.REFLEX, 'night_indoor_sleep_reflex', { pausePlan: true })) {
+            continue;
+          }
+          // Bedless indoor building (e.g. Grocery Store) -> pause plan and rest safely indoors instead of collapsing at 0 energy!
+          setSurvivorAction(s, null, ACTION_PRIORITY.REFLEX, 'night_indoor_floor_rest', { pausePlan: true });
+          s.indoorRest = true;
+          continue;
+        }
+      }
+    }
+
+    // 4. Resume a reflex-paused multi-step plan once reflex finished & NO visible zombie is threatening (LOS check + 30 game-min safety timeout!)
+    if (!s.action && !s.sleepingBed && !s.collapsedAsleep && !s.indoorRest && (!s.actionQueue || s.actionQueue.length === 0) && s.pausedPlan && s.pausedPlan.length > 0) {
+      const pauseAgeSec = nowGSec - (s.pausedPlanSetGameSec || nowGSec);
+      const visThreat = findNearestZombie(s.x, s.z, 7.5, true);
+      if (!visThreat || pauseAgeSec >= 1800) {
         setSurvivorAction(s, null, ACTION_PRIORITY.QUEUE, 'resume_paused_plan', { resumePlan: true });
       }
     }
@@ -913,20 +1079,33 @@ function tickAIBrain(_dt, worldState) {
         const isInstant = ['say', 'shout', 'set_plan', 'write_diary', 'set_opinion', 'equip'].includes(vLow);
         if (s.action && !isInstant) break;
         const nextVerb = s.actionQueue.shift();
+        s.currentPlanStepIndex = (s.currentPlanStepIndex || 0) + 1;
+        const stepIdx = s.currentPlanStepIndex;
+        const vLabel = formatVerbLabel(nextVerb);
         const res = executeVerbAction(s, nextVerb, worldState, (listener, reason, opts) => interruptSurvivorAI(listener, reason, opts));
         if (res.status === 'invalid') {
-          s.lastActionError = `${nextVerb.verb}: ${res.reason}`;
-          recordMemoryEvent(s, `Plan step failed (${nextVerb.verb}): ${res.reason}`);
-          // Step genuinely failed -> stop remaining dependent steps and ask AI to replan
+          // === FIX_V0912_1_STEP_TIMEOUT & FIX_V0912_2_FAILURE_FEEDBACK === (Report exact failed step at top of next prompt & replan fast!)
+          const failMsg = `LAST PLAN FAILED at step ${stepIdx} ${vLabel}: ${res.reason}`;
+          s.lastPlanResult = failMsg;
+          s.lastActionError = `${vLabel}: ${res.reason}`;
+          recordStepResult(s, `FAILED ${vLabel}: ${res.reason}`);
+          recordMemoryEvent(s, failMsg);
           setSurvivorAction(s, null, ACTION_PRIORITY.BRAIN, 'plan_step_invalid', { clearQueue: true, clearPausedPlan: true });
+          s.aiInterruptedReason = `step_failed: ${vLabel}`;
           s.aiNeedsThink = true;
           break;
+        } else if (res.status === 'done') {
+          recordStepResult(s, `${vLabel}: OK`);
         } else if (res.status === 'action' && res.action) {
           const ok = setSurvivorAction(s, res.action, ACTION_PRIORITY.QUEUE, `queue:${nextVerb.verb}`, { queueVerb: nextVerb });
           if (!ok) {
-            s.lastActionError = `${nextVerb.verb}: no valid path`;
-            recordMemoryEvent(s, `Plan step unreachable (${nextVerb.verb}) — replanning.`);
+            const failMsg = `LAST PLAN FAILED at step ${stepIdx} ${vLabel}: could not reach target (no valid path)`;
+            s.lastPlanResult = failMsg;
+            s.lastActionError = `${vLabel}: no valid path`;
+            recordStepResult(s, `FAILED ${vLabel}: unreachable`);
+            recordMemoryEvent(s, failMsg);
             setSurvivorAction(s, null, ACTION_PRIORITY.BRAIN, 'plan_step_no_path', { clearQueue: true, clearPausedPlan: true });
+            s.aiInterruptedReason = `step_failed: ${vLabel} unreachable`;
             s.aiNeedsThink = true;
           }
           break;
@@ -936,12 +1115,12 @@ function tickAIBrain(_dt, worldState) {
     }
 
     if (s.sleepingBed && !s.aiNeedsThink) continue;
-    if (s.collapsedAsleep) continue;
+    if (s.collapsedAsleep || s.indoorRest) continue;
 
     // 6. Sleep reflex (PAUSES active plan instead of wiping it so survivor can resume after waking!)
     const mustSleepNow = ((hNow >= 21 || hNow < 5) && s.energy < 60) || s.energy < 15;
     if (mustSleepNow && s.sleepCooldown <= 0 && !s.sleepingBed && !(s.action && (s.action.type === 'sleep' || s.action.type === 'shoot'))) {
-      if (!findNearestZombie(s.x, s.z, 8, false)) {
+      if (!findNearestZombie(s.x, s.z, 8, true)) {
         const bed = findBestAvailableBed(s, true);
         if (bed) {
           s.conversationAwakeTimer = 0;
@@ -1417,10 +1596,11 @@ function computeActionGoalAndPath(s, act) {
   } else if (act.type === 'goto' || act.type === 'hide' || act.type === 'secureRoad' || act.type === 'approach_verb' || act.type === 'drink_pump' || act.type === 'follow_bodyguard') {
     goal = { tx: act.target.tx, tz: act.target.tz };
   } else if (act.type === 'loot') {
-    act.target.reservedBy = s.id;
-    goal = isWalkable(act.target.tx, act.target.tz, false)
-      ? { tx: act.target.tx, tz: act.target.tz }
-      : getAdjacentWalkableTile(act.target.tx, act.target.tz, cur.tx, cur.tz, false);
+    const srcIt = act.target._srcItem || act.target;
+    srcIt.reservedBy = s.id;
+    goal = isWalkable(srcIt.tx, srcIt.tz, false)
+      ? { tx: srcIt.tx, tz: srcIt.tz }
+      : getAdjacentWalkableTile(srcIt.tx, srcIt.tz, cur.tx, cur.tz, false);
   } else if (act.type === 'gather') {
     const itm = act.target.item;
     itm.reservedBy = s.id;
@@ -1453,7 +1633,8 @@ function computeActionGoalAndPath(s, act) {
   const blacklistAct = (failDetail) => {
     recordDetectorLine('PATH_FAIL', `${s.name} from (${cur.tx},${cur.tz}) action=${act.type} ${failDetail}`);
     if (!s.badTargets) s.badTargets = new Map();
-    const expGH = dayCount * 24 + timeOfDaySec / 3600 + 6;
+    // === FIX_V0912_1_STEP_TIMEOUT === (Blacklist unreachable targets for 2 game-hours!)
+    const expGH = dayCount * 24 + timeOfDaySec / 3600 + 2;
     if (act.type === 'loot' && act.target) {
       act.target.reservedBy = -1;
       s.badTargets.set(`item:${act.target.id}`, expGH);
@@ -1492,5 +1673,5 @@ function computeActionGoalAndPath(s, act) {
 
 export {
   ACTION_PRIORITY, assignActionPath, chooseAction, chooseRuleAction, clearSurvivorAction,
-  interruptSurvivorAI, setSurvivorAction, summarizeNightAllSurvivors, tickAIBrain, updateAIStatusHUD
+  failActivePlanStep, interruptSurvivorAI, recordStepResult, setSurvivorAction, summarizeNightAllSurvivors, tickAIBrain, updateAIStatusHUD
 };

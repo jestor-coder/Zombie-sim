@@ -363,8 +363,21 @@ function buildObservationReport(s, worldState) {
   const axeTreeLine = buildAxeAndTreeLine(s);
   const canBuildLine = buildCanBuildNowLine(s);
 
+  // === FIX_V0912_2_FAILURE_FEEDBACK === (Surface LAST PLAN RESULT, recent 3 step outcomes, and plain BAG counts at the VERY TOP!)
+  const invNow = s.inventory || {};
+  const bagPlainLine = `BAG NOW: water ${invNow.water || 0}, food ${invNow.food || 0}, bandage ${invNow.bandage || 0}, antibiotics ${invNow.antibiotics || 0} (total ${getInventoryCount(s)}/${s.capacity}).`;
+  const lastPlanLine = s.lastPlanResult
+    ? `LAST PLAN RESULT: ${s.lastPlanResult}`
+    : (s.lastActionError ? `LAST PLAN RESULT: FAILED — ${s.lastActionError}` : '');
+  const recentStepsLine = Array.isArray(s.recentStepResults) && s.recentStepResults.length > 0
+    ? `RECENT STEPS: ${s.recentStepResults.slice(-3).join(' | ')}`
+    : '';
+
   const lines = [
     ...(chopperTopAlert ? [chopperTopAlert] : []),
+    ...(lastPlanLine ? [lastPlanLine] : []),
+    ...(recentStepsLine ? [recentStepsLine] : []),
+    bagPlainLine,
     priorityLine,
     ...(antiLoopLine ? [antiLoopLine] : []),
     `IDENTITY: YOU ARE ${s.name}. You have NO preset job — choose your own survival strategy.`,

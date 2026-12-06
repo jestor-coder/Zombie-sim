@@ -7,6 +7,8 @@ const _idleStreakBySurv = new Map();
 const eventLogLines = [];
 const aiDebugLines = [];
 const detectorLogLines = [];
+// === FIX_V0912_6_FULL_PROMPT_LOG === (Keep last 3 full untruncated SENT prompts per survivor, zero API keys!)
+const fullPromptsBySurvivor = new Map();
 let _logCtx = null;
 
 // Per-entity detector trackers
@@ -18,7 +20,7 @@ let _camWallLastLogMs = 0;
 let _lastSimGameSec = -1;
 
 const simStats = {
-  version: 'v0.9.11',
+  version: 'v0.9.12',
   day: 1,
   gameHour: 8,
   realSeconds: 0,
@@ -79,6 +81,19 @@ function recordAIDebugLine(title, body = '') {
   const line = cleanBody ? `${stamp}  ${sanitizeNoKeys(title)} | ${cleanBody}` : `${stamp}  ${sanitizeNoKeys(title)}`;
   aiDebugLines.push(line);
   if (aiDebugLines.length > 1500) aiDebugLines.shift();
+}
+
+// === FIX_V0912_6_FULL_PROMPT_LOG === (Archive last 3 FULL prompts per survivor without truncation; keys redacted!)
+function recordFullSentPrompt(survName, header, fullPrompt) {
+  if (!survName) return;
+  if (!fullPromptsBySurvivor.has(survName)) fullPromptsBySurvivor.set(survName, []);
+  const list = fullPromptsBySurvivor.get(survName);
+  list.push({
+    stamp: fmtDayHour(simStats.day, simStats.gameHour),
+    header: sanitizeNoKeys(header),
+    prompt: sanitizeNoKeys(fullPrompt)
+  });
+  while (list.length > 3) list.shift();
 }
 
 function recordDetectorLine(kind, detail) {
@@ -221,8 +236,11 @@ function runAnomalyDetectors(realDt, gameDtSec, nowGameSec, allSurvivors, allZom
       _stuckTracker.delete(s.name);
     }
 
-    // IDLE_LONG: awake, no action for > 30 game-min (1800 game-sec)
-    const awakeIdle = !s.action && !s.sleepingBed && !s.collapsedAsleep;
+    // === FIX_V0912_5_DETECTOR_CLEANUP === (IDLE_LONG fires ONLY for awake daytime/outdoor idling — never while sleeping or waiting indoors at night!)
+    const isNightWaitWindow = simStats.gameHour >= 19.5 || simStats.gameHour < 6.0;
+    const inAnyBuilding = Boolean(_logCtx.buildingGrid && _logCtx.buildingGrid[stTile.tz]?.[stTile.tx] >= 0);
+    const restingIndoors = Boolean(s.sleepingBed || s.collapsedAsleep || s.indoorRest || (isNightWaitWindow && inAnyBuilding));
+    const awakeIdle = !s.action && !restingIndoors;
     let idT = _idleLongTracker.get(s.name);
     if (!idT) {
       idT = { idleGameSec: 0, lastLogGameSec: -9999 };
@@ -338,6 +356,22 @@ function buildFullLogText() {
     ...(aiDebugLines.length ? aiDebugLines : ['(none — Live AI OFF or no calls yet)']),
     ``,
     `=====================================================================`,
+    `LAST 3 FULL SENT PROMPTS PER SURVIVOR (UNTRUNCATED, ZERO KEYS)`,
+    `=====================================================================`,
+    ...(() => {
+      const out = [];
+      for (const [sName, plist] of fullPromptsBySurvivor.entries()) {
+        out.push(`--- ${sName} (last ${plist.length} full prompt(s)) ---`);
+        plist.forEach((entry, idx) => {
+          out.push(`[#${idx + 1} ${entry.stamp}] ${entry.header}`);
+          out.push(entry.prompt);
+          out.push('');
+        });
+      }
+      return out.length ? out : ['(none — Live AI OFF or no calls yet)'];
+    })(),
+    ``,
+    `=====================================================================`,
     `FULL EVENT LOG (${eventLogLines.length})`,
     `=====================================================================`,
     ...(eventLogLines.length ? eventLogLines : ['(empty)']),
@@ -401,6 +435,6 @@ function initTelemetryExportButton() {
 
 export {
   buildFullLogText, downloadFullLogTxt, incStat, initTelemetryExportButton,
-  recordAIDebugLine, recordDeathStat, recordDetectorLine, recordEventLogLine,
+  recordAIDebugLine, recordDeathStat, recordDetectorLine, recordEventLogLine, recordFullSentPrompt,
   recordSleepNight, registerLogContext, simStats, updateTelemetryFrame
 };

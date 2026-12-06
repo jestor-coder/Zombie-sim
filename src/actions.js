@@ -23,6 +23,57 @@ function findSurvivorByName(name, excludeId = -1) {
   return survivors.find((x) => !x.dead && !x.extracted && x.id !== excludeId && x.name.toLowerCase().includes(low)) || null;
 }
 
+// === FIX_V0912_2_FAILURE_FEEDBACK & FIX_V0912_3_SURVIVAL_REFLEX === (Find local consumable in same building, or describe nearest sources!)
+function findLocalConsumableAction(s, itemType, nowGH) {
+  const curT = worldToTile(s.x, s.z);
+  const curBId = buildingGrid[curT.tz][curT.tx];
+  if (curBId >= 0) {
+    // 1. Check shelves in the SAME building first
+    let bestItem = null;
+    let bestD = Infinity;
+    for (const it of supplies) {
+      if (it.taken || it.type !== itemType || it.buildingId !== curBId) continue;
+      if (it.reservedBy !== -1 && it.reservedBy !== s.id) continue;
+      if (isItemBlacklisted(s, it, nowGH)) continue;
+      const d = Math.hypot(it.wx - s.x, it.wz - s.z);
+      if (d < bestD) { bestD = d; bestItem = it; }
+    }
+    if (bestItem) {
+      return { type: 'loot', target: { ...bestItem, _srcItem: bestItem, consumeOnArrival: itemType } };
+    }
+    // 2. Check Base Crate if inside Home Base
+    if (homeBase && curBId === homeBase.id && baseCrateTile && (baseStash[itemType] || 0) > 0) {
+      return { type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, takeStash: itemType, consumeOnArrival: itemType, label: `Base Crate (${itemType})` } };
+    }
+  }
+  return null;
+}
+
+function describeNearestSources(s, itemType, nowGH) {
+  const hints = [];
+  let bestShelf = null;
+  let bestShelfD = Infinity;
+  for (const it of supplies) {
+    if (it.taken || it.type !== itemType) continue;
+    if (isItemBlacklisted(s, it, nowGH)) continue;
+    const d = Math.hypot(it.wx - s.x, it.wz - s.z);
+    if (d < bestShelfD) { bestShelfD = d; bestShelf = it; }
+  }
+  if (bestShelf) {
+    const bName = bestShelf.buildingId >= 0 ? buildings[bestShelf.buildingId].name : (bestShelf.spotName || 'nearby');
+    hints.push(`${bName} shelves ${Math.round(bestShelfD)}m`);
+  }
+  if (homeBase && (baseStash[itemType] || 0) > 0) {
+    const bp = tileToWorld(homeBase.centerTile.tx, homeBase.centerTile.tz);
+    hints.push(`Base Crate ${Math.round(Math.hypot(bp.x - s.x, bp.z - s.z))}m (${baseStash[itemType]})`);
+  }
+  if (itemType === 'water') {
+    const pp = tileToWorld(farmWaterPumpTile.tx, farmWaterPumpTile.tz);
+    hints.push(`Farm Water Pump ${Math.round(Math.hypot(pp.x - s.x, pp.z - s.z))}m`);
+  }
+  return hints.length ? hints.join(', ') : 'scout for new buildings';
+}
+
 function findBuildingByQuery(placeStr) {
   if (!placeStr) return null;
   const low = String(placeStr).trim().toLowerCase();
@@ -501,27 +552,42 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     }
     if (item === 'food') {
       if (s.hunger >= 90) return { status: 'invalid', reason: `Already full (hunger ${Math.round(s.hunger)}%) — pick a different action` };
-      return (s.inventory.food > 0) ? { status: 'action', action: { type: 'eat', target: { item: 'food' } } } : { status: 'invalid', reason: 'No food in bag' };
+      if (s.inventory.food > 0) return { status: 'action', action: { type: 'eat', target: { item: 'food' } } };
+      const nowGH = (worldState.dayCount || dayCount) * 24 + (worldState.hour || 8);
+      const localFood = findLocalConsumableAction(s, 'food', nowGH);
+      if (localFood) return { status: 'action', action: localFood };
+      return { status: 'invalid', reason: `you have 0 food in bag. Food sources: ${describeNearestSources(s, 'food', nowGH)}` };
     }
     if (item === 'water') {
       if (s.thirst >= 90) return { status: 'invalid', reason: `Already hydrated (thirst ${Math.round(s.thirst)}%) — pick a different action` };
-      return (s.inventory.water > 0) ? { status: 'action', action: { type: 'drink', target: { item: 'water' } } } : { status: 'invalid', reason: 'No water in bag' };
+      if (s.inventory.water > 0) return { status: 'action', action: { type: 'drink', target: { item: 'water' } } };
+      const nowGH = (worldState.dayCount || dayCount) * 24 + (worldState.hour || 8);
+      const localWater = findLocalConsumableAction(s, 'water', nowGH);
+      if (localWater) return { status: 'action', action: localWater };
+      return { status: 'invalid', reason: `you have 0 water in bag. Water sources: ${describeNearestSources(s, 'water', nowGH)}` };
     }
     return { status: 'invalid', reason: `Cannot use ${item}` };
   }
+  // === FIX_V0912_3_SURVIVAL_REFLEX & FIX_V0912_2_FAILURE_FEEDBACK === (eat/drink auto-take from same building if bag is empty!)
   if (verb === 'eat') {
     if (s.hunger >= 90) return { status: 'invalid', reason: `Already full (hunger ${Math.round(s.hunger)}%) — pick a different action` };
     if (s.inventory.food > 0) return { status: 'action', action: { type: 'eat', target: { item: 'food' } } };
-    return { status: 'invalid', reason: 'No food in bag' };
+    const nowGH = (worldState.dayCount || dayCount) * 24 + (worldState.hour || 8);
+    const localFood = findLocalConsumableAction(s, 'food', nowGH);
+    if (localFood) return { status: 'action', action: localFood };
+    return { status: 'invalid', reason: `you have 0 food in bag. Food sources: ${describeNearestSources(s, 'food', nowGH)}` };
   }
   if (verb === 'drink') {
     if (s.thirst >= 90) return { status: 'invalid', reason: `Already hydrated (thirst ${Math.round(s.thirst)}%) — pick a different action` };
     if (s.inventory.water > 0) return { status: 'action', action: { type: 'drink', target: { item: 'water' } } };
+    const nowGH = (worldState.dayCount || dayCount) * 24 + (worldState.hour || 8);
+    const localWater = findLocalConsumableAction(s, 'water', nowGH);
+    if (localWater) return { status: 'action', action: localWater };
     if (s.memory?.knownPlaces?.['Edgewater Farm Water Pump']) {
       const pAdj = getAdjacentWalkableTile(farmWaterPumpTile.tx, farmWaterPumpTile.tz, worldToTile(s.x, s.z).tx, worldToTile(s.x, s.z).tz, false);
       if (pAdj) return { status: 'action', action: { type: 'drink_pump', target: { tx: pAdj.tx, tz: pAdj.tz, buildingId: -1 } } };
     }
-    return { status: 'invalid', reason: 'No water in bag — check Base Crate or search buildings for water' };
+    return { status: 'invalid', reason: `you have 0 water in bag. Water sources: ${describeNearestSources(s, 'water', nowGH)}` };
   }
   if (verb === 'heal') {
     const who = String(args.target || args.who || 'self').toLowerCase();
@@ -604,13 +670,48 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
       const adj = getAdjacentWalkableTile(ot.tx, ot.tz, worldToTile(s.x, s.z).tx, worldToTile(s.x, s.z).tz, false) || ot;
       return { status: 'action', action: { type: 'goto', target: { tx: adj.tx, tz: adj.tz, buildingId: -1, label: other.name } } };
     }
-    const b = findBuildingByQuery(place);
-    if (!b) return { status: 'invalid', reason: `Unknown place "${place}" — use scout(north|east|northeast|...) to discover new places` };
+    // === FIX_V0912_4_SEARCH_UNDEFINED === (search() with empty/undefined target defaults to current building or nearest within 5m — never "undefined"!)
+    const rawPlaceStr = (place === undefined || place === null) ? '' : String(place).trim();
+    const isEmptyPlace = !rawPlaceStr || rawPlaceStr.toLowerCase() === 'undefined' || rawPlaceStr.toLowerCase() === 'null' || rawPlaceStr.toLowerCase() === 'here';
+    let b = isEmptyPlace ? null : findBuildingByQuery(rawPlaceStr);
+    if (!b && verb === 'search' && isEmptyPlace) {
+      const curT = worldToTile(s.x, s.z);
+      const curBId = buildingGrid[curT.tz][curT.tx];
+      if (curBId >= 0) {
+        b = buildings[curBId];
+      } else {
+        let nearB = null;
+        let nearD = 5.0;
+        for (const cand of buildings) {
+          const minX = cand.x - 80;
+          const maxX = cand.x + cand.w - 80;
+          const minZ = cand.z - 80;
+          const maxZ = cand.z + cand.d - 80;
+          const cx = clamp(s.x, minX, maxX);
+          const cz = clamp(s.z, minZ, maxZ);
+          const d = Math.hypot(s.x - cx, s.z - cz);
+          if (d <= nearD) { nearD = d; nearB = cand; }
+        }
+        b = nearB;
+      }
+      if (!b) return { status: 'invalid', reason: 'You are outdoors and not inside or within 5m of a building — move_to a building first' };
+    }
+    if (!b) return { status: 'invalid', reason: `Unknown place "${rawPlaceStr || 'none'}" — use scout(north|east|northeast|...) to discover new places` };
     if (verb === 'search') {
-      // === FIX_V099_1_UNREACHABLE_TARGET_BLACKLIST === (Skip blacklisted or locked-armoury items in live AI search!)
+      // === FIX_V099_1_UNREACHABLE_TARGET_BLACKLIST & FIX_V0912_4_SEARCH_UNDEFINED === (Prefer water/food if thirsty/hungry instead of always grabbing food slot-0 first!)
       const nowGH = (worldState.dayCount || dayCount) * 24 + (worldState.hour || 8);
-      const itemInB = supplies.find((it) => !it.taken && it.buildingId === b.id && (it.reservedBy === -1 || it.reservedBy === s.id) && !isItemBlacklisted(s, it, nowGH));
-      if (itemInB) return { status: 'action', action: { type: 'loot', target: itemInB } };
+      const inBItems = supplies.filter((it) => !it.taken && it.buildingId === b.id && (it.reservedBy === -1 || it.reservedBy === s.id) && !isItemBlacklisted(s, it, nowGH));
+      if (inBItems.length > 0) {
+        let chosen = null;
+        if (s.infected && (s.inventory.antibiotics || 0) === 0) chosen = inBItems.find((it) => it.type === 'antibiotics');
+        if (!chosen && s.thirst < 45 && (s.inventory.water || 0) === 0) chosen = inBItems.find((it) => it.type === 'water');
+        if (!chosen && s.hunger < 45 && (s.inventory.food || 0) === 0) chosen = inBItems.find((it) => it.type === 'food');
+        if (!chosen) {
+          inBItems.sort((a, c) => Math.hypot(a.wx - s.x, a.wz - s.z) - Math.hypot(c.wx - s.x, c.wz - s.z));
+          chosen = inBItems[0];
+        }
+        return { status: 'action', action: { type: 'loot', target: chosen } };
+      }
       markPlaceLooted(s, b.name, worldState.dayCount);
       return { status: 'invalid', reason: `${b.name} has nothing left (marked looted day ${worldState.dayCount})` };
     }
