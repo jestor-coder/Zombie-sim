@@ -3,7 +3,7 @@ import { pick, randInt, rng, tileToWorld } from './config.js';
 import { playSound } from './engine.js';
 import { worldGroup } from './world.js';
 import { spawnSupplyDropAt } from './supplies.js';
-import { clearSurvivorAction, interruptSurvivorAI } from './ai.js';
+import { ACTION_PRIORITY, clearSurvivorAction, interruptSurvivorAI, setSurvivorAction } from './ai.js';
 import { spawnStrangerSurvivor, survivors } from './survivors.js';
 import { spawnZombieAtWorld } from './zombies.js';
 import { logEvent } from './ui.js';
@@ -129,7 +129,7 @@ function triggerRescueHelicopterArrival() {
     if (!s.dead && !s.extracted) {
       recordKnownPlace(s, 'Downtown Park LZ', `Rescue Helicopter LZ (tile ${RESCUE_LZ_TILE.tx},${RESCUE_LZ_TILE.tz}) — BOARD BEFORE 18:00 TO ESCAPE!`);
       recordKnownPlace(s, 'Rescue Helicopter', `Downtown Park LZ (tile ${RESCUE_LZ_TILE.tx},${RESCUE_LZ_TILE.tz}) — BOARD BEFORE 18:00 TO ESCAPE!`);
-      interruptSurvivorAI(s, 'RESCUE HELICOPTER arriving at Downtown Park LZ!', { keepPath: false });
+      interruptSurvivorAI(s, 'RESCUE HELICOPTER arriving at Downtown Park LZ!', { keepPath: false, hardBreak: true });
     }
   }
   emitNoise(rescueChopper.pos.x, rescueChopper.pos.z, 'airdrop', 65, 'rescue helicopter rotors');
@@ -286,7 +286,7 @@ function updateEvents(dt, dayNum = 1, hour = 8) {
         const d = Math.hypot(s.x - rescueChopper.pos.x, s.z - rescueChopper.pos.z);
         if (d <= 5.5) {
           s.extracted = true;
-          clearSurvivorAction(s);
+          setSurvivorAction(s, null, ACTION_PRIORITY.REFLEX, 'extracted', { clearQueue: true });
           if (s.rig?.root) s.rig.root.visible = false;
           rescueChopper.boardedNames.push(s.name);
           logEvent(`🚁 ${s.name} BOARDED THE RESCUE HELICOPTER!`, 'build');

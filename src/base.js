@@ -828,7 +828,43 @@ function buildFarmAndWater(tx, tz, buildingId = -1) {
 
 // 3. Safe Road: secures a road corridor between Home Base and a supply building (fences + barriers + streetlamps + glowing safe lane!)
 const safeRoadLampLights = [];
-// === CONTINUOUS_SAFE_ROADS === (Smooth continuous guardrails + Story Mode coverage!)
+// === FIX_V0910_5_ROAD_FENCE_COLLISION === (Real colliding, destructible road fences flanking the walkable safe lane — never sealing doors/gates!)
+function buildRoadFence(tx, tz, rotY = 0, buildingId = -1) {
+  const group = new THREE.Group();
+  const { x, z } = tileToWorld(tx, tz);
+  group.position.set(x, 0.04, z);
+  group.rotation.y = rotY;
+  const visualRoot = new THREE.Group();
+  const railMat = new THREE.MeshLambertMaterial({ color: 0x997046 });
+  const postMat = new THREE.MeshLambertMaterial({ color: 0x6e4a2b });
+  for (const pz of [-0.34, 0.34]) {
+    const post = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.92, 0.16), postMat);
+    post.position.set(0, 0.46, pz);
+    visualRoot.add(post);
+  }
+  for (const ry of [0.34, 0.68]) {
+    const beam = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.18, 0.96), railMat);
+    beam.position.set(0, ry, 0);
+    addEdgeOutline(beam);
+    visualRoot.add(beam);
+  }
+  group.add(visualRoot, makeContactShadow(0.65, 1.05, 0.04));
+
+  return registerStructure({
+    type: 'road_fence',
+    tier: 1,
+    maxTier: 1,
+    name: 'Road Fence',
+    tx, tz, rotY, buildingId,
+    hp: 110, maxHp: 110,
+    blocksZombies: true,
+    blocksSurvivors: true,
+    barY: 1.45,
+    group, visualRoot
+  });
+}
+
+// === CONTINUOUS_SAFE_ROADS === (Smooth walkable center lane flanked by real colliding Road Fence structures!)
 function buildSafeRoad(fromId, toId, builderName, builderObj = null) {
   const key = `${fromId}->${toId}`;
   if (securedRoutes.has(key)) return false;
@@ -842,19 +878,34 @@ function buildSafeRoad(fromId, toId, builderName, builderObj = null) {
 
   securedRoutes.add(key);
   const stripMat = new THREE.MeshBasicMaterial({ color: 0x6ef0b4, transparent: true, opacity: 0.24, depthWrite: false });
-  const railMat = new THREE.MeshLambertMaterial({ color: 0x997046 });
-  const postMat = new THREE.MeshLambertMaterial({ color: 0x6e4a2b });
   const lampPostMat = new THREE.MeshLambertMaterial({ color: 0x3f4752 });
   const bulbM = new THREE.MeshBasicMaterial({ color: 0xffe494 });
 
-  // Collect outdoor path points first so rails connect smoothly point-to-point with ZERO half-broken gaps!
   const outdoorPts = [];
+  const laneTileKeys = new Set();
   for (let i = 1; i < route.length - 1; i++) {
     const pt = route[i];
     if (buildingGrid[pt.tz][pt.tx] >= 0) continue;
     safeRoadGrid[pt.tz][pt.tx] = 1;
+    laneTileKeys.add(`${pt.tx},${pt.tz}`);
     outdoorPts.push({ ...pt, ...tileToWorld(pt.tx, pt.tz) });
   }
+
+  // Keep a clear buffer around every building door, compound gate, and existing blueprint so nobody is ever sealed in!
+  const protectedKeys = new Set(laneTileKeys);
+  for (const b of buildings) {
+    for (const dr of b.doors) {
+      for (let oz = -1; oz <= 1; oz++) {
+        for (let ox = -1; ox <= 1; ox++) {
+          protectedKeys.add(`${dr.tx + ox},${dr.tz + oz}`);
+        }
+      }
+    }
+  }
+  for (const bp of baseBlueprints) {
+    protectedKeys.add(`${bp.tx},${bp.tz}`);
+  }
+  const placedFenceKeys = new Set();
 
   for (let i = 0; i < outdoorPts.length; i++) {
     const cur = outdoorPts[i];
@@ -872,30 +923,31 @@ function buildSafeRoad(fromId, toId, builderName, builderObj = null) {
         const ang = Math.atan2(dx, dz);
         const perpX = dz / segLen;
         const perpZ = -dx / segLen;
-        const midX = (cur.x + nxt.x) * 0.5;
-        const midZ = (cur.z + nxt.z) * 0.5;
+        const stepOffX = Math.abs(perpX) >= Math.abs(perpZ) ? Math.sign(perpX) : 0;
+        const stepOffZ = Math.abs(perpZ) > Math.abs(perpX) ? Math.sign(perpZ) : 0;
 
-        for (const side of [-1, 1]) {
-          const rx = midX + perpX * side * 0.82;
-          const rz = midZ + perpZ * side * 0.82;
-          const rt = worldToTile(rx, rz);
-          if (buildingGrid[rt.tz][rt.tx] >= 0) continue;
-          // Continuous low wooden guardrail beam connecting cur -> nxt
-          const beam = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.22, segLen + 0.14), railMat);
-          beam.position.set(rx, 0.44, rz);
-          beam.rotation.y = ang;
-          worldGroup.add(beam);
-
-          if (i % 2 === 0) {
-            const post = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.62, 0.15), postMat);
-            post.position.set(cur.x + perpX * side * 0.82, 0.31, cur.z + perpZ * side * 0.82);
-            worldGroup.add(post);
+        // Leave a periodic 1-tile crossover gap every 10 tiles + open entrances near doors/gates
+        if (i >= 2 && i <= outdoorPts.length - 3 && (i % 10 !== 0)) {
+          for (const side of [-1, 1]) {
+            const ftx = cur.tx + stepOffX * side;
+            const ftz = cur.tz + stepOffZ * side;
+            const fKey = `${ftx},${ftz}`;
+            if (placedFenceKeys.has(fKey) || protectedKeys.has(fKey)) continue;
+            if (ftx < 2 || ftz < 2 || ftx >= MAP_SIZE - 2 || ftz >= MAP_SIZE - 2) continue;
+            if (buildingGrid[ftz][ftx] >= 0) continue;
+            if (structureGrid[ftz][ftx] || safeRoadGrid[ftz][ftx]) continue;
+            if (!isWalkable(ftx, ftz, false)) continue;
+            // Don't drop a fence directly on top of a survivor standing there
+            const fp = tileToWorld(ftx, ftz);
+            if (survivors.some((sv) => !sv.dead && Math.hypot(sv.x - fp.x, sv.z - fp.z) < 0.9)) continue;
+            placedFenceKeys.add(fKey);
+            buildRoadFence(ftx, ftz, stepOffX !== 0 ? 0 : Math.PI / 2, fromId);
           }
         }
 
         if (i % 6 === 0) {
-          const lx = cur.x + perpX * 0.96;
-          const lz = cur.z + perpZ * 0.96;
+          const lx = cur.x + perpX * 1.12;
+          const lz = cur.z + perpZ * 1.12;
           const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.08, 2.8, 6), lampPostMat);
           pole.position.set(lx, 1.4, lz);
           const head = new THREE.Mesh(new THREE.SphereGeometry(0.16, 8, 8), bulbM);
@@ -1013,8 +1065,25 @@ function initBaseBlueprints(b) {
   // 3. Spike traps on street approaches (2 wood)
   baseBlueprints.push({ structureType: 'spiketrap', tx: b.x + Math.floor(b.w / 2), tz: b.z - 2, rotY: 0, buildingId: b.id, label: 'North Spike Trap', cost: { wood: 2 } });
   baseBlueprints.push({ structureType: 'spiketrap', tx: b.x + b.w + 1, tz: b.z + Math.floor(b.d / 2), rotY: 0, buildingId: b.id, label: 'East Spike Trap', cost: { wood: 2 } });
-  // 4. Watchtower at NE yard corner (3 wood -> upgrade 2 steel!)
-  baseBlueprints.push({ structureType: 'watchtower', tx: b.x + b.w, tz: b.z - 1, rotY: 0, buildingId: b.id, label: 'Base Watchtower', cost: { wood: 3 } });
+  // 4. Watchtowers at NE & NW yard corners (3 wood -> upgrade 2 steel!)
+  baseBlueprints.push({ structureType: 'watchtower', tx: b.x + b.w, tz: b.z - 1, rotY: 0, buildingId: b.id, label: 'East Watchtower', cost: { wood: 3 } });
+  // === FIX_V0910_2_UPGRADE_GOAL === (2nd watchtower slot so rule brain builds extra towers before raid nights!)
+  if (b.x - 1 >= 2 && b.z - 1 >= 2 && isWalkable(b.x - 1, b.z - 1, false)) {
+    baseBlueprints.push({ structureType: 'watchtower', tx: b.x - 1, tz: b.z - 1, rotY: 0, buildingId: b.id, label: 'West Watchtower', cost: { wood: 3 } });
+  }
+}
+
+// === FIX_V0910_2_UPGRADE_GOAL === (True once starter wood shell — gates + wall line — is built!)
+function isStarterBaseShellReady() {
+  if (!homeBase) return false;
+  let gates = 0;
+  let walls = 0;
+  for (const st of structures) {
+    if (st.hp <= 0 || st.buildingId !== homeBase.id) continue;
+    if (st.type === 'gate') gates++;
+    else if (st.type === 'wall') walls++;
+  }
+  return gates >= 2 && walls >= 6;
 }
 
 function getWatchtowerVisionBonus() {
@@ -1257,7 +1326,7 @@ function findPath(startTx, startTz, goalTx, goalTz, respectBarricades = false, m
       }
       const nk = nz * MAP_SIZE + nx;
       if (_closedStamp[nk] === stamp) continue;
-      const extraCost = ((barricadeGrid[nz][nx] && barricadeGrid[nz][nx].hp > 0) ? 1.4 : 0) + (respectBarricades && safeRoadGrid[nz][nx] ? 3.5 : 0);
+      const extraCost = (barricadeGrid[nz][nx] && barricadeGrid[nz][nx].hp > 0) ? 1.4 : 0;
       const tentativeG = curG + DIRS[d][2] + extraCost;
       if (_seenStamp[nk] !== stamp || tentativeG < _gScore[nk]) {
         _seenStamp[nk] = stamp;
@@ -1437,4 +1506,4 @@ function updateFlares(dt) {
   }
 }
 
-export { ARMOR_TIERS, breakInDoor, lockedDoorGrid, activeFlares, barricades, baseBlueprints, baseCrateTile, baseStash, baseWorkbench, buildBarricade, buildFarmAndWater, buildGate, buildSafeRoad, buildSpikeTrap, buildTyreWall, buildWatchtower, buildWorkbench, claimHomeBase, consumeResources, createOrRepairBarricade, damageBarricade, damageStructure, findPath, getAdjacentWalkableTile, getBaseRepairTargets, getIndoorAdjacentWalkableTile, getMissingMaterial, getWatchtowerVisionBonus, hasLineOfSight, hasResources, homeBase, isWalkable, raycastWalls, repairStructure, safeRoadGrid, securedRoutes, setBaseSignVisible, spawnArmorDebris, spawnImpactSpark, structures, syncSurvivorArmorVisual, throwFlare, updateArmorDebris, updateFlares, updateSparks, updateStructures, upgradeHomeBase, upgradeStructure };
+export { ARMOR_TIERS, breakInDoor, lockedDoorGrid, activeFlares, barricades, baseBlueprints, baseCrateTile, baseStash, baseWorkbench, buildBarricade, buildFarmAndWater, buildGate, buildRoadFence, buildSafeRoad, buildSpikeTrap, buildTyreWall, buildWatchtower, buildWorkbench, claimHomeBase, consumeResources, createOrRepairBarricade, damageBarricade, damageStructure, findPath, getAdjacentWalkableTile, getBaseRepairTargets, getIndoorAdjacentWalkableTile, getMissingMaterial, getWatchtowerVisionBonus, hasLineOfSight, hasResources, homeBase, isStarterBaseShellReady, isWalkable, raycastWalls, repairStructure, safeRoadGrid, securedRoutes, setBaseSignVisible, spawnArmorDebris, spawnImpactSpark, structures, syncSurvivorArmorVisual, throwFlare, updateArmorDebris, updateFlares, updateSparks, updateStructures, upgradeHomeBase, upgradeStructure };

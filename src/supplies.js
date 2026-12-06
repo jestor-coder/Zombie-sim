@@ -293,8 +293,9 @@ for (const sh of shelfSpots) {
     spawnSupplyOnShelf(sh, 'food', 0);
     spawnSupplyOnShelf(sh, 'water', 1);
   } else if (sh.buildingType === 'pharmacy') {
+    // === FIX_V0910_3_ANTIBIOTICS_STOCKPILE === (Small antibiotics reserve in Pharmacy alongside St. Jude Hospital!)
     spawnSupplyOnShelf(sh, 'bandage', 0);
-    spawnSupplyOnShelf(sh, rng() < 0.65 ? 'bandage' : 'flare', 1);
+    spawnSupplyOnShelf(sh, (hospIdx++ % 3 === 0) ? 'antibiotics' : (rng() < 0.65 ? 'bandage' : 'flare'), 1);
   } else if (sh.buildingType === 'gas') {
     spawnSupplyOnShelf(sh, rng() < 0.55 ? 'concrete' : 'flare', 0);
     spawnSupplyOnShelf(sh, rng() < 0.55 ? 'water' : 'bandage', 1);

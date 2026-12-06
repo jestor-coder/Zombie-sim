@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <link rel="manifest" href="./manifest.json" />
 <link rel="stylesheet" href="./styles/main.css" />
-<title>Zombie Survival Sim v0.9.9 — Pure AI Sandbox</title>
+<title>Zombie Survival Sim v0.9.10 — Pure AI Sandbox</title>
 <script type="importmap">
 {
   "imports": {
@@ -44,9 +44,10 @@
       <button id="ai-key-btn" class="m-btn" type="button">🔑 AI</button>
       <button id="diaries-btn" class="m-btn" type="button">📖 0</button>
       <button id="rec-story-btn" class="m-btn" type="button">● Rec</button>
+      <button id="clip-save-btn" class="m-btn" type="button">✂ Clip 30s</button>
       <button id="clips-btn" class="m-btn" type="button">Clips (0)</button>
       <button id="mute-btn" class="m-btn" type="button">Sound: ON</button>
-      <button id="clean-btn" class="m-btn" type="button">Clean HUD</button>
+      <button id="clean-btn" class="m-btn" type="button">Clean View</button>
       <button id="export-stats-btn" class="m-btn" type="button">Export stats JSON</button>
     </div>
   </div>
@@ -89,11 +90,20 @@
   </div>
 
   <div id="clean-restore-hotspot" title="Tap top-right to restore HUD"></div>
+  <!-- === FIX_V0910_8_RECORDING === (Tiny unobtrusive corner controls while Clean View is ON) -->
+  <div id="clean-mini-bar">
+    <button id="clean-rec-btn" class="cm-btn" type="button" title="Start/Stop Rec">●</button>
+    <button id="clean-clip-btn" class="cm-btn" type="button" title="Save last Clip">✂</button>
+    <button id="clean-exit-btn" class="cm-btn" type="button" title="Exit Clean View">HUD</button>
+  </div>
 
   <div id="clips-drawer">
     <div class="cd-head">
-      <span>Highlight Clips</span>
-      <button id="dl-all-clips-btn" class="sc-btn" type="button">Download All</button>
+      <span>Clips &amp; Recordings</span>
+      <div style="display:flex;gap:5px;">
+        <button id="clip-dur-btn" class="sc-btn" type="button" title="Toggle rolling clip duration (30s/60s)">30s</button>
+        <button id="dl-all-clips-btn" class="sc-btn" type="button">Download All</button>
+      </div>
     </div>
     <div id="clips-list"><div style="font-size:11px;color:#9fb3cc;">Key moments (fights, chopping, roads, betrayals) auto-save here.</div></div>
   </div>
@@ -184,7 +194,9 @@
       <div id="end-stats" class="end-stats"></div>
       <div class="end-diary-head">Survivor Diaries</div>
       <div id="end-diaries" class="end-diaries"></div>
+      <div id="end-rec-status" class="end-rec-status" style="display:none;"></div>
       <div class="aim-actions">
+        <button id="end-save-rec-btn" class="aim-btn secondary" type="button" style="display:none;">💾 Save Recording</button>
         <button id="end-copy-btn" class="aim-btn secondary" type="button">Copy All Diaries</button>
         <button id="end-restart-btn" class="aim-btn primary" type="button">Start New Run</button>
       </div>

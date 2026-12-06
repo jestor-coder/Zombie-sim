@@ -7,6 +7,7 @@ import { reportDirectorEvent, triggerSlowMo } from './cinematics.js';
 import { emitNoise } from './noise.js';
 import { dayCount, timeOfDaySec } from './environment.js';
 import { incStat, recordDeathStat } from './telemetry.js';
+import { ACTION_PRIORITY, interruptSurvivorAI, setSurvivorAction } from './ai.js';
 
 // === INFECTION_SYSTEM ===
 // Bite infection chance: 30% no armour, reduced by armour tier.
@@ -66,6 +67,8 @@ function tryInfectFromBite(victim, allSurvivors) {
     victim.coughTimer = 6;
     if (victim.checkedCleanBy) victim.checkedCleanBy.clear();
     logEvent(`${victim.name} was bitten badly... (secretly infected!)`, 'warn');
+    // === FIX_V0910_10_ACTION_OWNER_LADDER === (Infection is a hard plan-breaker!)
+    interruptSurvivorAI(victim, 'bitten and infected!', { keepPath: false, hardBreak: true });
     return true;
   }
   return false;
@@ -142,6 +145,8 @@ function updateInfections(dt, allSurvivors, spawnTurnedZombieFn, onTurnedFn) {
     if ((s.inventory?.antibiotics || 0) > 0) {
       s.antibioticsHoldGameSec = (s.antibioticsHoldGameSec || 0) + dt * GAME_SECONDS_PER_REAL_SEC;
       if (s.antibioticsHoldGameSec >= 3600) {
+        // === FIX_V0910_10_ACTION_OWNER_LADDER === (Antibiotics reflex uses action owner ladder!)
+        if (s.sleepingBed) setSurvivorAction(s, null, ACTION_PRIORITY.REFLEX, 'antibiotics_reflex', { preserveQueue: true });
         cureInfectionWithAntibiotics(s);
         continue;
       }

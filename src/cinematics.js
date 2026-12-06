@@ -5,7 +5,7 @@ import { TILE_WALL, buildingGrid, mapGrid, updateIndoorCutaway } from './world.j
 import { homeBase, raycastWalls } from './base.js';
 import { damp, survivors } from './survivors.js';
 import { zombies } from './zombies.js';
-import { applyFreeCamera, camState, dayCount, refreshStatsPanelFor } from './environment.js';
+import { applyFreeCamera, camState, dayCount, refreshStatsPanelFor, timeOfDaySec } from './environment.js';
 import { formatTimestamp, getSurvivorAIConfig } from './ui.js';
 import { getRescueChopperState } from './events.js';
 
@@ -33,8 +33,28 @@ const recToastEl = document.getElementById('rec-toast');
 let dayTitleHideTimer = 0;
 let toastHideTimer = 0;
 
-function showToast(msg, dur = 3.2) {
-  recToastEl.textContent = msg;
+function showToast(msg, dur = 3.2, actionClip = null) {
+  if (!recToastEl) return;
+  if (actionClip) {
+    recToastEl.innerHTML = '';
+    const span = document.createElement('span');
+    span.textContent = `${msg} `;
+    const link = document.createElement('a');
+    link.href = actionClip.url;
+    link.download = actionClip.filename;
+    link.textContent = 'Tap to Save';
+    link.className = 'rec-toast-save';
+    link.addEventListener('click', () => {
+      actionClip.saved = true;
+      renderClipsDrawer();
+    });
+    recToastEl.appendChild(span);
+    recToastEl.appendChild(link);
+    recToastEl.classList.add('clickable');
+  } else {
+    recToastEl.textContent = msg;
+    recToastEl.classList.remove('clickable');
+  }
   recToastEl.classList.add('show');
   toastHideTimer = dur;
 }
@@ -93,60 +113,123 @@ modeBtnEl.addEventListener('click', () => {
   setStoryMode(!storyMode);
   playSound('loot');
 });
-cleanBtnEl.addEventListener('click', () => {
-  document.body.classList.add('clean-record');
-  const dr = document.getElementById('controls-drawer');
-  if (dr) dr.classList.remove('open');
-});
-cleanRestoreEl.addEventListener('click', () => {
-  document.body.classList.remove('clean-record');
-});
+// === FIX_V0910_8_RECORDING === (Clean View toggle hides all HUD/menus/lower-third while keeping 3D name tags & tiny unobtrusive controls!)
+function setCleanView(enabled) {
+  document.body.classList.toggle('clean-record', Boolean(enabled));
+  if (cleanBtnEl) {
+    cleanBtnEl.classList.toggle('active', Boolean(enabled));
+    cleanBtnEl.textContent = enabled ? 'Clean View: ON' : 'Clean View';
+  }
+  if (enabled) {
+    const dr = document.getElementById('controls-drawer');
+    const mb = document.getElementById('menu-toggle-btn');
+    if (dr) dr.classList.remove('open');
+    if (mb) mb.textContent = '☰';
+  }
+}
+if (cleanBtnEl) {
+  cleanBtnEl.addEventListener('click', () => {
+    setCleanView(!document.body.classList.contains('clean-record'));
+  });
+}
+if (cleanRestoreEl) {
+  cleanRestoreEl.addEventListener('click', () => setCleanView(false));
+}
+const cleanExitMiniBtn = document.getElementById('clean-exit-btn');
+if (cleanExitMiniBtn) cleanExitMiniBtn.addEventListener('click', () => setCleanView(false));
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' || e.key.toLowerCase() === 'h') {
-    document.body.classList.remove('clean-record');
+    setCleanView(false);
   }
 });
 
-// === SMOOTH_DOLLHOUSE_ANTI_CLIP ===
-// Indoors: uses a steady elevated dollhouse height (~6.0m) well above 2.4m thin walls so the camera NEVER snaps or shakes!
-// Outdoors: smoothly lifts over blocking exterior walls instead of snapping X/Z back and forth.
+// === FIX_V0910_7_CAMERA_NO_CLIP === (Raycast look-at -> desired camera and pull XZ cleanly in front of wall/building hit — zero backfaces/black screens!)
+function raycastCameraBuilding(x1, z1, x2, z2, ignoreBId = -1) {
+  const dx = x2 - x1;
+  const dz = z2 - z1;
+  const totalDist = Math.hypot(dx, dz);
+  if (totalDist < 0.1) return { hit: false, dist: totalDist };
+  const stepSize = 0.20;
+  const steps = Math.ceil(totalDist / stepSize);
+  const startT = worldToTile(x1, z1);
+  for (let i = 1; i <= steps; i++) {
+    const dist = Math.min(totalDist, i * stepSize);
+    const rx = x1 + (dx / totalDist) * dist;
+    const rz = z1 + (dz / totalDist) * dist;
+    const tile = worldToTile(rx, rz);
+    if (tile.tx === startT.tx && tile.tz === startT.tz) continue;
+    const isWall = mapGrid[tile.tz][tile.tx] === TILE_WALL;
+    const bId = buildingGrid[tile.tz][tile.tx];
+    const inOtherB = bId >= 0 && bId !== ignoreBId;
+    if ((ignoreBId < 0 && (isWall || bId >= 0)) || (ignoreBId >= 0 && inOtherB)) {
+      return { hit: true, dist };
+    }
+  }
+  return { hit: false, dist: totalDist };
+}
+
+function isCameraPosInsideWallOrBuilding(x, z, ignoreBId = -1) {
+  const t = worldToTile(x, z);
+  if (mapGrid[t.tz][t.tx] === TILE_WALL) return true;
+  const bId = buildingGrid[t.tz][t.tx];
+  return bId >= 0 && bId !== ignoreBId;
+}
+
 function resolveCameraObstruction(tx, ty, tz, desiredX, desiredY, desiredZ, keepOutdoorLow = false) {
   const dx = desiredX - tx;
   const dz = desiredZ - tz;
   const horizDist = Math.hypot(dx, dz);
-  if (horizDist < 0.8) return { x: desiredX, y: desiredY, z: desiredZ };
+  if (horizDist < 0.6) return { x: desiredX, y: desiredY, z: desiredZ };
 
+  const ux = dx / horizDist;
+  const uz = dz / horizDist;
   const targetTile = worldToTile(tx, tz);
   const targetBId = buildingGrid[targetTile.tz][targetTile.tx];
   const indoors = targetBId >= 0;
 
   if (indoors) {
-    // Clean, rock-steady elevated dollhouse angle looking into the open-roof room — ZERO wall clipping, ZERO shake!
-    return {
-      x: desiredX,
-      y: Math.max(desiredY, 5.8),
-      z: desiredZ
-    };
+    // Indoors dollhouse (~5.8m above 2.4m walls): also pull XZ forward if desired point lands inside a neighboring building!
+    let sx = desiredX;
+    let sz = desiredZ;
+    const hitAdj = raycastCameraBuilding(tx, tz, desiredX, desiredZ, targetBId);
+    if (hitAdj.hit) {
+      const pullD = Math.max(2.2, hitAdj.dist - 0.72);
+      sx = tx + ux * pullD;
+      sz = tz + uz * pullD;
+    }
+    return { x: sx, y: Math.max(desiredY, 5.8), z: sz };
   }
 
-  // === FIX_5_OUTDOOR_FIGHT_CAM === (Outdoor fights ALWAYS stay ~1.3m mid-low — 5.8m dollhouse is indoors only!)
-  if (keepOutdoorLow) {
-    return { x: desiredX, y: 1.3, z: desiredZ };
-  }
+  // Outdoors (including keepOutdoorLow 1.3m fight cam!): raycast from subject to camera and pull forward before any wall/building!
+  const hitWall = raycastWalls(tx, tz, desiredX, desiredZ, false);
+  const hitBldg = raycastCameraBuilding(tx, tz, desiredX, desiredZ, -1);
+  let blockDist = Infinity;
+  if (hitWall.hit) blockDist = Math.min(blockDist, hitWall.dist);
+  if (hitBldg.hit) blockDist = Math.min(blockDist, hitBldg.dist);
 
-  // Outdoors follow: check if an exterior wall or building sits between subject and camera -> gently elevate above roof height!
-  const hit = raycastWalls(tx, tz, desiredX, desiredZ, false);
-  const camTile = worldToTile(desiredX, desiredZ);
-  const camInWall = mapGrid[camTile.tz][camTile.tx] === TILE_WALL || buildingGrid[camTile.tz][camTile.tx] >= 0;
+  let safeX = desiredX;
+  let safeZ = desiredZ;
+  let safeY = keepOutdoorLow ? 1.3 : desiredY;
 
-  if ((hit.hit && hit.dist < horizDist - 0.3) || camInWall) {
-    return {
-      x: desiredX,
-      y: Math.max(desiredY, 5.4),
-      z: desiredZ
-    };
+  if (Number.isFinite(blockDist) || isCameraPosInsideWallOrBuilding(desiredX, desiredZ, -1)) {
+    const rawPull = Number.isFinite(blockDist) ? (blockDist - 0.75) : (horizDist - 1.2);
+    const pullD = Math.max(1.8, Math.min(horizDist, rawPull));
+    safeX = tx + ux * pullD;
+    safeZ = tz + uz * pullD;
+    // Double-check the pulled point isn't still clipped inside a wall/corner; if so, pull closer or safely elevate above wall height!
+    if (isCameraPosInsideWallOrBuilding(safeX, safeZ, -1)) {
+      const tighterD = Math.max(1.25, pullD - 0.85);
+      const tx2 = tx + ux * tighterD;
+      const tz2 = tz + uz * tighterD;
+      if (!isCameraPosInsideWallOrBuilding(tx2, tz2, -1)) {
+        safeX = tx2;
+        safeZ = tz2;
+      } else {
+        safeY = Math.max(safeY, 5.2);
+      }
+    }
   }
-  return { x: desiredX, y: desiredY, z: desiredZ };
+  return { x: safeX, y: safeY, z: safeZ };
 }
 
 // === STORY_MODE_CAMERA_RULES ===
@@ -256,6 +339,10 @@ function findActiveFightPair() {
 }
 
 function reportDirectorEvent(type, priority, data = {}) {
+  // === FIX_V0910_8_RECORDING === (Feed short story event captions — raid warnings, breaches, deaths, chopper — into recorded minimal overlay!)
+  if (data && (data.captionTitle || data.captionSub) && (type === 'horde_wall' || type === 'wall_break' || type === 'death' || type === 'helicopter' || type === 'dawn_dusk' || priority >= 78)) {
+    setRecEventCaption(data.captionTitle || '', data.captionSub || '');
+  }
   if (type === 'dawn_dusk' || type === 'slice') return;
   if (data.subject && !isSurvivorAwake(data.subject) && type !== 'death') return;
 
@@ -671,19 +758,173 @@ function updateStoryDirector(dt) {
   camera.lookAt(ds.curLook);
 }
 
-// === HIGHLIGHT_RECORDER === (Kept intact!)
+// === HIGHLIGHT_RECORDER & FIX_V0910_8_RECORDING ===
+// (a) Rolling 30s/60s Clip button + manual start/stop Rec
+// (b) Mobile Chrome reliable stop/download (single reused composited stream, body-attached anchor, 1-tap Save toast, no early revoke)
+// (c) Episode-end / death finalization before reload
+// (d) Offscreen 2D composite burning ONLY Day/HH:MM + alive colour dots + short event captions (keeping 3D name tags, ZERO HUD clutter)
 const recStoryBtn = document.getElementById('rec-story-btn');
+const clipSaveBtn = document.getElementById('clip-save-btn');
+const clipDurBtn = document.getElementById('clip-dur-btn');
+const cleanRecMiniBtn = document.getElementById('clean-rec-btn');
+const cleanClipMiniBtn = document.getElementById('clean-clip-btn');
 const clipsBtn = document.getElementById('clips-btn');
 const clipsDrawerEl = document.getElementById('clips-drawer');
 const clipsListEl = document.getElementById('clips-list');
 const dlAllClipsBtn = document.getElementById('dl-all-clips-btn');
 
 const savedClips = [];
+let clipIdCounter = 1;
 let fullRecorder = null;
+let fullRecState = 'idle'; // 'idle' | 'recording' | 'stopping'
 let fullChunks = [];
 let highlightRecorder = null;
 let highlightChunks = [];
 let highlightStopTimer = null;
+
+// Rolling clip buffer state (30s or 60s segments — every saved clip has a valid WebM EBML header!)
+let clipDurationSec = 30;
+let rollingRecorder = null;
+let rollingChunks = [];
+let rollingStartMs = 0;
+let rollingPrevBlob = null;
+let rollingPrevDurSec = 0;
+let rollingRotateTimer = null;
+let rollingSavingNow = false;
+
+// Offscreen 2D composite canvas + single reused captureStream for mobile Chrome stability
+let recCanvas = null;
+let recCtx = null;
+let sharedRecStream = null;
+let recCaptionTitle = '';
+let recCaptionSub = '';
+let recCaptionTimer = 0;
+let recCaptionMax = 3.8;
+
+function setRecEventCaption(title, sub = '', dur = 3.8) {
+  const t = String(title || '').trim();
+  const s = String(sub || '').trim();
+  if (!t && !s) return;
+  recCaptionTitle = t.slice(0, 48);
+  recCaptionSub = s.slice(0, 74);
+  recCaptionMax = dur;
+  recCaptionTimer = dur;
+}
+
+function ensureRecCanvasAndStream() {
+  if (typeof MediaRecorder === 'undefined') return null;
+  if (!recCanvas) {
+    recCanvas = document.createElement('canvas');
+    recCtx = recCanvas.getContext('2d');
+  }
+  const srcEl = renderer.domElement;
+  const maxW = 1280;
+  const rawW = Math.max(320, srcEl.width || window.innerWidth || 860);
+  const rawH = Math.max(240, srcEl.height || window.innerHeight || 480);
+  const scale = rawW > maxW ? (maxW / rawW) : 1;
+  const w = Math.max(320, Math.round(rawW * scale) & ~1);
+  const h = Math.max(240, Math.round(rawH * scale) & ~1);
+  if (recCanvas.width !== w || recCanvas.height !== h) {
+    recCanvas.width = w;
+    recCanvas.height = h;
+  }
+  if (!sharedRecStream && recCanvas.captureStream) {
+    sharedRecStream = recCanvas.captureStream(30);
+  }
+  return sharedRecStream;
+}
+
+function updateRecordingComposite(frameDt = 0.033) {
+  if (recCaptionTimer > 0) recCaptionTimer = Math.max(0, recCaptionTimer - frameDt);
+  const anyActive = Boolean(
+    (fullRecorder && fullRecorder.state === 'recording') ||
+    (highlightRecorder && highlightRecorder.state === 'recording') ||
+    (rollingRecorder && rollingRecorder.state === 'recording')
+  );
+  if (!anyActive) return;
+
+  const stream = ensureRecCanvasAndStream();
+  if (!stream || !recCtx || !recCanvas) return;
+
+  const w = recCanvas.width;
+  const h = recCanvas.height;
+  // 1. Draw live 3D WebGL frame (includes 3D survivor name tags; zero HTML HUD!)
+  recCtx.drawImage(renderer.domElement, 0, 0, w, h);
+
+  // 2. Minimal viewer overlay: small top-left Day/time + alive colour dots (NO names, NO HP bars!)
+  const hour = timeOfDaySec / 3600;
+  const hh = String(Math.floor(hour)).padStart(2, '0');
+  const mm = String(Math.floor((timeOfDaySec % 3600) / 60)).padStart(2, '0');
+  const clockStr = `Day ${dayCount} · ${hh}:${mm}`;
+  const aliveSurvs = survivors.filter((s) => !s.dead);
+
+  const fontSize = Math.max(13, Math.round(h * 0.028));
+  recCtx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+  const textW = recCtx.measureText(clockStr).width;
+  const dotR = Math.max(4, Math.round(fontSize * 0.30));
+  const dotGap = dotR * 2 + 5;
+  const dotsW = aliveSurvs.length > 0 ? (12 + aliveSurvs.length * dotGap) : 0;
+  const pillW = Math.round(textW + dotsW + 24);
+  const pillH = Math.round(fontSize + 14);
+  const px = 14;
+  const py = 12;
+
+  recCtx.save();
+  recCtx.fillStyle = 'rgba(10, 14, 24, 0.72)';
+  recCtx.beginPath();
+  if (recCtx.roundRect) recCtx.roundRect(px, py, pillW, pillH, pillH * 0.5);
+  else recCtx.rect(px, py, pillW, pillH);
+  recCtx.fill();
+  recCtx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
+  recCtx.lineWidth = 1.2;
+  recCtx.stroke();
+
+  recCtx.fillStyle = '#f4f7fc';
+  recCtx.textAlign = 'left';
+  recCtx.textBaseline = 'middle';
+  recCtx.fillText(clockStr, px + 12, py + pillH * 0.5 + 0.5);
+
+  let dx = px + 12 + textW + 12 + dotR;
+  for (const s of aliveSurvs) {
+    recCtx.fillStyle = s.def?.hex || '#6ee09a';
+    recCtx.beginPath();
+    recCtx.arc(dx, py + pillH * 0.5, dotR, 0, Math.PI * 2);
+    recCtx.fill();
+    dx += dotGap;
+  }
+
+  // 3. Brief story event captions (raid warning, breach, death, chopper) that fade cleanly
+  if (recCaptionTimer > 0 && (recCaptionTitle || recCaptionSub)) {
+    const alpha = clamp(recCaptionTimer < 0.7 ? recCaptionTimer / 0.7 : 1.0, 0, 1);
+    recCtx.globalAlpha = alpha;
+    const capTitleSize = Math.max(13, Math.round(h * 0.027));
+    const capSubSize = Math.max(11, Math.round(h * 0.022));
+    recCtx.font = `800 ${capTitleSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    const tw = recCtx.measureText(recCaptionTitle).width;
+    recCtx.font = `600 ${capSubSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    const sw = recCtx.measureText(recCaptionSub).width;
+    const boxW = Math.min(w - 32, Math.max(tw, sw) + 28);
+    const boxH = recCaptionSub ? Math.round(capTitleSize + capSubSize + 20) : Math.round(capTitleSize + 16);
+    const bx = 18;
+    const by = h - boxH - 18;
+
+    recCtx.fillStyle = 'rgba(10, 14, 24, 0.78)';
+    recCtx.fillRect(bx, by, boxW, boxH);
+    recCtx.fillStyle = '#ffd166';
+    recCtx.fillRect(bx, by, 4, boxH);
+
+    recCtx.font = `800 ${capTitleSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    recCtx.fillStyle = '#ffe399';
+    recCtx.textBaseline = 'top';
+    recCtx.fillText(recCaptionTitle, bx + 12, by + 7, boxW - 20);
+    if (recCaptionSub) {
+      recCtx.font = `600 ${capSubSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+      recCtx.fillStyle = '#eef4fc';
+      recCtx.fillText(recCaptionSub, bx + 12, by + 9 + capTitleSize, boxW - 20);
+    }
+  }
+  recCtx.restore();
+}
 
 function pickSupportedMimeType() {
   if (typeof MediaRecorder === 'undefined') return null;
@@ -693,66 +934,229 @@ function pickSupportedMimeType() {
   return '';
 }
 
+function triggerClipDownload(clip) {
+  if (!clip || !clip.url) return;
+  try {
+    const a = document.createElement('a');
+    a.href = clip.url;
+    a.download = clip.filename;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { if (a.parentNode) a.parentNode.removeChild(a); }, 1500);
+  } catch { /* mobile Chrome user can still tap Save in toast or Clips drawer */ }
+}
+
+function syncRecButtonsUI(isRecording) {
+  if (recStoryBtn) {
+    recStoryBtn.classList.toggle('recording', isRecording);
+    recStoryBtn.textContent = isRecording ? '■ Stop' : '● Rec';
+  }
+  if (cleanRecMiniBtn) {
+    cleanRecMiniBtn.classList.toggle('recording', isRecording);
+    cleanRecMiniBtn.textContent = isRecording ? '■' : '●';
+  }
+}
+
 function renderClipsDrawer() {
-  clipsBtn.textContent = `Clips (${savedClips.length})`;
+  if (clipsBtn) clipsBtn.textContent = `Clips (${savedClips.length})`;
+  if (!clipsListEl) return;
   if (!savedClips.length) {
-    clipsListEl.innerHTML = '<div style="font-size:11px;color:#9fb3cc;">Key moments (fights, roads, building, betrayals) auto-save here.</div>';
+    clipsListEl.innerHTML = '<div style="font-size:11px;color:#9fb3cc;">Tap ● Rec, ✂ Clip, or let key moments auto-save here.</div>';
     return;
   }
   clipsListEl.innerHTML = '';
   for (const clip of savedClips) {
     const row = document.createElement('div');
     row.className = 'cd-item';
-    row.innerHTML = `<div><div style="font-weight:700;color:#eef4fc;">${clip.name}</div><div style="color:#9fb3cc;font-size:10px;">${clip.meta}</div></div><a href="${clip.url}" download="${clip.filename}">Save</a>`;
+    const info = document.createElement('div');
+    info.innerHTML = `<div style="font-weight:700;color:#eef4fc;">${clip.name}${clip.saved ? ' ✓' : ''}</div><div style="color:#9fb3cc;font-size:10px;">${clip.meta}</div>`;
+    const link = document.createElement('a');
+    link.href = clip.url;
+    link.download = clip.filename;
+    link.textContent = clip.saved ? 'Saved' : 'Save';
+    link.addEventListener('click', () => {
+      clip.saved = true;
+      renderClipsDrawer();
+    });
+    row.appendChild(info);
+    row.appendChild(link);
     clipsListEl.appendChild(row);
   }
 }
 
 function addSavedClip(blob, label, meta) {
+  if (!blob || blob.size === 0) return null;
   const url = URL.createObjectURL(blob);
-  const safeName = label.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 28);
-  const filename = `zombie-clip-d${dayCount}-${safeName}.webm`;
-  savedClips.unshift({ id: savedClips.length + 1, name: label, meta, url, filename });
-  if (savedClips.length > 10) {
-    const removed = savedClips.pop();
-    URL.revokeObjectURL(removed.url);
+  const safeName = label.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 28) || 'clip';
+  const id = clipIdCounter++;
+  const filename = `zombie-clip-d${dayCount}-${safeName}-${id}.webm`;
+  const clip = { id, name: label, meta, url, filename, saved: false, size: blob.size };
+  savedClips.unshift(clip);
+  // Never revoke unsaved clip URLs; only prune oldest ALREADY-SAVED clips above 25!
+  if (savedClips.length > 25) {
+    for (let i = savedClips.length - 1; i >= 0; i--) {
+      if (savedClips[i].saved) {
+        URL.revokeObjectURL(savedClips[i].url);
+        savedClips.splice(i, 1);
+        break;
+      }
+    }
   }
   renderClipsDrawer();
+  return clip;
+}
+
+function hasUnsavedClips() {
+  return savedClips.some((c) => !c.saved);
+}
+
+function getLatestSavedClip() {
+  return savedClips[0] || null;
+}
+
+// Rolling 30s / 60s background buffer (always ready for one-tap Clip even when Rec is OFF!)
+function startRollingClipBuffer() {
+  if (rollingRecorder && rollingRecorder.state === 'recording') return;
+  const mimeType = pickSupportedMimeType();
+  if (mimeType === null) return;
+  const stream = ensureRecCanvasAndStream();
+  if (!stream) return;
+  try {
+    rollingChunks = [];
+    rollingStartMs = performance.now();
+    const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+    rollingRecorder = rec;
+    rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) rollingChunks.push(e.data); };
+    rec.onstop = () => {
+      const durSec = Math.max(1, Math.round((performance.now() - rollingStartMs) / 1000));
+      const chunksCopy = rollingChunks.slice();
+      rollingChunks = [];
+      rollingRecorder = null;
+      const blob = chunksCopy.length ? new Blob(chunksCopy, { type: mimeType || 'video/webm' }) : null;
+      if (rollingSavingNow) {
+        rollingSavingNow = false;
+        const chosenBlob = (blob && (durSec >= 6 || !rollingPrevBlob)) ? blob : (rollingPrevBlob || blob);
+        const chosenDur = (chosenBlob === rollingPrevBlob && rollingPrevBlob) ? rollingPrevDurSec : durSec;
+        if (chosenBlob && chosenBlob.size > 0) {
+          const clip = addSavedClip(chosenBlob, `Clip (last ${chosenDur}s)`, `${formatTimestamp()} · ${(chosenBlob.size / 1048576).toFixed(1)} MB`);
+          if (clip) {
+            triggerClipDownload(clip);
+            showToast(`Clip saved (${chosenDur}s)!`, 6.0, clip);
+          }
+        } else {
+          showToast('Clip buffer warming up — try again in a few seconds.', 3.2);
+        }
+      } else if (blob && blob.size > 0) {
+        rollingPrevBlob = blob;
+        rollingPrevDurSec = durSec;
+      }
+      // Restart rolling buffer automatically unless episode ended
+      if (!window.__zombieSimEpisodeEnded) {
+        setTimeout(startRollingClipBuffer, 150);
+      }
+    };
+    rec.start(1000);
+    clearTimeout(rollingRotateTimer);
+    rollingRotateTimer = setTimeout(() => {
+      if (rollingRecorder === rec && rec.state === 'recording' && !rollingSavingNow) {
+        try { rec.stop(); } catch { /* ignore */ }
+      }
+    }, clipDurationSec * 1000);
+  } catch {
+    rollingRecorder = null;
+  }
+}
+
+function saveRollingClipNow() {
+  const mimeType = pickSupportedMimeType();
+  if (mimeType === null) {
+    showToast('Clip recording not supported in this browser.', 4.0);
+    return;
+  }
+  if (rollingRecorder && rollingRecorder.state === 'recording') {
+    if (rollingSavingNow) return;
+    rollingSavingNow = true;
+    clearTimeout(rollingRotateTimer);
+    showToast(`Saving last ${clipDurationSec}s clip...`, 2.5);
+    try {
+      rollingRecorder.stop();
+    } catch {
+      rollingSavingNow = false;
+    }
+    return;
+  }
+  if (rollingPrevBlob && rollingPrevBlob.size > 0) {
+    const clip = addSavedClip(rollingPrevBlob, `Clip (last ${rollingPrevDurSec}s)`, `${formatTimestamp()} · ${(rollingPrevBlob.size / 1048576).toFixed(1)} MB`);
+    if (clip) {
+      triggerClipDownload(clip);
+      showToast(`Clip saved (${rollingPrevDurSec}s)!`, 6.0, clip);
+    }
+    return;
+  }
+  startRollingClipBuffer();
+  showToast('Rolling clip buffer started — tap Clip again after a few seconds!', 3.6);
 }
 
 function toggleFullStoryRecording() {
-  if (fullRecorder && fullRecorder.state === 'recording') {
-    fullRecorder.stop();
-    recStoryBtn.classList.remove('recording');
-    recStoryBtn.textContent = '● Rec';
-    showToast('Saving Story Mode recording...');
+  if (fullRecState === 'stopping') {
+    showToast('Finalizing previous recording, please wait...', 2.5);
+    return;
+  }
+  if (fullRecState === 'recording' && fullRecorder && fullRecorder.state === 'recording') {
+    fullRecState = 'stopping';
+    syncRecButtonsUI(false);
+    showToast('Finalizing recording...');
+    try {
+      fullRecorder.stop();
+    } catch {
+      fullRecState = 'idle';
+      fullRecorder = null;
+    }
     return;
   }
 
   const mimeType = pickSupportedMimeType();
-  if (mimeType === null || !renderer.domElement.captureStream) {
+  if (mimeType === null) {
     showToast('Recording not supported in this browser.', 4.0);
     return;
   }
+  const stream = ensureRecCanvasAndStream();
+  if (!stream) {
+    showToast('Canvas captureStream not supported in this browser.', 4.0);
+    return;
+  }
   try {
-    const stream = renderer.domElement.captureStream(30);
     fullChunks = [];
-    fullRecorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
-    fullRecorder.ondataavailable = (e) => { if (e.data && e.data.size > 0) fullChunks.push(e.data); };
-    fullRecorder.onstop = () => {
-      const blob = new Blob(fullChunks, { type: mimeType || 'video/webm' });
-      addSavedClip(blob, 'Full Story Recording', `${formatTimestamp()} · ${(blob.size / 1048576).toFixed(1)} MB`);
-      const a = document.createElement('a');
-      a.href = savedClips[0].url;
-      a.download = `zombie-story-day${dayCount}.webm`;
-      a.click();
-      showToast('Story video saved!');
+    const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+    fullRecorder = rec;
+    fullRecState = 'recording';
+    const startStamp = formatTimestamp();
+    rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) fullChunks.push(e.data); };
+    rec.onstop = () => {
+      const chunksCopy = fullChunks.slice();
+      fullChunks = [];
+      fullRecorder = null;
+      fullRecState = 'idle';
+      syncRecButtonsUI(false);
+      if (chunksCopy.length > 0) {
+        const blob = new Blob(chunksCopy, { type: mimeType || 'video/webm' });
+        const clip = addSavedClip(blob, 'Full Story Recording', `${startStamp} · ${(blob.size / 1048576).toFixed(1)} MB`);
+        if (clip) {
+          triggerClipDownload(clip);
+          showToast('Recording ready in Clips!', 7.5, clip);
+        }
+      } else {
+        showToast('Recording was empty — try again.', 3.2);
+      }
     };
-    fullRecorder.start(1000);
-    recStoryBtn.classList.add('recording');
-    recStoryBtn.textContent = '■ Stop';
-    showToast('Recording Story Mode (.webm)...');
+    rec.start(1000);
+    syncRecButtonsUI(true);
+    showToast('Recording (.webm with minimal overlay)...');
   } catch {
+    fullRecorder = null;
+    fullRecState = 'idle';
+    syncRecButtonsUI(false);
     showToast('Could not start MediaRecorder on this device.', 4.0);
   }
 }
@@ -761,50 +1165,117 @@ function triggerAutoHighlight(eventType, label) {
   if (!storyMode) return;
   if (highlightRecorder && highlightRecorder.state === 'recording') return;
   const mimeType = pickSupportedMimeType();
-  if (mimeType === null || !renderer.domElement.captureStream) return;
+  if (mimeType === null) return;
+  const stream = ensureRecCanvasAndStream();
+  if (!stream) return;
 
   try {
-    const stream = renderer.domElement.captureStream(30);
     highlightChunks = [];
     const stamp = formatTimestamp();
-    highlightRecorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
-    highlightRecorder.ondataavailable = (e) => { if (e.data && e.data.size > 0) highlightChunks.push(e.data); };
-    highlightRecorder.onstop = () => {
-      if (highlightChunks.length) {
-        const blob = new Blob(highlightChunks, { type: mimeType || 'video/webm' });
+    const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+    highlightRecorder = rec;
+    rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) highlightChunks.push(e.data); };
+    rec.onstop = () => {
+      const chunksCopy = highlightChunks.slice();
+      highlightChunks = [];
+      highlightRecorder = null;
+      if (chunksCopy.length) {
+        const blob = new Blob(chunksCopy, { type: mimeType || 'video/webm' });
         addSavedClip(blob, label || eventType, `${stamp} · ~7s highlight`);
       }
-      highlightRecorder = null;
     };
-    highlightRecorder.start(500);
+    rec.start(500);
     clearTimeout(highlightStopTimer);
     highlightStopTimer = setTimeout(() => {
-      if (highlightRecorder && highlightRecorder.state === 'recording') {
-        highlightRecorder.stop();
+      if (highlightRecorder === rec && rec.state === 'recording') {
+        try { rec.stop(); } catch { /* ignore */ }
       }
     }, 7000);
-  } catch { /* skip if browser restricts concurrent captureStream */ }
+  } catch { /* skip if browser restricts concurrent recorders */ }
 }
 
-recStoryBtn.addEventListener('click', toggleFullStoryRecording);
-clipsBtn.addEventListener('click', () => {
-  const cd = document.getElementById('controls-drawer');
-  const mb = document.getElementById('menu-toggle-btn');
-  if (cd) cd.classList.remove('open');
-  if (mb) mb.textContent = '☰';
-  clipsDrawerEl.classList.toggle('open');
-});
-dlAllClipsBtn.addEventListener('click', () => {
-  if (!savedClips.length) { showToast('No clips recorded yet.'); return; }
-  savedClips.forEach((clip, idx) => {
-    setTimeout(() => {
-      const a = document.createElement('a');
-      a.href = clip.url;
-      a.download = clip.filename;
-      a.click();
-    }, idx * 250);
-  });
-  showToast(`Downloading ${savedClips.length} clip(s)...`);
-});
+// === FIX_V0910_8_RECORDING (c) === (Finalize & save any active Rec/highlight/rolling clip when all survivors die or episode ends!)
+function finalizeRecordingsOnEpisodeEnd(endReason = 'Episode End', onReadyCb = null) {
+  window.__zombieSimEpisodeEnded = true;
+  clearTimeout(highlightStopTimer);
+  clearTimeout(rollingRotateTimer);
 
-export { directorState, formatSurvivorTag, reportDirectorEvent, resolveCameraObstruction, setLiveThoughtFor, showDayTitleCard, simTimeScale, slowMoTimer, storyMode, triggerSlowMo, updateStoryDirector };
+  const waitStop = (rec, getChunksFn, label, extraMeta) => new Promise((resolve) => {
+    if (!rec || rec.state !== 'recording') { resolve(null); return; }
+    const origOnStop = rec.onstop;
+    rec.onstop = (ev) => {
+      if (typeof origOnStop === 'function') {
+        try { origOnStop(ev); } catch { /* ignore */ }
+      }
+      resolve(getLatestSavedClip());
+    };
+    try { rec.stop(); } catch { resolve(null); }
+  });
+
+  const tasks = [];
+  if (fullRecorder && fullRecorder.state === 'recording') {
+    fullRecState = 'stopping';
+    syncRecButtonsUI(false);
+    tasks.push(waitStop(fullRecorder, () => fullChunks, `Full Run (${endReason})`));
+  }
+  if (highlightRecorder && highlightRecorder.state === 'recording') {
+    tasks.push(waitStop(highlightRecorder, () => highlightChunks, `Ending (${endReason})`));
+  }
+  if (rollingRecorder && rollingRecorder.state === 'recording') {
+    // Only convert rolling buffer into a saved clip if fullRecorder wasn't already recording
+    if (tasks.length === 0) rollingSavingNow = true;
+    tasks.push(waitStop(rollingRecorder, () => rollingChunks, `Final Clip (${endReason})`));
+  }
+
+  if (tasks.length === 0) {
+    if (onReadyCb) onReadyCb(getLatestSavedClip());
+    return Promise.resolve(getLatestSavedClip());
+  }
+  return Promise.all(tasks).then(() => {
+    const latest = getLatestSavedClip();
+    if (onReadyCb) onReadyCb(latest);
+    return latest;
+  });
+}
+
+if (recStoryBtn) recStoryBtn.addEventListener('click', toggleFullStoryRecording);
+if (cleanRecMiniBtn) cleanRecMiniBtn.addEventListener('click', toggleFullStoryRecording);
+if (clipSaveBtn) clipSaveBtn.addEventListener('click', saveRollingClipNow);
+if (cleanClipMiniBtn) cleanClipMiniBtn.addEventListener('click', saveRollingClipNow);
+if (clipDurBtn) {
+  clipDurBtn.addEventListener('click', () => {
+    clipDurationSec = clipDurationSec === 30 ? 60 : 30;
+    clipDurBtn.textContent = `${clipDurationSec}s`;
+    if (clipSaveBtn) clipSaveBtn.textContent = `✂ Clip ${clipDurationSec}s`;
+    showToast(`Rolling clip length set to ${clipDurationSec}s.`);
+  });
+}
+if (clipsBtn) {
+  clipsBtn.addEventListener('click', () => {
+    const cd = document.getElementById('controls-drawer');
+    const mb = document.getElementById('menu-toggle-btn');
+    if (cd) cd.classList.remove('open');
+    if (mb) mb.textContent = '☰';
+    clipsDrawerEl.classList.toggle('open');
+  });
+}
+if (dlAllClipsBtn) {
+  dlAllClipsBtn.addEventListener('click', () => {
+    if (!savedClips.length) { showToast('No clips recorded yet.'); return; }
+    savedClips.forEach((clip, idx) => {
+      setTimeout(() => {
+        triggerClipDownload(clip);
+        clip.saved = true;
+        if (idx === savedClips.length - 1) renderClipsDrawer();
+      }, idx * 250);
+    });
+    showToast(`Downloading ${savedClips.length} clip(s)...`);
+  });
+}
+
+export {
+  directorState, finalizeRecordingsOnEpisodeEnd, formatSurvivorTag, getLatestSavedClip, hasUnsavedClips,
+  reportDirectorEvent, resolveCameraObstruction, setLiveThoughtFor, showDayTitleCard, simTimeScale,
+  slowMoTimer, startRollingClipBuffer, storyMode, triggerClipDownload, triggerSlowMo,
+  updateRecordingComposite, updateStoryDirector
+};

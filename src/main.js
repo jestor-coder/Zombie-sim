@@ -5,11 +5,11 @@ import { supplies } from './supplies.js';
 import { activeFlares, barricades, baseStash, claimHomeBase, homeBase, safeRoadGrid, setBaseSignVisible, structures, updateArmorDebris, updateFlares, updateSparks, updateStructures } from './base.js';
 import { survivors, updateProjectiles, updateSurvivors } from './survivors.js';
 import { clearSurvivorAction, summarizeNightAllSurvivors, tickAIBrain, updateAIStatusHUD } from './ai.js';
-import { getTotalZombieKills, spawnDistrictGarrisons, spawnZombieAtEdge, spawnZombieAtWorld, updateZombies, zombies } from './zombies.js';
+import { getTotalZombieKills, performDawnCleanup, spawnDistrictGarrisons, spawnZombieAtEdge, spawnZombieAtWorld, updateZombies, zombies } from './zombies.js';
 import { camState, currentLampPower, dayCount, setOnDawnCallback, timeOfDaySec, updateCamera, updateDayNight } from './environment.js';
 import { logEvent } from './ui.js';
 import { preloadAllModels, updateModelMixers } from './modelLoader.js';
-import { directorState, showDayTitleCard, simTimeScale, slowMoTimer, storyMode, updateStoryDirector } from './cinematics.js';
+import { directorState, showDayTitleCard, simTimeScale, slowMoTimer, startRollingClipBuffer, storyMode, updateRecordingComposite, updateStoryDirector } from './cinematics.js';
 import { updateSpeechBubbles } from './bubbles.js';
 import { initDiariesDrawerUI, updateOpinionIcons } from './memory.js';
 import { updateInfections } from './infection.js';
@@ -69,6 +69,8 @@ if (DEBUG_MODE) {
 
 // === DAWN HOOK (Nightly diaries/memory summary, Episode Dawn Card, Random Events & Day 30 Rescue Chopper!) ===
 setOnDawnCallback(async (newDay) => {
+  // === FIX_V0910_1_SPAWN_AND_DAWN_CLEANUP === (Clear excess leftover night roamers at true 06:00 dawn!)
+  performDawnCleanup(newDay);
   await summarizeNightAllSurvivors(newDay - 1);
   const aliveCount = survivors.filter((s) => !s.dead).length;
   const chopperDeparted = getRescueChopperState().state === 'departed';
@@ -149,6 +151,8 @@ function animate(nowMs) {
   // === FIX_V099_8_TELEMETRY ===
   updateTelemetryFrame(frameDt, dayCount, timeOfDaySec / 3600, userSpeedMul, survivors, zombies, getTotalZombieKills(), baseStash);
   renderer.render(scene, camera);
+  // === FIX_V0910_8_RECORDING === (Composite minimal viewer overlay for Rec/Clip stream!)
+  updateRecordingComposite(frameDt);
 }
 
 async function startSimulation() {
@@ -156,7 +160,7 @@ async function startSimulation() {
   initDiariesDrawerUI();
   initTelemetryExportButton();
   updateAIStatusHUD();
-  logEvent(`Zombie Survival Sim v0.9.9 — Pure AI Sandbox (seed ${SEED}, Day ${START_DAY}).`);
+  logEvent(`Zombie Survival Sim v0.9.10 — Pure AI Sandbox (seed ${SEED}, Day ${START_DAY}).`);
   logEvent('Goal: Survive until Day 30 Rescue Helicopter! Wood → Concrete → Steel.', 'build');
 
   await preloadAllModels();
@@ -169,6 +173,8 @@ async function startSimulation() {
   for (let i = 0; i < 2; i++) spawnZombieAtEdge();
   updateMaterialsBar(survivors[0]);
 
+  // === FIX_V0910_8_RECORDING === (Start rolling 30s Clip buffer once WebGL renders!)
+  setTimeout(startRollingClipBuffer, 1200);
   lastFrameMs = performance.now();
   requestAnimationFrame(animate);
 }

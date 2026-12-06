@@ -1,9 +1,9 @@
 import { MAP_SIZE, clamp, pick, tileToWorld, worldToTile } from './config.js';
 import { playSound } from './engine.js';
-import { DISTRICTS, POLICE_ARMOURY_DOOR, buildingGrid, buildings, doors, farmWaterPumpTile, treeSpots } from './world.js';
+import { DISTRICTS, POLICE_ARMOURY_DOOR, TILE_OBSTACLE, buildingGrid, buildings, doors, farmWaterPumpTile, mapGrid, treeSpots } from './world.js';
 import { ITEM_META, supplies } from './supplies.js';
 import { ARMOR_TIERS, baseBlueprints, baseCrateTile, baseStash, getAdjacentWalkableTile, hasLineOfSight, hasResources, homeBase, isWalkable, securedRoutes, structures } from './base.js';
-import { findBestAvailableBed, findNearestZombie, hurtSurvivor, isItemBlacklisted, survivors } from './survivors.js';
+import { findBestAvailableBed, findNearestZombie, hurtSurvivor, isItemBlacklisted, isTargetKeyBlacklisted, survivors } from './survivors.js';
 import { WEAPONS, getBestAvailableWeapon, syncSurvivorWeaponVisual } from './weapons.js';
 import { dayCount, timeOfDaySec } from './environment.js';
 import { formatTimestamp, logEvent } from './ui.js';
@@ -37,13 +37,17 @@ function findBuildingByQuery(placeStr) {
   return null;
 }
 
-// === FIX_V097_5_AXE_CHOP_TREE === (Find nearest choppable tree that actually has a walkable adjacent tile!)
-function findNearestChoppableTree(s) {
+// === FIX_V097_5_AXE_CHOP_TREE & FIX_V0910_6_TREE_CHOP_VALIDATE === (Skip chopped, reserved, blacklisted, non-live-obstacle, or overly distant trees!)
+function findNearestChoppableTree(s, maxDist = 65) {
   const cur = worldToTile(s.x, s.z);
+  const nowGH = dayCount * 24 + timeOfDaySec / 3600;
   let best = null;
-  let bestD = Infinity;
+  let bestD = maxDist;
   for (const t of treeSpots) {
-    if (t.chopped) continue;
+    if (!t || t.chopped) continue;
+    if (t.reservedBy !== undefined && t.reservedBy !== -1 && t.reservedBy !== s.id) continue;
+    if (mapGrid[t.tz]?.[t.tx] !== TILE_OBSTACLE) continue;
+    if (isTargetKeyBlacklisted(s, `tree:${t.tx},${t.tz}`, nowGH)) continue;
     const d = Math.hypot(t.wx - s.x, t.wz - s.z);
     if (d >= bestD) continue;
     if (!getAdjacentWalkableTile(t.tx, t.tz, cur.tx, cur.tz, false)) continue;
@@ -322,12 +326,15 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     return { status: 'done' };
   }
 
-  // === FIX_V097_5_AXE_CHOP_TREE === (Accept chop_tree & common LLM aliases: chop, chop_wood, cut_tree, cut_wood, fell_tree, harvest_wood!)
+  // === FIX_V097_5_AXE_CHOP_TREE & FIX_V0910_6_TREE_CHOP_VALIDATE === (Accept chop_tree aliases; validate live unchopped unreserved tree!)
   if (verb === 'chop_tree' || verb === 'chop' || verb === 'chop_wood' || verb === 'cut_tree' || verb === 'cut_wood' || verb === 'fell_tree' || verb === 'harvest_wood') {
     if (!s.weapons || !s.weapons.includes('axe')) {
       return { status: 'invalid', reason: 'You need a Fire Axe (found at Hardware Store, Small Mall, or Red Barn) to chop trees' };
     }
-    const tree = findNearestChoppableTree(s);
+    const cand = args._tree;
+    const tree = (cand && !cand.chopped && mapGrid[cand.tz]?.[cand.tx] === TILE_OBSTACLE && (cand.reservedBy === -1 || cand.reservedBy === s.id))
+      ? cand
+      : findNearestChoppableTree(s);
     if (!tree) return { status: 'invalid', reason: 'No choppable trees left nearby' };
     const cur = worldToTile(s.x, s.z);
     const adj = getAdjacentWalkableTile(tree.tx, tree.tz, cur.tx, cur.tz, false);
@@ -336,6 +343,27 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
       status: 'action',
       action: { type: 'chop_tree', target: { tx: adj.tx, tz: adj.tz, tree, buildingId: -1, label: 'chop tree' } }
     };
+  }
+
+  // === FIX_V0910_11_SHARED_VERBS === (Shared loot/gather/drink_pump verbs so DEMO AI & Live AI execute through one validated path!)
+  if (verb === 'loot' || verb === 'gather') {
+    const itm = args._item;
+    const nowGH = (worldState.dayCount || dayCount) * 24 + (worldState.hour || 8);
+    if (!itm || itm.taken || (itm.reservedBy !== -1 && itm.reservedBy !== s.id) || isItemBlacklisted(s, itm, nowGH)) {
+      return { status: 'invalid', reason: 'Target item is no longer available or reachable' };
+    }
+    if (verb === 'gather') {
+      return { status: 'action', action: { type: 'gather', target: { material: itm.type, item: itm, buildingId: itm.buildingId } } };
+    }
+    return { status: 'action', action: { type: 'loot', target: itm } };
+  }
+  if (verb === 'drink_pump') {
+    const nowGH = (worldState.dayCount || dayCount) * 24 + (worldState.hour || 8);
+    if (isTargetKeyBlacklisted(s, 'pump', nowGH)) return { status: 'invalid', reason: 'Farm Water Pump temporarily unreachable' };
+    const cur = worldToTile(s.x, s.z);
+    const pAdj = getAdjacentWalkableTile(farmWaterPumpTile.tx, farmWaterPumpTile.tz, cur.tx, cur.tz, false);
+    if (!pAdj) return { status: 'invalid', reason: 'Cannot reach Farm Water Pump' };
+    return { status: 'action', action: { type: 'drink_pump', target: { tx: pAdj.tx, tz: pAdj.tz, buildingId: -1 } } };
   }
 
   // --- Fog-of-War Exploration Verb ---
@@ -425,6 +453,7 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
         action: { type: 'approach_verb', target: { tx: adj.tx, tz: adj.tz, verb, targetId: otherSurv.id, args, buildingId: -1 } }
       };
     }
+    if (args._zombie && !args._zombie.dead) return { status: 'action', action: { type: 'shoot', target: args._zombie } };
     const nz = findNearestZombie(s.x, s.z, 24, true);
     if (!nz) return { status: 'invalid', reason: 'No zombie in line of sight' };
     return { status: 'action', action: { type: 'shoot', target: nz.zombie } };
@@ -531,6 +560,9 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
   // --- Movement & world-interaction verbs ---
   // === FIX_1_RESCUE_LZ_PATHING === (Accept all LZ/helicopter/helipad/park aliases & walk to verified walkable LZ tile!)
   if (verb === 'move_to' || verb === 'search') {
+    if (verb === 'move_to' && args._dest && args._dest.tx !== undefined) {
+      return { status: 'action', action: { type: 'goto', target: args._dest } };
+    }
     const place = args.place || args.building || args.to || args.destination || args.location || args.target || args.survivor;
     if (typeof place === 'string') {
       const pLow = place.toLowerCase().trim();
@@ -616,19 +648,23 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     return { status: 'action', action: { type: 'break_in', target: ldr } };
   }
   if (verb === 'flee' || verb === 'hide') {
+    if (args._dest && args._dest.tx !== undefined) {
+      return { status: 'action', action: { type: 'hide', target: args._dest } };
+    }
     const b = findBuildingByQuery(args.where) || homeBase || buildings[0];
     const dest = pick(b.interiorTiles) || b.centerTile;
-    return { status: 'action', action: { type: 'hide', target: { tx: dest.tx, tz: dest.tz, buildingId: b.id } } };
+    return { status: 'action', action: { type: 'hide', target: { tx: dest.tx, tz: dest.tz, buildingId: b.id, dropFlare: Boolean(args.dropFlare) } } };
   }
   // === FIX_V097_3_INDOOR_BED_SLEEP === (Sleep ONLY in a free indoor bed — auto-paths to nearest house/hotel bed first!)
   if (verb === 'sleep' || verb === 'rest') {
-    const bed = findBestAvailableBed(s, true);
+    const bed = (args._bed && (args._bed.occupantId === -1 || args._bed.occupantId === s.id)) ? args._bed : findBestAvailableBed(s, true);
     if (!bed) return { status: 'invalid', reason: 'No free indoor bed available' };
     s.conversationAwakeTimer = 0;
     s.aiNeedsThink = false;
     return { status: 'action', action: { type: 'sleep', target: bed } };
   }
   if (verb === 'build') {
+    if (args._bp && hasResources(s, args._bp.cost)) return { status: 'action', action: { type: 'build', target: { ...args._bp } } };
     const wantType = String(args.type || '').toLowerCase();
     const bp = baseBlueprints.find((x) => {
       const exists = structures.some((st) => st.hp > 0 && st.tx === x.tx && st.tz === x.tz && st.type === x.structureType);
@@ -640,6 +676,9 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     return { status: 'action', action: { type: 'build', target: { ...bp } } };
   }
   if (verb === 'upgrade') {
+    if (args._structureId !== undefined && args._cost && hasResources(s, args._cost)) {
+      return { status: 'action', action: { type: 'upgrade', target: { structureId: args._structureId, cost: args._cost, buildingId: homeBase ? homeBase.id : -1 } } };
+    }
     const wantType = String(args.type || '').toLowerCase();
     for (const st of structures) {
       if (st.hp <= 0 || st.tier >= st.maxTier) continue;
@@ -656,6 +695,10 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
   }
   if (verb === 'build_road') {
     if (!homeBase) return { status: 'invalid', reason: 'No Home Base to connect road from' };
+    if (args._toId !== undefined && hasResources(s, { wood: 3 })) {
+      const dr0 = homeBase.doors[0] || homeBase.centerTile;
+      return { status: 'action', action: { type: 'secureRoad', target: { fromId: homeBase.id, toId: args._toId, tx: dr0.tx, tz: dr0.tz, buildingId: homeBase.id, cost: { wood: 3 } } } };
+    }
     const destB = findBuildingByQuery(args.place || args.to || args.building) || buildings.find((b) => ['police', 'grocery', 'hardware', 'pharmacy'].includes(b.type) && !securedRoutes.has(`${homeBase.id}->${b.id}`));
     if (!destB || destB.id === homeBase.id) return { status: 'invalid', reason: 'Need a valid destination landmark for Safe Road' };
     if (securedRoutes.has(`${homeBase.id}->${destB.id}`)) return { status: 'invalid', reason: `Safe Road to ${destB.name} is already built` };
@@ -666,6 +709,9 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
   }
   // === FIX_V097_4_BASE_DEFENSE_AND_REPAIR === (Repair damaged structures OR re-barricade breached doors/windows!)
   if (verb === 'repair') {
+    if (args._structureId !== undefined && hasResources(s, { wood: 1 })) {
+      return { status: 'action', action: { type: 'repair', target: { structureId: args._structureId, buildingId: homeBase ? homeBase.id : -1 } } };
+    }
     const dmg = structures.find((st) => st.hp > 0 && st.hp < st.maxHp * 0.92);
     if (dmg) {
       if (!hasResources(s, { wood: 1 })) return { status: 'invalid', reason: 'Need 1 wood to repair' };
@@ -683,6 +729,7 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
   }
   if (verb === 'barricade') {
     if (!homeBase || !hasResources(s, { wood: 1 })) return { status: 'invalid', reason: 'Need 1 wood to barricade Maple House' };
+    if (args._barricade) return { status: 'action', action: { type: 'barricade', target: args._barricade } };
     const dr = homeBase.doors.find((d) => !d.barricade || d.barricade.hp < d.barricade.maxHp);
     if (dr) return { status: 'action', action: { type: 'barricade', target: { kind: 'door', obj: dr } } };
     const wn = homeBase.windows.find((w) => !w.barricade || w.barricade.hp < w.barricade.maxHp);

@@ -1,11 +1,11 @@
 import * as THREE from 'three';
 import { HIGH_QUALITY, MAP_SIZE, clamp, pick, rng, tileToWorld, worldToTile } from './config.js';
 import { playSound, scene } from './engine.js';
-import { POLICE_ARMOURY_DOOR, bedSpots, buildingGrid, buildings, chopTreeAt, farmWaterPumpTile, makeContactShadow } from './world.js';
+import { POLICE_ARMOURY_DOOR, TILE_OBSTACLE, bedSpots, buildingGrid, buildings, chopTreeAt, farmWaterPumpTile, makeContactShadow, mapGrid } from './world.js';
 import { ITEM_META, supplies, takeSupplyItem } from './supplies.js';
 import { WEAPONS, computeWeaponShot, consumeWeaponAmmo, getAmmoForWeapon, getBestAvailableWeapon, getCombatRange, getEquippedWeapon, getTotalAmmo, isGunWeapon, syncSurvivorWeaponVisual } from './weapons.js';
 import { ARMOR_TIERS, baseStash, breakInDoor, buildBarricade, buildFarmAndWater, buildGate, buildSafeRoad, buildSpikeTrap, buildTyreWall, buildWatchtower, buildWorkbench, claimHomeBase, consumeResources, createOrRepairBarricade, getAdjacentWalkableTile, getIndoorAdjacentWalkableTile, hasLineOfSight, hasResources, homeBase, isWalkable, raycastWalls, repairStructure, spawnArmorDebris, spawnImpactSpark, structures, syncSurvivorArmorVisual, upgradeHomeBase, upgradeStructure } from './base.js';
-import { assignActionPath, chooseAction, clearSurvivorAction, interruptSurvivorAI } from './ai.js';
+import { ACTION_PRIORITY, assignActionPath, chooseAction, clearSurvivorAction, interruptSurvivorAI, setSurvivorAction } from './ai.js';
 import { runCloseRangeVerbNow } from './actions.js';
 import { discoverNearbyPlaces, hasGrudgeAgainst, initSurvivorMemory, markPlaceLooted, recordMemoryEvent } from './memory.js';
 import { cureInfectionWithAntibiotics, getInfectionSpeedMultiplier, initInfectionState } from './infection.js';
@@ -738,8 +738,9 @@ function hurtSurvivor(s, rawDamage, sourceLabel = 'damage') {
   s.hitJiggle = 0.55;
   s.fear = clamp(s.fear + 14, 0, 100);
   recordMemoryEvent(s, `Took ${Math.round(dmg)} damage from ${sourceLabel} (HP ${Math.round(s.health)}).`);
+  // === FIX_V0910_10_ACTION_OWNER_LADDER === (Damage is a hard plan-breaker; wake sleepers cleanly through setSurvivorAction!)
   const keepFleeing = Boolean(s.action && s.action.type === 'hide');
-  interruptSurvivorAI(s, `took damage from ${sourceLabel} (HP ${Math.round(s.health)})`, { keepPath: keepFleeing });
+  interruptSurvivorAI(s, `took damage from ${sourceLabel} (HP ${Math.round(s.health)})`, { keepPath: keepFleeing, hardBreak: true });
   if (s.health > 0 && s.health < 32) {
     reportDirectorEvent('near_death', 88, { subject: s, captionTitle: s.name, captionSub: `critically wounded (${Math.round(s.health)} HP)!` });
   }
@@ -751,13 +752,7 @@ function hurtSurvivor(s, rawDamage, sourceLabel = 'damage') {
     s.rig.zzzSprite.visible = false;
   }
   if (s.sleepingBed) {
-    s.sleepingBed.occupantId = -1;
-    s.sleepingBed = null;
-    s.sleepCooldown = 7.0;
-    s.rig.zzzSprite.visible = false;
-    s.rig.root.position.set(s.x, 0.06, s.z);
-    s.action = null;
-    s.path = [];
+    setSurvivorAction(s, null, ACTION_PRIORITY.REFLEX, 'attacked_while_sleeping', { clearQueue: true, sleepCooldown: 7.0 });
   }
 
   if (s.health <= 0) {
@@ -944,7 +939,8 @@ function findTeammateNeedingHeal(medic) {
 
 function survivorHasSurplusForBase(s) {
   const inv = s.inventory;
-  return (inv.food || 0) >= 2 || (inv.water || 0) >= 2 || (inv.bandage || 0) >= 2 ||
+  // === FIX_V0910_3_ANTIBIOTICS_STOCKPILE === (Keep 1 personal antibiotics and deposit extras into Base Crate!)
+  return (inv.food || 0) >= 2 || (inv.water || 0) >= 2 || (inv.bandage || 0) >= 2 || (inv.antibiotics || 0) >= 2 ||
          (inv.wood || 0) >= 3 || (inv.concrete || 0) >= 2 || (inv.steel || 0) >= 2;
 }
 
@@ -1186,8 +1182,7 @@ function updateSurvivors(dt, worldState) {
       if (s.exhaustionCollapseAccum >= 4) {
         s.exhaustionCollapseAccum = 0;
         s.collapsedAsleep = true;
-        clearSurvivorAction(s);
-        s.actionQueue = [];
+        setSurvivorAction(s, null, ACTION_PRIORITY.REFLEX, 'exhaustion_collapse', { clearQueue: true });
         const cNight = hour < 12 ? Math.max(1, dayCount - 1) : dayCount;
         recordSleepNight(s.name, cNight, false);
         logEvent(`${s.name} collapsed asleep on the spot from 0% energy (vulnerable)!`, 'warn');
@@ -1294,89 +1289,111 @@ function updateSurvivors(dt, worldState) {
       const alreadyFleeing = Boolean(s.action && s.action.type === 'hide' && s.pathIndex < s.path.length);
       if (inDanger && !alreadyFleeing && s.dangerReflexCd <= 0) {
         let escaped = false;
-        // 1. Prefer fleeing indoors into Home Base (if not already inside and reasonably close) or nearest indoor building away from pack
         const curT = worldToTile(s.x, s.z);
         const curBId = buildingGrid[curT.tz][curT.tx];
+        const nightInsideRule = hour >= 18.5 || hour < 5.5;
         let fleeDest = null;
-        if (homeBase && curBId !== homeBase.id) {
-          const hbPos = tileToWorld(homeBase.centerTile.tx, homeBase.centerTile.tz);
-          if (Math.hypot(hbPos.x - s.x, hbPos.z - s.z) <= 55) {
-            const tile = pick(homeBase.interiorTiles) || homeBase.centerTile;
-            fleeDest = { tx: tile.tx, tz: tile.tz, buildingId: homeBase.id, label: homeBase.name };
-          }
-        }
-        if (!fleeDest) {
+
+        // === FIX_V0910_4_DAY_CLEAR_NIGHT_INSIDE === (At night, NEVER flee outdoors into the street — retreat to farthest tile inside Maple House / current building or stand & fight!)
+        if (nightInsideRule) {
           const avgZx = sumZx / Math.max(1, near8Count);
           const avgZz = sumZz / Math.max(1, near8Count);
-          const awayX = s.x - avgZx;
-          const awayZ = s.z - avgZz;
-          const awayLen = Math.max(0.1, Math.hypot(awayX, awayZ));
-          // Try nearest indoor building in the escape direction first, then open walkable tile 10-14m away!
-          let bestB = null;
-          let bestBScore = Infinity;
-          for (const b of buildings) {
-            if (b.id === curBId || !b.interiorTiles || !b.interiorTiles.length) continue;
-            const bp = tileToWorld(b.centerTile.tx, b.centerTile.tz);
-            const db = Math.hypot(bp.x - s.x, bp.z - s.z);
-            if (db > 36 || db < 4) continue;
-            const dot = ((bp.x - s.x) * awayX + (bp.z - s.z) * awayZ) / (db * awayLen);
-            if (dot < -0.25) continue;
-            const sc = db - dot * 10;
-            if (sc < bestBScore) { bestBScore = sc; bestB = b; }
-          }
-          if (bestB) {
-            const tile = pick(bestB.interiorTiles) || bestB.centerTile;
-            fleeDest = { tx: tile.tx, tz: tile.tz, buildingId: bestB.id, label: bestB.name };
-          } else {
-            for (const stepD of [12, 9, 6]) {
-              for (const angOff of [0, 0.55, -0.55, 1.1, -1.1]) {
-                const baseAng = Math.atan2(awayX, awayZ) + angOff;
-                const ft = worldToTile(s.x + Math.sin(baseAng) * stepD, s.z + Math.cos(baseAng) * stepD);
-                const tx = clamp(ft.tx, 2, MAP_SIZE - 3);
-                const tz = clamp(ft.tz, 2, MAP_SIZE - 3);
-                if (isWalkable(tx, tz, false)) {
-                  fleeDest = { tx, tz, buildingId: -1, label: 'away from zombies' };
-                  break;
-                }
+          const safeBuilding = (homeBase && curBId === homeBase.id)
+            ? homeBase
+            : (curBId >= 0 ? buildings[curBId] : homeBase);
+          if (safeBuilding && safeBuilding.interiorTiles && safeBuilding.interiorTiles.length) {
+            let bestTile = null;
+            let bestDist = -1;
+            for (const tile of safeBuilding.interiorTiles) {
+              if (!isWalkable(tile.tx, tile.tz, false)) continue;
+              const tp = tileToWorld(tile.tx, tile.tz);
+              const dz = Math.hypot(tp.x - avgZx, tp.z - avgZz);
+              if (dz > bestDist && Math.hypot(tp.x - s.x, tp.z - s.z) >= 1.4) {
+                bestDist = dz;
+                bestTile = tile;
               }
-              if (fleeDest) break;
+            }
+            if (bestTile) {
+              fleeDest = { tx: bestTile.tx, tz: bestTile.tz, buildingId: safeBuilding.id, label: safeBuilding.name };
+            }
+          }
+        } else {
+          // Daytime: prefer fleeing indoors into Home Base (if not already inside and reasonably close) or nearest indoor building away from pack
+          if (homeBase && curBId !== homeBase.id) {
+            const hbPos = tileToWorld(homeBase.centerTile.tx, homeBase.centerTile.tz);
+            if (Math.hypot(hbPos.x - s.x, hbPos.z - s.z) <= 55) {
+              const tile = pick(homeBase.interiorTiles) || homeBase.centerTile;
+              fleeDest = { tx: tile.tx, tz: tile.tz, buildingId: homeBase.id, label: homeBase.name };
+            }
+          }
+          if (!fleeDest) {
+            const avgZx = sumZx / Math.max(1, near8Count);
+            const avgZz = sumZz / Math.max(1, near8Count);
+            const awayX = s.x - avgZx;
+            const awayZ = s.z - avgZz;
+            const awayLen = Math.max(0.1, Math.hypot(awayX, awayZ));
+            let bestB = null;
+            let bestBScore = Infinity;
+            for (const b of buildings) {
+              if (b.id === curBId || !b.interiorTiles || !b.interiorTiles.length) continue;
+              const bp = tileToWorld(b.centerTile.tx, b.centerTile.tz);
+              const db = Math.hypot(bp.x - s.x, bp.z - s.z);
+              if (db > 36 || db < 4) continue;
+              const dot = ((bp.x - s.x) * awayX + (bp.z - s.z) * awayZ) / (db * awayLen);
+              if (dot < -0.25) continue;
+              const sc = db - dot * 10;
+              if (sc < bestBScore) { bestBScore = sc; bestB = b; }
+            }
+            if (bestB) {
+              const tile = pick(bestB.interiorTiles) || bestB.centerTile;
+              fleeDest = { tx: tile.tx, tz: tile.tz, buildingId: bestB.id, label: bestB.name };
+            } else {
+              for (const stepD of [12, 9, 6]) {
+                for (const angOff of [0, 0.55, -0.55, 1.1, -1.1]) {
+                  const baseAng = Math.atan2(awayX, awayZ) + angOff;
+                  const ft = worldToTile(s.x + Math.sin(baseAng) * stepD, s.z + Math.cos(baseAng) * stepD);
+                  const tx = clamp(ft.tx, 2, MAP_SIZE - 3);
+                  const tz = clamp(ft.tz, 2, MAP_SIZE - 3);
+                  if (isWalkable(tx, tz, false)) {
+                    fleeDest = { tx, tz, buildingId: -1, label: 'away from zombies' };
+                    break;
+                  }
+                }
+                if (fleeDest) break;
+              }
             }
           }
         }
+
+        // === FIX_V0910_10_ACTION_OWNER_LADDER === (Route DANGER_REFLEX through setSurvivorAction at REFLEX priority!)
         if (fleeDest) {
-          clearSurvivorAction(s);
-          escaped = assignActionPath(s, { type: 'hide', target: fleeDest });
+          escaped = setSurvivorAction(s, { type: 'hide', target: fleeDest }, ACTION_PRIORITY.REFLEX, 'danger_flee');
         }
         if (escaped) {
           s.dangerReflexCd = 2.0;
           s.running = true;
           logEvent(`${s.name} fled from ${near8Count} zombie(s) (${Math.round(closest6D)}m away)!`, 'warn');
-          // Queue ONE urgent AI call AFTER reflex is already moving (keepPath: true so fleeing never stops!)
           const nowMs = Date.now();
           if (nowMs - (s.lastZombieIntMs || 0) >= 30000) {
             s.lastZombieIntMs = nowMs;
-            interruptSurvivorAI(s, `fleeing ${near8Count} zombie(s) (${Math.round(s.health)} HP) — decide next move!`, { keepPath: true });
+            interruptSurvivorAI(s, `fleeing ${near8Count} zombie(s) (${Math.round(s.health)} HP) — decide next move!`, { keepPath: true, hardBreak: true });
           }
         } else if (!isUnarmed && s.shootCooldown <= 0 && s.jamTimer <= 0) {
-          // Cornered and armed -> fight back immediately!
+          // Cornered (or holding indoors at night) and armed -> fight back immediately!
           s.dangerReflexCd = 1.0;
-          clearSurvivorAction(s);
-          s.action = { type: 'shoot', target: closest6 };
+          setSurvivorAction(s, { type: 'shoot', target: closest6 }, ACTION_PRIORITY.REFLEX, 'danger_fight_cornered', { direct: true, path: [], workTimer: 0 });
         }
       }
     }
 
-    // Opportunistic self-defense interrupt while walking or working
+    // Opportunistic self-defense interrupt while walking or working (routed via setSurvivorAction!)
     if (s.action && s.action.type !== 'shoot' && s.action.type !== 'hide' && s.action.type !== 'break_in' && !sleeping) {
       const combatRange = getCombatRange(s, 0);
       const nearby = findNearestZombie(s.x, s.z, Math.max(combatRange, 5.5));
       if (nearby && nearby.dist <= combatRange && s.shootCooldown <= 0 && s.jamTimer <= 0) {
-        clearSurvivorAction(s);
-        s.action = { type: 'shoot', target: nearby.zombie };
+        setSurvivorAction(s, { type: 'shoot', target: nearby.zombie }, ACTION_PRIORITY.REFLEX, 'self_defense_shoot', { direct: true, path: [], workTimer: 0 });
       } else if (nearby && nearby.dist < 4.5 && !isGunWeapon(getBestAvailableWeapon(s, nearby.dist)) && s.action.type !== 'hide') {
-        // Melee fighter engages close zombie!
-        clearSurvivorAction(s);
-        s.action = { type: 'shoot', target: nearby.zombie };
+        setSurvivorAction(s, { type: 'shoot', target: nearby.zombie }, ACTION_PRIORITY.REFLEX, 'self_defense_melee', { direct: true, path: [], workTimer: 0 });
       }
     }
 
@@ -1479,7 +1496,7 @@ function updateSurvivors(dt, worldState) {
         const onlyItem = act.target.depositItem;
         const keys = onlyItem ? [onlyItem] : ['food', 'water', 'bandage', 'antibiotics', 'wood', 'concrete', 'steel'];
         for (const k of keys) {
-          const keep = onlyItem ? 0 : ((k === 'food' || k === 'water' || k === 'bandage') ? 1 : 0);
+          const keep = onlyItem ? 0 : ((k === 'food' || k === 'water' || k === 'bandage' || k === 'antibiotics') ? 1 : 0);
           while ((s.inventory[k] || 0) > keep) {
             s.inventory[k]--;
             baseStash[k] = (baseStash[k] || 0) + 1;
@@ -1782,8 +1799,7 @@ function updateSurvivors(dt, worldState) {
         const zNearBuddy = findNearestZombie(target.x, target.z, 7.5, true);
         const threatObj = zNearMe || zNearBuddy;
         if (threatObj && s.shootCooldown <= 0 && s.jamTimer <= 0 && hasLineOfSight(s.x, s.z, threatObj.zombie.x, threatObj.zombie.z, false)) {
-          clearSurvivorAction(s);
-          s.action = { type: 'shoot', target: threatObj.zombie };
+          setSurvivorAction(s, { type: 'shoot', target: threatObj.zombie }, ACTION_PRIORITY.REFLEX, 'bodyguard_defend', { direct: true, path: [], workTimer: 0 });
         } else {
           const d = Math.hypot(target.x - s.x, target.z - s.z);
           if (d > 3.2 && act.target.repathCd <= 0) {
@@ -1801,12 +1817,20 @@ function updateSurvivors(dt, worldState) {
           }
         }
       }
+    // === FIX_V0910_6_TREE_CHOP_VALIDATE === (Re-validate live unchopped obstacle tree & proximity every tick and before awarding wood!)
     } else if (act.type === 'chop_tree') {
-      const tree = act.target.tree;
-      if (!tree || tree.chopped || !s.weapons.includes('axe')) {
-        clearSurvivorAction(s);
+      const tree = act.target?.tree;
+      const treeLive = Boolean(
+        tree && !tree.chopped &&
+        mapGrid[tree.tz]?.[tree.tx] === TILE_OBSTACLE &&
+        (tree.reservedBy === -1 || tree.reservedBy === s.id) &&
+        Math.hypot(tree.wx - s.x, tree.wz - s.z) <= 2.8
+      );
+      if (!treeLive || !s.weapons.includes('axe')) {
+        clearSurvivorAction(s, 'tree_gone_or_invalid');
         s.idleTimer = 0.3;
       } else {
+        tree.reservedBy = s.id;
         if (s.workTimer === 0) {
           s.equippedWeapon = 'axe';
           syncSurvivorWeaponVisual(s);
@@ -1823,7 +1847,8 @@ function updateSurvivors(dt, worldState) {
           emitNoise(s.x, s.z, 'melee', 14, `${s.name} chopping wood`, false, s.id);
         }
         if (s.workTimer >= 3.8) {
-          if (chopTreeAt(tree)) {
+          const stillLive = Boolean(!tree.chopped && mapGrid[tree.tz]?.[tree.tx] === TILE_OBSTACLE);
+          if (stillLive && chopTreeAt(tree)) {
             s.inventory.wood = (s.inventory.wood || 0) + 3;
             incStat('chops', s.name, 1);
             incStat('woodGathered', s.name, 3);
@@ -1832,7 +1857,7 @@ function updateSurvivors(dt, worldState) {
             recordMemoryEvent(s, 'Chopped down a tree with Fire Axe (+3 wood).');
             playSound('loot');
           }
-          clearSurvivorAction(s);
+          clearSurvivorAction(s, 'chop_complete');
           s.idleTimer = 0.45;
         }
       }

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { GAME_SECONDS_PER_REAL_SEC, HIGH_QUALITY, START_DAY, START_HOUR, clamp, rng, tileToWorld, worldToTile } from './config.js';
+import { DAWN_HOUR, GAME_SECONDS_PER_REAL_SEC, HIGH_QUALITY, START_DAY, START_HOUR, clamp, rng, tileToWorld, worldToTile } from './config.js';
 import { camera, ensureAudio, playSound, renderer, scene } from './engine.js';
 import { DISTRICTS, bedsideLampMat, buildingGrid, buildingRoomLights, bulbMat, getDistrictAtTile, intersectionLights, lightPoolMat, roomGlowMats, updateIndoorCutaway, windowMat } from './world.js';
 import { getAmmoForWeapon, getEquippedWeapon } from './weapons.js';
@@ -57,12 +57,19 @@ let onDawnCallback = null;
 function setOnDawnCallback(fn) { onDawnCallback = fn; }
 let timeOfDaySec = START_HOUR * 3600;
 let currentLampPower = 0;
+// === FIX_V0910_1_SPAWN_AND_DAWN_CLEANUP === (Fire "Day N has dawned" & dawn cleanup at real dawn 06:00, not midnight!)
+let lastDawnTriggeredDay = START_HOUR >= DAWN_HOUR ? START_DAY : START_DAY - 1;
 
 function updateDayNight(dt) {
   timeOfDaySec += dt * GAME_SECONDS_PER_REAL_SEC;
   if (timeOfDaySec >= 86400) {
     timeOfDaySec -= 86400;
     dayCount++;
+  }
+
+  const hour = timeOfDaySec / 3600;
+  if (hour >= DAWN_HOUR && lastDawnTriggeredDay < dayCount) {
+    lastDawnTriggeredDay = dayCount;
     if ((baseStash.ammo_pistol || 0) < 12) baseStash.ammo_pistol = (baseStash.ammo_pistol || 0) + 8;
     logEvent(`Day ${dayCount} has dawned.`);
     if (onDawnCallback) {
@@ -72,8 +79,6 @@ function updateDayNight(dt) {
     }
     reportDirectorEvent('dawn_dusk', 48, { captionTitle: `DAY ${dayCount}`, captionSub: 'Dawn breaks over the town' });
   }
-
-  const hour = timeOfDaySec / 3600;
   if (hour >= 5 && hour < 7) curSky.lerpColors(SKY_NIGHT, SKY_SUNRISE, (hour - 5) / 2);
   else if (hour >= 7 && hour < 9) curSky.lerpColors(SKY_SUNRISE, SKY_DAY, (hour - 7) / 2);
   else if (hour >= 9 && hour < 17) curSky.copy(SKY_DAY);

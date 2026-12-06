@@ -1,6 +1,6 @@
 import { clamp, tileToWorld, worldToTile } from './config.js';
 import { DISTRICTS, buildingGrid, buildings, getDistrictAtTile, treeSpots } from './world.js';
-import { ARMOR_TIERS, baseBlueprints, baseStash, getBaseRepairTargets, hasLineOfSight, hasResources, homeBase, structures } from './base.js';
+import { ARMOR_TIERS, baseBlueprints, baseStash, getBaseRepairTargets, hasLineOfSight, hasResources, homeBase, isStarterBaseShellReady, structures } from './base.js';
 import { getInventoryCount, survivors } from './survivors.js';
 import { getEquippedWeapon } from './weapons.js';
 import { compassDirection, getHeardNoisesFor } from './noise.js';
@@ -204,6 +204,17 @@ function buildPriorityWeightsLine(s, worldState, visZ, closestZ, closestZD, chop
     if (openDoorOrWin) {
       pressures.push({ w: 84, text: `HIGH (84): Before dusk: barricade Maple House doors/windows (use barricade / build wall)!` });
     }
+  }
+
+  // === FIX_V0910_2_UPGRADE_GOAL & FIX_V0910_3_ANTIBIOTICS_STOCKPILE === (Short upgrade & antibiotics-stockpile hints for Live AI!)
+  if (!isNight && (isStarterBaseShellReady() || dayCount >= 3)) {
+    const hasWoodWall = structures.some((st) => st.hp > 0 && (st.type === 'wall' || st.type === 'gate') && st.tier === 1);
+    if (hasWoodWall) {
+      pressures.push({ w: 68, text: `MED (68): Upgrade wood walls/gates with concrete (Construction Yard/Hardware) & steel (Police Armoury/Fort Echo) before next RAID night!` });
+    }
+  }
+  if (!isNight && (baseStash.antibiotics || 0) < 2 && (s.inventory.antibiotics || 0) === 0) {
+    pressures.push({ w: 64, text: `MED (64): Stockpile antibiotics from St. Jude Hospital / Pharmacy in daytime so bites never kill the team at night.` });
   }
 
   // 8. Base Defense / Gear / Exploration baseline (rises to 75 during Final 5 Days!)

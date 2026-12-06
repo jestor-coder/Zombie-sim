@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { HIGH_QUALITY, MAP_SIZE, MAX_ZOMBIES, clamp, pick, randInt, rng, tileToWorld, worldToTile } from './config.js';
+import { DAWN_CLEANUP_MAX_ROAMERS, HIGH_QUALITY, MAP_SIZE, MAX_ZOMBIES, MIDNIGHT_TRICKLE_SIZE, NIGHT_WAVE_BASE, NIGHT_WAVE_CAP, NIGHT_WAVE_PER_DAY, RAID_EVERY_N_NIGHTS, RAID_HEAVY_CHANCE, RAID_WARNING_HOUR, RAID_WAVE_BONUS, clamp, pick, randInt, rng, tileToWorld, worldToTile } from './config.js';
 import { playSound, scene } from './engine.js';
 import { buildingGrid, buildings, makeContactShadow } from './world.js';
 import { activeFlares, damageBarricade, damageStructure, findPath, getAdjacentWalkableTile, hasLineOfSight, homeBase, isWalkable, safeRoadGrid, structures } from './base.js';
@@ -260,6 +260,7 @@ function createZombieEntityAt(wx, wz, typeOverride = null, customLabel = '') {
     zType,
     customLabel,
     isSoldier,
+    isGarrison: isSoldier,
     homeGuardPos: isSoldier ? { x: wx, z: wz } : null,
     modelKey: zModelKey,
     speedMul,
@@ -310,20 +311,22 @@ function spawnDistrictGarrisons() {
       createZombieEntityAt(p.x, p.z, 'soldier');
     }
   }
-  // === FIX_V098_9_DAY1_WARMUP === (Warm-up Day 1: halve Hospital & Police starter spawns so Day 1 is survivable!)
-  // 2. St. Jude Hospital (3 zombies on Day 1 instead of 6)
+  // === FIX_V098_9_DAY1_WARMUP & FIX_V0910_1_SPAWN_AND_DAWN_CLEANUP === (Garrisons stay leashed to Hospital/Police/Army & survive dawn cleanup!)
+  // 2. St. Jude Hospital (3 zombies guarding Hospital)
   const hospTiles = [[20, 54], [26, 54], [28, 59]];
   for (const [tx, tz] of hospTiles) {
     if (isWalkable(tx, tz, false)) {
       const p = tileToWorld(tx, tz);
-      createZombieEntityAt(p.x, p.z, rng() < 0.4 ? 'fast' : 'shambler');
+      const hz = createZombieEntityAt(p.x, p.z, rng() < 0.4 ? 'fast' : 'shambler');
+      if (hz) { hz.isGarrison = true; hz.homeGuardPos = { x: p.x, z: p.z }; }
     }
   }
-  // 3. Police Station (1 zombie on Day 1 instead of 3)
+  // 3. Police Station (1 zombie guarding Precinct)
   for (const [tx, tz] of [[52, 106]]) {
     if (isWalkable(tx, tz, false)) {
       const p = tileToWorld(tx, tz);
-      createZombieEntityAt(p.x, p.z, 'shambler');
+      const pz = createZombieEntityAt(p.x, p.z, 'shambler');
+      if (pz) { pz.isGarrison = true; pz.homeGuardPos = { x: p.x, z: p.z }; }
     }
   }
 }
@@ -422,45 +425,90 @@ function spawnSiegeZombieAtEdge(forceHeavy = false) {
   }
   const z = createZombieEntityAt(pos.x, pos.z, zType);
   // Siege soldiers actively rush the base instead of guarding Army Base!
-  if (z && forceHeavy) z.homeGuardPos = null;
+  if (z && forceHeavy) { z.homeGuardPos = null; z.isGarrison = false; }
   return z;
 }
 
-// === WEEKLY_HORDE_ESCALATION_AND_FINAL_5_DAY_SIEGE + FIX_V097_6_NIGHT_WAVE_LABEL ===
+// === FIX_V0910_1_SPAWN_AND_DAWN_CLEANUP === (Calm days via dawn cleanup, 1 nightly dusk attack, RAID every N nights + afternoon warning, no duplicate NIGHT n labels!)
+let lastRaidWarningDay = -1;
+
+function isRaidNightNum(n) {
+  return n > 0 && (n % RAID_EVERY_N_NIGHTS === 0);
+}
+
+function performDawnCleanup(dayNum) {
+  // Keep Hospital/Police/Army garrisons; retreat/despawn excess leftover night roamers so town stays calm in daytime!
+  const roamers = [];
+  for (let i = 0; i < zombies.length; i++) {
+    const z = zombies[i];
+    if (z.dead || z.isGarrison) continue;
+    // Keep at most DAWN_CLEANUP_MAX_ROAMERS wanderers; clear the rest at sunrise
+    const dBase = homeBase ? Math.hypot(z.x - tileToWorld(homeBase.centerTile.tx, homeBase.centerTile.tz).x, z.z - tileToWorld(homeBase.centerTile.tx, homeBase.centerTile.tz).z) : 99;
+    roamers.push({ z, dBase });
+  }
+  if (roamers.length <= DAWN_CLEANUP_MAX_ROAMERS) return 0;
+  // Prefer despawning zombies furthest or lingering from night siege (keep a few scattered roamers)
+  roamers.sort((a, b) => a.dBase - b.dBase);
+  const toRemove = new Set(roamers.slice(DAWN_CLEANUP_MAX_ROAMERS).map((r) => r.z));
+  let removed = 0;
+  for (let i = zombies.length - 1; i >= 0; i--) {
+    const z = zombies[i];
+    if (toRemove.has(z)) {
+      scene.remove(z.rig.root);
+      zombies.splice(i, 1);
+      removed++;
+    }
+  }
+  if (removed > 0) {
+    logEvent(`Day ${dayNum} dawn: ${removed} night zombies retreated into the outskirts.`);
+  }
+  return removed;
+}
+
+// === WEEKLY_HORDE_ESCALATION_AND_FINAL_5_DAY_SIEGE + FIX_V097_6_NIGHT_WAVE_LABEL + FIX_V0910_1_SPAWN_AND_DAWN_CLEANUP ===
 function updateZombieSpawns(hour) {
   // Waves after midnight (00:00-05:59) belong to the night that started at 20:00 the previous day!
   const nightNum = hour < 12 ? Math.max(1, dayCount - 1) : dayCount;
   const daysUntilRescue = Math.max(0, RUN_LENGTH_DAYS - dayCount);
   const isFinalSiege = daysUntilRescue <= 4; // Final 5 days (Days 26-30 on a 30-day run!)
-  const isWeeklySurge = nightNum > 0 && (nightNum % 7 === 0);
+  const isRaidNight = isRaidNightNum(nightNum);
+
+  // Afternoon RAID warning so survivors & viewers get advance notice to upgrade/return home!
+  if (hour >= RAID_WARNING_HOUR && hour < RAID_WARNING_HOUR + 0.5 && lastRaidWarningDay !== dayCount) {
+    if (isRaidNightNum(dayCount) || isFinalSiege) {
+      lastRaidWarningDay = dayCount;
+      const warnTitle = isFinalSiege ? 'FINAL SIEGE TONIGHT' : 'HORDE COMING TONIGHT';
+      const warnSub = isFinalSiege
+        ? `Heavy siege wave at dusk (${daysUntilRescue}d left) — reinforce walls & get home!`
+        : `RAID NIGHT ${dayCount} approaching — upgrade walls to concrete/steel & get indoors!`;
+      logEvent(`WARNING: ${warnTitle}! ${warnSub}`, 'warn');
+      for (const s of survivors) {
+        if (!s.dead && !s.extracted) recordMemoryEvent(s, `WARNING: ${warnTitle} — upgrade defenses & return home before dusk!`);
+      }
+      reportDirectorEvent('horde_wall', 82, { captionTitle: warnTitle, captionSub: warnSub });
+      playSound('groan');
+    }
+  }
 
   let slot = '';
   if (hour >= 20 && hour < 20.5) slot = `n${nightNum}_dusk`;
-  else if (hour >= 0.5 && hour < 1.0 && (nightNum >= 3 || isFinalSiege)) slot = `n${nightNum}_mid`;
-  else if (hour >= 3.5 && hour < 4.0 && (isFinalSiege || isWeeklySurge)) slot = `n${nightNum}_predawn`;
+  else if (hour >= 0.5 && hour < 1.0 && (isRaidNight || isFinalSiege)) slot = `n${nightNum}_cont`;
 
   if (slot && slot !== lastWaveKey) {
     lastWaveKey = slot;
-    const isMid = slot.endsWith('_mid');
-    const isPreDawn = slot.endsWith('_predawn');
+    const isCont = slot.endsWith('_cont');
 
-    let waveSize = 4;
-    let heavyChance = 0;
+    let waveSize = Math.min(NIGHT_WAVE_CAP, Math.round(NIGHT_WAVE_BASE + (nightNum - 1) * NIGHT_WAVE_PER_DAY));
+    let heavyChance = nightNum >= 8 ? 0.15 : 0.0;
     if (isFinalSiege) {
-      waveSize = isPreDawn ? 12 : isMid ? 14 : 20;
-      heavyChance = 0.65;
-    } else if (dayCount >= 19) {
-      waveSize = isMid ? 10 : 16;
-      heavyChance = 0.40;
-    } else if (dayCount >= 8) {
-      waveSize = isMid ? 6 : 11;
-      heavyChance = 0.20;
-    } else {
-      // === FIX_V098_9_DAY1_WARMUP === (Night 1 = 2, Night 2 = 3, ramping to full 5+ by Day 3!)
-      waveSize = isMid ? 4 : (nightNum <= 1 ? 2 : nightNum === 2 ? 3 : Math.min(8, 2 + nightNum));
-      heavyChance = isWeeklySurge ? 0.25 : 0.0;
+      waveSize = isCont ? 6 : 16;
+      heavyChance = 0.60;
+    } else if (isRaidNight) {
+      waveSize = isCont ? MIDNIGHT_TRICKLE_SIZE : Math.min(NIGHT_WAVE_CAP + RAID_WAVE_BONUS, waveSize + RAID_WAVE_BONUS);
+      heavyChance = RAID_HEAVY_CHANCE;
+    } else if (isCont) {
+      waveSize = MIDNIGHT_TRICKLE_SIZE;
     }
-    if (isWeeklySurge && !isFinalSiege) waveSize += 4;
 
     let spawned = 0;
     for (let i = 0; i < waveSize; i++) {
@@ -468,13 +516,21 @@ function updateZombieSpawns(hour) {
       if (z) spawned++;
     }
     if (spawned > 0) {
-      const tag = isFinalSiege ? 'FINAL SIEGE' : isWeeklySurge ? `WEEK ${Math.ceil(nightNum / 7)} SURGE` : `NIGHT ${nightNum}`;
-      logEvent(`${tag}: ${spawned} zombies swarming in from the town edges!`, 'warn');
-      reportDirectorEvent('horde_wall', isFinalSiege ? 84 : 56, {
+      const tag = isCont
+        ? `Night ${nightNum} continues`
+        : isFinalSiege
+          ? 'FINAL SIEGE'
+          : isRaidNight
+            ? `RAID NIGHT ${nightNum}`
+            : `NIGHT ${nightNum}`;
+      logEvent(`${tag}: ${spawned} zombies swarming in toward Home Base!`, 'warn');
+      reportDirectorEvent('horde_wall', (isFinalSiege || isRaidNight) ? 84 : 58, {
         captionTitle: tag,
         captionSub: isFinalSiege
           ? `${spawned} heavy zombies — ${daysUntilRescue} days until Rescue Chopper!`
-          : `${spawned} zombies closing in`
+          : isRaidNight
+            ? `Raid horde (${spawned} zombies) assaulting Home Base!`
+            : `${spawned} zombies closing in`
       });
       playSound('groan');
     }
@@ -485,7 +541,8 @@ function findBlockingBarricadeForBuilding(buildingId, fromX, fromZ) {
   let best = null;
   let bestD = Infinity;
   for (const st of structures) {
-    if (st.hp > 0 && st.blocksZombies && (st.buildingId === buildingId || st.buildingId === (homeBase ? homeBase.id : -1))) {
+    // === FIX_V0910_5_ROAD_FENCE_COLLISION === (Also let zombies attack blocking road_fence structures!)
+    if (st.hp > 0 && st.blocksZombies && (st.type === 'road_fence' || st.buildingId === buildingId || st.buildingId === (homeBase ? homeBase.id : -1))) {
       const p = tileToWorld(st.tx, st.tz);
       const d = Math.hypot(p.x - fromX, p.z - fromZ);
       if (d < bestD) { bestD = d; best = st; }
@@ -653,7 +710,10 @@ function updateZombies(dt, worldState) {
         } else {
           // Blocked by a barricade! Find the barricade protecting that building & go smash it
           const bId = buildingGrid[st.tz][st.tx];
-          const bc = bId >= 0 ? findBlockingBarricadeForBuilding(bId, z.x, z.z) : null;
+          // === FIX_V0910_5_ROAD_FENCE_COLLISION === (If outdoors path is blocked by a road fence or perimeter wall, smash it!)
+          const bc = bId >= 0
+            ? findBlockingBarricadeForBuilding(bId, z.x, z.z)
+            : findBlockingBarricadeForBuilding(homeBase ? homeBase.id : -1, z.x, z.z);
           if (bc) {
             const adj = getAdjacentWalkableTile(bc.tx, bc.tz, cur.tx, cur.tz, true);
             if (adj) {
@@ -689,7 +749,7 @@ function updateZombies(dt, worldState) {
       } else {
         // === FIX_8_ZOMBIE_DRIFT_AND_BASE_RUSH ===
         // Day: slowly drift inward toward town center; Night: actively rush Home Base & test walls/gates!
-        if (isNight && homeBase && (!z.isSoldier || !z.homeGuardPos)) {
+        if (isNight && homeBase && !z.homeGuardPos) {
           const goalTile = homeBase.centerTile;
           const rushPath = findPath(cur.tx, cur.tz, goalTile.tx, goalTile.tz, true, 1200);
           if (rushPath) {
@@ -715,7 +775,7 @@ function updateZombies(dt, worldState) {
         } else {
           // Soldier zombies patrol their Army Base post; town zombies drift slowly inward toward town center (78, 78)
           let driftX, driftZ;
-          if (z.isSoldier && z.homeGuardPos) {
+          if (z.homeGuardPos) {
             const ht = worldToTile(z.homeGuardPos.x, z.homeGuardPos.z);
             driftX = clamp(ht.tx - cur.tx + randInt(-6, 6), -8, 8);
             driftZ = clamp(ht.tz - cur.tz + randInt(-6, 6), -8, 8);
@@ -743,9 +803,8 @@ function updateZombies(dt, worldState) {
       const dist = Math.hypot(dx, dz);
 
       const chasing = z.state === 'chase' || z.state === 'attack_barricade' || z.state === 'investigate';
-      const ztNow = worldToTile(z.x, z.z);
-      const safeRoadSlow = safeRoadGrid[ztNow.tz][ztNow.tx] ? 0.52 : 1.0;
-      const baseSpeed = (chasing ? (isNight ? 2.65 : 1.75) : (isNight ? 1.35 : 0.95)) * (z.speedMul || 1.0) * safeRoadSlow;
+      // === FIX_V0910_5_ROAD_FENCE_COLLISION === (Road fences now physically block & get attacked instead of passive 0.52x slow!)
+      const baseSpeed = (chasing ? (isNight ? 2.65 : 1.75) : (isNight ? 1.35 : 0.95)) * (z.speedMul || 1.0);
       const step = baseSpeed * dt;
 
       if (dist <= step) {
@@ -772,4 +831,4 @@ function updateZombies(dt, worldState) {
 
 function getTotalZombieKills() { return totalZombieKills; }
 
-export { alertZombiesToNoise, damageZombie, getTotalZombieKills, spawnDistrictGarrisons, spawnZombieAtEdge, spawnZombieAtWorld, updateZombies, zombies };
+export { alertZombiesToNoise, damageZombie, getTotalZombieKills, isRaidNightNum, performDawnCleanup, spawnDistrictGarrisons, spawnZombieAtEdge, spawnZombieAtWorld, updateZombies, zombies };

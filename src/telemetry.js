@@ -4,7 +4,7 @@ const _nightOtherSets = new Map();
 const _idleStreakBySurv = new Map();
 
 const simStats = {
-  version: 'v0.9.9',
+  version: 'v0.9.10',
   day: 1,
   gameHour: 8,
   realSeconds: 0,

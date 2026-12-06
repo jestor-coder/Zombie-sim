@@ -1191,3 +1191,72 @@
   body.story-mode.clean-record #stats-panel {
     display: none !important;
   }
+
+  /* === FIX_V0910_8_RECORDING === (Clean View hides all HUD/menus/lower-third/letterbox on screen; clickable mobile Save toast & End Screen recording status) */
+  body.clean-record #lower-third,
+  body.clean-record #letterbox-top,
+  body.clean-record #letterbox-bot,
+  body.clean-record #event-log,
+  body.clean-record #day-title-card {
+    opacity: 0 !important;
+    pointer-events: none !important;
+  }
+  body.clean-record #rec-toast.clickable {
+    opacity: 1 !important;
+    pointer-events: auto !important;
+  }
+  #rec-toast.clickable {
+    pointer-events: auto;
+  }
+  .rec-toast-save {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: #6ee09a;
+    color: #0e1422;
+    font-weight: 800;
+    text-decoration: none;
+  }
+  #clean-mini-bar {
+    position: fixed;
+    top: 8px;
+    right: 8px;
+    z-index: 35;
+    display: none;
+    align-items: center;
+    gap: 5px;
+    opacity: 0.52;
+    transition: opacity 0.2s ease;
+  }
+  #clean-mini-bar:hover,
+  #clean-mini-bar:active {
+    opacity: 0.95;
+  }
+  body.clean-record #clean-mini-bar {
+    display: flex;
+  }
+  .cm-btn {
+    background: rgba(12, 18, 30, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    color: #eef4fc;
+    padding: 4px 8px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .cm-btn.recording {
+    background: rgba(215, 42, 62, 0.9);
+    border-color: #ff8fa3;
+    color: #ffffff;
+  }
+  .end-rec-status {
+    font-size: 11.5px;
+    color: #8bf0b2;
+    background: rgba(110, 224, 154, 0.12);
+    border: 1px solid rgba(110, 224, 154, 0.35);
+    border-radius: 8px;
+    padding: 6px 10px;
+    margin-bottom: 8px;
+  }

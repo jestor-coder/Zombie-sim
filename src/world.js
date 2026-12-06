@@ -1288,6 +1288,8 @@ for (const t of treeSpots) {
   t.wz = z;
   t.group = treeGroup;
   t.chopped = false;
+  // === FIX_V0910_6_TREE_CHOP_VALIDATE ===
+  t.reservedBy = -1;
 }
 
 // 3. Farm Water Pump, Crop Rows & Wooden Fences
@@ -1589,13 +1591,24 @@ function updateIndoorCutaway(camX, camZ, focusX, focusZ, buildingId, force = fal
   }
 }
 
+// === FIX_V0910_6_TREE_CHOP_VALIDATE === (Deplete tree cleanly, clear reservation, hide/remove full group incl. swapped 3D models, leave stump only!)
 function chopTreeAt(tree) {
   if (!tree || tree.chopped) return false;
-  tree.chopped = true;
-  if (tree.group) tree.group.visible = false;
-  if (tree.tz >= 0 && tree.tz < MAP_SIZE && tree.tx >= 0 && tree.tx < MAP_SIZE) {
-    mapGrid[tree.tz][tree.tx] = TILE_GRASS;
+  if (tree.tz < 0 || tree.tz >= MAP_SIZE || tree.tx < 0 || tree.tx >= MAP_SIZE) return false;
+  if (mapGrid[tree.tz][tree.tx] !== TILE_OBSTACLE) {
+    tree.chopped = true;
+    tree.reservedBy = -1;
+    return false;
   }
+  tree.chopped = true;
+  tree.reservedBy = -1;
+  if (tree.group) {
+    tree.group.visible = false;
+    tree.group.traverse((ch) => { ch.visible = false; });
+    if (tree.group.parent) tree.group.parent.remove(tree.group);
+    tree.group = null;
+  }
+  mapGrid[tree.tz][tree.tx] = TILE_GRASS;
   // Leave a cute low tree stump behind!
   const stump = new THREE.Mesh(
     new THREE.CylinderGeometry(0.18, 0.24, 0.24, 7),
@@ -1608,7 +1621,7 @@ function chopTreeAt(tree) {
 
 export {
   DISTRICTS, POLICE_ARMOURY_DOOR, STARTER_BASE_NAME,
-  TILE_DOOR, TILE_FLOOR, TILE_GRASS, TILE_PARK_PATH, TILE_ROAD, TILE_SIDEWALK, TILE_WALL,
+  TILE_DOOR, TILE_FLOOR, TILE_GRASS, TILE_OBSTACLE, TILE_PARK_PATH, TILE_ROAD, TILE_SIDEWALK, TILE_WALL,
   WALL_H, addEdgeOutline, armInst, bedSpots, bedsideLampMat, buildingGrid,
   buildingRoomLights, buildings, bulbInst, bulbMat, carSpots, chopTreeAt, districtChunks,
   doors, dummy, extWallSegments, farmWaterPumpTile, forestWoodSpots, getDistrictAtTile, getDistrictAtWorld,

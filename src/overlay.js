@@ -1,5 +1,6 @@
 import { getAllDiaries, getLatestDiaryQuote } from './memory.js';
 import { getTotalZombieKills } from './zombies.js';
+import { finalizeRecordingsOnEpisodeEnd, hasUnsavedClips, triggerClipDownload } from './cinematics.js';
 
 // === EPISODE_OVERLAY ===
 const params = new URLSearchParams(window.location.search);
@@ -80,8 +81,42 @@ function checkEpisodeEnd(dayNum, allSurvivors, totalKills, chopperDeparted = fal
       }
     };
   }
+  // === FIX_V0910_8_RECORDING (c) === (Finalize any live recording on death/end, show 1-tap Save button, guard Restart against losing unsaved clips!)
+  const saveRecBtn = document.getElementById('end-save-rec-btn');
+  const recStatusEl = document.getElementById('end-rec-status');
+  let restartConfirmed = false;
+  const endReason = extracted.length > 0 ? 'extraction' : alive.length === 0 ? `day${dayNum}-loss` : `day${dayNum}-end`;
+
+  finalizeRecordingsOnEpisodeEnd(endReason, (clip) => {
+    if (clip && saveRecBtn) {
+      saveRecBtn.style.display = 'inline-flex';
+      saveRecBtn.textContent = `💾 Save Recording (${(clip.size / 1048576).toFixed(1)} MB)`;
+      if (recStatusEl) {
+        recStatusEl.style.display = 'block';
+        recStatusEl.textContent = `Recording finalized (${clip.name}). Tap Save Recording before starting a new run.`;
+      }
+      saveRecBtn.onclick = () => {
+        triggerClipDownload(clip);
+        clip.saved = true;
+        saveRecBtn.textContent = '✓ Saved!';
+        if (recStatusEl) recStatusEl.textContent = `Saved ${clip.filename} (also in Clips drawer).`;
+      };
+    }
+  });
+
   if (restartBtn) {
-    restartBtn.onclick = () => window.location.reload();
+    restartBtn.onclick = () => {
+      if (hasUnsavedClips() && !restartConfirmed) {
+        restartConfirmed = true;
+        restartBtn.textContent = 'Discard & Restart?';
+        if (recStatusEl) {
+          recStatusEl.style.display = 'block';
+          recStatusEl.textContent = 'Unsaved clip in memory! Tap Save Recording first, or tap Restart again to discard.';
+        }
+        return;
+      }
+      window.location.reload();
+    };
   }
   if (screenEl) screenEl.classList.add('open');
   return true;
