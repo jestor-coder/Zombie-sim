@@ -203,6 +203,17 @@ function addBuilding(spec) {
     }
   }
 
+  // === FIX_V099_2_SEALED_HOUSE_FIX === (Guarantee the tile directly inside every exterior door is walkable TILE_FLOOR!)
+  for (const dr of b.doors) {
+    const inTx = dr.tx === x ? x + 1 : dr.tx === x + w - 1 ? x + w - 2 : dr.tx;
+    const inTz = dr.tz === z ? z + 1 : dr.tz === z + d - 1 ? z + d - 2 : dr.tz;
+    if (mapGrid[inTz][inTx] === TILE_WALL) {
+      mapGrid[inTz][inTx] = TILE_FLOOR;
+      const iwIdx = innerWallInstances.findIndex((iw) => iw.tx === inTx && iw.tz === inTz && iw.buildingId === id);
+      if (iwIdx >= 0) innerWallInstances.splice(iwIdx, 1);
+    }
+  }
+
   for (let dz = 0; dz < d; dz++) {
     for (let dx = 0; dx < w; dx++) {
       const tx = x + dx;
@@ -300,14 +311,15 @@ addBuilding({
   ]
 });
 
+// === FIX_V099_2_SEALED_HOUSE_FIX === (Birch, Cedar, Willow, Ash doors aligned to dx:5 so they open into TILE_FLOOR, not the dx:4 inner partition wall!)
 const suburbHouses = [
   { name: 'Oak House',    x: 16, z: 120, w: 9, d: 8, door: { dx: 5, dz: 0, axis: 'x' }, color: 0xc9beae, trim: 0x5c6f7e },
-  { name: 'Birch House',  x: 48, z: 120, w: 9, d: 8, door: { dx: 4, dz: 0, axis: 'x' }, color: 0xc8b2a6, trim: 0x6e5548 },
-  { name: 'Cedar House',  x: 61, z: 120, w: 9, d: 8, door: { dx: 4, dz: 0, axis: 'x' }, color: 0xb8c4b8, trim: 0x4b6352 },
+  { name: 'Birch House',  x: 48, z: 120, w: 9, d: 8, door: { dx: 5, dz: 0, axis: 'x' }, color: 0xc8b2a6, trim: 0x6e5548 },
+  { name: 'Cedar House',  x: 61, z: 120, w: 9, d: 8, door: { dx: 5, dz: 0, axis: 'x' }, color: 0xb8c4b8, trim: 0x4b6352 },
   { name: 'Elm House',    x: 16, z: 130, w: 9, d: 8, door: { dx: 5, dz: 7, axis: 'x' }, color: 0xd0c6b2, trim: 0x73634a },
   { name: 'Pine House',   x: 29, z: 130, w: 9, d: 8, door: { dx: 5, dz: 7, axis: 'x' }, color: 0xbec5d1, trim: 0x4e5c73 },
-  { name: 'Willow House', x: 48, z: 130, w: 9, d: 8, door: { dx: 4, dz: 7, axis: 'x' }, color: 0xccb8a8, trim: 0x7a5043 },
-  { name: 'Ash House',    x: 61, z: 130, w: 9, d: 8, door: { dx: 4, dz: 7, axis: 'x' }, color: 0xc2ccb8, trim: 0x556b4d },
+  { name: 'Willow House', x: 48, z: 130, w: 9, d: 8, door: { dx: 5, dz: 7, axis: 'x' }, color: 0xccb8a8, trim: 0x7a5043 },
+  { name: 'Ash House',    x: 61, z: 130, w: 9, d: 8, door: { dx: 5, dz: 7, axis: 'x' }, color: 0xc2ccb8, trim: 0x556b4d },
   { name: 'Rose House',   x: 16, z: 103, w: 9, d: 8, door: { dx: 5, dz: 7, axis: 'x' }, color: 0xd9c2bd, trim: 0x8c5151 },
   { name: 'Daisy House',  x: 29, z: 103, w: 9, d: 8, door: { dx: 5, dz: 7, axis: 'x' }, color: 0xd9d3b8, trim: 0x827147 },
   { name: 'Ivy House',    x: 16, z: 146, w: 9, d: 8, door: { dx: 5, dz: 0, axis: 'x' }, color: 0xb9c9be, trim: 0x3e6b52 },

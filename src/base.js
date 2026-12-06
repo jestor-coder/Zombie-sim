@@ -6,6 +6,7 @@ import { damp, survivors } from './survivors.js';
 import { alertZombiesToNoise, damageZombie, zombies } from './zombies.js';
 import { logEvent } from './ui.js';
 import { reportDirectorEvent, triggerSlowMo } from './cinematics.js';
+import { incStat } from './telemetry.js';
 
 // === BARRICADES & BASE ===
 const barricades = [];
@@ -175,6 +176,7 @@ function damageBarricade(bObj, amount) {
       barricadeGrid[bObj.tz][bObj.tx] = null;
     }
     if (homeBase && bObj.buildingId === homeBase.id) recordBaseBreach(`${buildings[bObj.buildingId].name} ${bObj.kind} barricade`, 'barricade');
+    incStat('structuresDestroyed');
     logEvent(`Zombies smashed a ${bObj.kind} barricade at ${buildings[bObj.buildingId].name}!`, 'warn');
     const bpW = tileToWorld(bObj.tx, bObj.tz);
     reportDirectorEvent('wall_break', 85, { targetPos: bpW, captionTitle: 'BARRICADE BROKEN', captionSub: `Zombies breached ${buildings[bObj.buildingId].name}!` });
@@ -945,6 +947,7 @@ function upgradeStructure(st, builderName) {
     st.name = st.tier === 2 ? 'Concrete Gate' : 'Steel Gate';
   }
   updateStructureDamageVisuals(st);
+  incStat('structuresUpgraded', builderName);
   logEvent(`${builderName} upgraded a structure to ${st.name}!`, 'build');
   const upPos = tileToWorld(st.tx, st.tz);
   reportDirectorEvent('build_done', 65, { targetPos: upPos, captionTitle: builderName, captionSub: `upgraded to ${st.name}` });
@@ -957,6 +960,7 @@ function repairStructure(st, builderName) {
   st.hp = st.maxHp;
   updateStructureDamageVisuals(st);
   clearBaseBreach(st.name);
+  incStat('structuresRepaired', builderName);
   logEvent(`${builderName} repaired ${st.name}.`, 'build');
   playSound('hammer');
   return true;
@@ -975,6 +979,7 @@ function damageStructure(st, amount) {
     const { x, z } = tileToWorld(st.tx, st.tz);
     spawnArmorDebris(x, z, 0x8a6a4a, 6);
     if (homeBase && st.buildingId === homeBase.id) recordBaseBreach(st.name, st.type);
+    incStat('structuresDestroyed');
     logEvent(`${st.name} destroyed by zombies!`, 'warn');
     reportDirectorEvent('wall_break', 85, { targetPos: { x, z }, captionTitle: 'PERIMETER BREACH', captionSub: `${st.name} smashed by zombies!` });
     triggerSlowMo(1.4);

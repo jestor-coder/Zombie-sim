@@ -5,9 +5,9 @@ import {
 import { POLICE_ARMOURY_DOOR, STARTER_BASE_NAME, buildings, farmWaterPumpTile } from './world.js';
 import { MATERIAL_KEYS } from './supplies.js';
 import { ARMOR_TIERS, activeFlares, baseBlueprints, baseCrateTile, baseStash, findPath, getAdjacentWalkableTile, getIndoorAdjacentWalkableTile, getWatchtowerVisionBonus, hasLineOfSight, hasResources, homeBase, isWalkable, securedRoutes, structures, throwFlare } from './base.js';
-import { findBestAvailableBed, findNearestSupply, findNearestZombie, findTeammateNeedingHeal, findZombieAttackingBase, findZombieInsideBuilding, getInventoryCount, isSurvivorInSafeBase, survivorHasSurplusForBase, survivorNeedsFromBaseStash, survivors } from './survivors.js';
+import { findBestAvailableBed, findNearestSupply, findNearestZombie, findTeammateNeedingHeal, findZombieAttackingBase, findZombieInsideBuilding, getInventoryCount, isItemBlacklisted, isSurvivorInSafeBase, isTargetKeyBlacklisted, survivorHasSurplusForBase, survivorNeedsFromBaseStash, survivors } from './survivors.js';
 import { getBestAvailableWeapon, getCombatRange, isGunWeapon } from './weapons.js';
-import { dayCount } from './environment.js';
+import { dayCount, timeOfDaySec } from './environment.js';
 import { getAISettings, getSurvivorAIConfig, hasAnySavedAIKey } from './ui.js';
 import { buildObservationReport } from './observe.js';
 import { deliverSpeech, executeVerbAction, findNearestChoppableTree } from './actions.js';
@@ -15,6 +15,7 @@ import { addDiaryEntry, hasGrudgeAgainst, recordMemoryEvent, setSurvivorOpinion,
 import { onNoiseEmitted } from './noise.js';
 import { setLiveThoughtFor } from './cinematics.js';
 import { RESCUE_LZ_TILE, getRescueChopperState } from './events.js';
+import { incStat } from './telemetry.js';
 
 // === PURE_SANDBOX_AI_BRAIN ===
 function buildSystemPrompt(name) {
@@ -311,6 +312,7 @@ async function sendRateLimitedAIRequest(s, sCfg, bucket, systemPrompt, userPromp
   bucket.lastSentMs = now;
   bucket.timestamps.push(now);
   aiCallCount++;
+  incStat('apiCalls');
   updateAIStatusHUD();
   appendDebugLog(`SENT → ${s.name} [${sCfg.shortLabel}:${sCfg.model}] ${tagLabel}`, userPrompt.slice(0, 420));
 
@@ -323,6 +325,7 @@ async function sendRateLimitedAIRequest(s, sCfg, bucket, systemPrompt, userPromp
   } catch (err) {
     if (err.status === 429) {
       bucket.consecutive429s++;
+      incStat('api429Count');
       const parsedMs = parseRetryDelayMs(err.bodyText);
       const backoffSec = [15, 30, 60][Math.min(bucket.consecutive429s - 1, 2)];
       const pauseMs = parsedMs > 0 ? Math.min(120000, parsedMs) : backoffSec * 1000;
@@ -557,10 +560,13 @@ function interruptSurvivorAI(s, reason, opts = {}) {
   }
 }
 
+// === FIX_V099_7_SLEEP_LOOP === (Outside noises never wake sleepers or trigger live-AI interrupts while Live AI is OFF!)
 onNoiseEmitted((noise) => {
   if (noise.radius < 22) return;
+  const cfg = getAISettings();
+  if (!cfg.enabled || !hasAnySavedAIKey(cfg)) return;
   for (const s of survivors) {
-    if (s.dead || s.extracted) continue;
+    if (s.dead || s.extracted || s.sleepingBed) continue;
     if (noise.sourceId === s.id) continue;
     const d = Math.hypot(s.x - noise.x, s.z - noise.z);
     if (d <= 30 && d > 1.5) {
@@ -724,7 +730,7 @@ function tickAIBrain(_dt, worldState) {
     if (s.sleepingBed && !s.aiNeedsThink) continue;
     if (s.collapsedAsleep) continue;
 
-    // === FIX_V097_1_SLEEP_REFLEX === (Override AI to head to a free known indoor bed at night 21:00-05:00 if energy <60, or anytime energy <15, unless zombie <8m!)
+    // === FIX_V097_1_SLEEP_REFLEX & FIX_V099_7_SLEEP_LOOP === (Override AI to head to a free known indoor bed at night 21:00-05:00 if energy <60, or anytime energy <15, unless zombie <8m!)
     const hNow = worldState.hour;
     const mustSleepNow = ((hNow >= 21 || hNow < 5) && s.energy < 60) || s.energy < 15;
     if (mustSleepNow && s.sleepCooldown <= 0 && !s.sleepingBed && !(s.action && (s.action.type === 'sleep' || s.action.type === 'shoot'))) {
@@ -814,39 +820,60 @@ function chooseRuleAction(survivor, worldState) {
   const isDusk = hour >= 17.5 || hour < 5.5;
   const inv = survivor.inventory;
   const inBase = isSurvivorInSafeBase(survivor);
-  const inConversation = (survivor.conversationAwakeTimer || 0) > 0;
+  const cur = worldToTile(survivor.x, survivor.z);
+  const nowGH = dayCount * 24 + hour;
+  const ret = (act) => {
+    if (act) incStat('ruleBrainActions', survivor.name);
+    return act;
+  };
 
   // Rescue Helicopter landed -> sprint to Downtown Park LZ!
   const chopper = getRescueChopperState();
   if (chopper.state === 'descending' || chopper.state === 'landed') {
-    return { type: 'goto', target: { tx: RESCUE_LZ_TILE.tx, tz: RESCUE_LZ_TILE.tz, buildingId: -1, label: 'Rescue Helicopter LZ' } };
+    return ret({ type: 'goto', target: { tx: RESCUE_LZ_TILE.tx, tz: RESCUE_LZ_TILE.tz, buildingId: -1, isRescueLZ: true, label: 'Rescue Helicopter LZ' } });
   }
 
+  // === FIX_V099_1_UNREACHABLE_TARGET_BLACKLIST === (Thirst/Hunger fall through cleanly if no reachable bottled item; farm pump used as fallback!)
   if (survivor.thirst < 36) {
-    if (inv.water > 0) return { type: 'drink', target: { item: 'water' } };
+    if (inv.water > 0) return ret({ type: 'drink', target: { item: 'water' } });
     if (baseStash.water > 0 && baseCrateTile && homeBase) {
-      return { type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, takeStash: 'water', label: 'Base Crate (water)' } };
+      return ret({ type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, takeStash: 'water', label: 'Base Crate (water)' } });
     }
     const wItem = findNearestSupply(survivor, ['water'], ['grocery', 'mall', 'farmhouse', 'house']);
-    if (wItem) return { type: 'loot', target: wItem };
-    const pAdj = getAdjacentWalkableTile(farmWaterPumpTile.tx, farmWaterPumpTile.tz, worldToTile(survivor.x, survivor.z).tx, worldToTile(survivor.x, survivor.z).tz, false);
-    if (pAdj) return { type: 'drink_pump', target: { tx: pAdj.tx, tz: pAdj.tz, buildingId: -1 } };
+    if (wItem) return ret({ type: 'loot', target: wItem });
+    if (!isTargetKeyBlacklisted(survivor, 'pump', nowGH)) {
+      const pAdj = getAdjacentWalkableTile(farmWaterPumpTile.tx, farmWaterPumpTile.tz, cur.tx, cur.tz, false);
+      if (pAdj) return ret({ type: 'drink_pump', target: { tx: pAdj.tx, tz: pAdj.tz, buildingId: -1 } });
+    }
   }
   if (survivor.hunger < 30) {
-    if (inv.food > 0) return { type: 'eat', target: { item: 'food' } };
+    if (inv.food > 0) return ret({ type: 'eat', target: { item: 'food' } });
     if (baseStash.food > 0 && baseCrateTile && homeBase) {
-      return { type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, takeStash: 'food', label: 'Base Crate (food)' } };
+      return ret({ type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, takeStash: 'food', label: 'Base Crate (food)' } });
     }
     const fItem = findNearestSupply(survivor, ['food'], ['grocery', 'farmhouse', 'mall', 'house']);
-    if (fItem) return { type: 'loot', target: fItem };
+    if (fItem) return ret({ type: 'loot', target: fItem });
   }
 
+  // === FIX_V099_6_RULE_BRAIN_DEFENSE_AND_INFECTION === (Cure self, share antibiotics with infected teammate, or fetch from Hospital!)
   if (survivor.infected) {
-    if ((inv.antibiotics || 0) > 0) return { type: 'eat', target: { item: 'antibiotics' } };
+    if ((inv.antibiotics || 0) > 0) return ret({ type: 'eat', target: { item: 'antibiotics' } });
+    if ((baseStash.antibiotics || 0) > 0 && baseCrateTile && homeBase) {
+      return ret({ type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, takeStash: 'antibiotics', label: 'Base Crate (antibiotics)' } });
+    }
     const ab = findNearestSupply(survivor, ['antibiotics'], ['hospital']);
-    if (ab) return { type: 'loot', target: ab };
+    if (ab) return ret({ type: 'loot', target: ab });
+  }
+  if ((inv.antibiotics || 0) > 0 && !survivor.infected) {
+    const infMate = survivors.find((o) => !o.dead && !o.extracted && o.id !== survivor.id && o.infected && (o.inventory.antibiotics || 0) === 0);
+    if (infMate) {
+      const mt = worldToTile(infMate.x, infMate.z);
+      const adj = getAdjacentWalkableTile(mt.tx, mt.tz, cur.tx, cur.tz, false) || mt;
+      return ret({ type: 'goto', target: { tx: adj.tx, tz: adj.tz, buildingId: -1, giveTargetId: infMate.id, giveItem: 'antibiotics', label: `give antibiotics to ${infMate.name}` } });
+    }
   }
 
+  // Immediate Combat & Defense
   const watchBonus = inBase ? getWatchtowerVisionBonus() : Math.floor(getWatchtowerVisionBonus() * 0.5);
   const combatRange = getCombatRange(survivor, watchBonus);
   const threat = findNearestZombie(survivor.x, survivor.z, Math.max(combatRange, 8), true);
@@ -854,134 +881,211 @@ function chooseRuleAction(survivor, worldState) {
   if (isNight && !inBase && inv.flare > 0 && survivor.flareCooldown <= 0 && activeFlares.length < 2) {
     if ((threat && threat.dist < 10) || survivor.battery <= 8) {
       const dest = homeBase ? pick(homeBase.interiorTiles) : { tx: 33, tz: 124 };
-      return { type: 'hide', target: { tx: dest.tx, tz: dest.tz, buildingId: homeBase ? homeBase.id : -1, dropFlare: true } };
+      return ret({ type: 'hide', target: { tx: dest.tx, tz: dest.tz, buildingId: homeBase ? homeBase.id : -1, dropFlare: true } });
     }
   }
 
   if (threat) {
     const bestW = getBestAvailableWeapon(survivor, threat.dist);
-    if (isGunWeapon(bestW) || threat.dist <= 4.5) return { type: 'shoot', target: threat.zombie };
+    if (isGunWeapon(bestW) || threat.dist <= 4.5) return ret({ type: 'shoot', target: threat.zombie });
     if (threat.dist < 7 && homeBase) {
       const dest = pick(homeBase.interiorTiles);
-      return { type: 'hide', target: { tx: dest.tx, tz: dest.tz, buildingId: homeBase.id } };
+      return ret({ type: 'hide', target: { tx: dest.tx, tz: dest.tz, buildingId: homeBase.id } });
     }
   }
 
   if (homeBase && inBase) {
     const intruder = findZombieInsideBuilding(homeBase.id);
     if (intruder) {
-      if (hasLineOfSight(survivor.x, survivor.z, intruder.x, intruder.z, false)) return { type: 'shoot', target: intruder };
+      if (hasLineOfSight(survivor.x, survivor.z, intruder.x, intruder.z, false)) return ret({ type: 'shoot', target: intruder });
       const it = worldToTile(intruder.x, intruder.z);
-      return { type: 'goto', target: { tx: it.tx, tz: it.tz, buildingId: homeBase.id, label: 'defend the base' } };
+      return ret({ type: 'goto', target: { tx: it.tx, tz: it.tz, buildingId: homeBase.id, label: 'defend the base' } });
     }
   }
 
-  if (homeBase && survivor.ammo > 4 && survivor.health > 45) {
+  // Defend base perimeter when zombies attack gates/doors (armed OR melee if healthy!)
+  if (homeBase && survivor.health > 40) {
     const attacker = findZombieAttackingBase();
     if (attacker && attacker.targetBarricade) {
       const dr = attacker.targetBarricade;
-      if (hasLineOfSight(survivor.x, survivor.z, attacker.x, attacker.z, false)) return { type: 'shoot', target: attacker };
-      const doorAdj = getAdjacentWalkableTile(dr.tx, dr.tz, worldToTile(survivor.x, survivor.z).tx, worldToTile(survivor.x, survivor.z).tz, false);
-      if (doorAdj) return { type: 'goto', target: { tx: doorAdj.tx, tz: doorAdj.tz, buildingId: homeBase.id, label: 'defend perimeter' } };
+      if (hasLineOfSight(survivor.x, survivor.z, attacker.x, attacker.z, false) && Math.hypot(attacker.x - survivor.x, attacker.z - survivor.z) <= Math.max(combatRange, 4.0)) {
+        return ret({ type: 'shoot', target: attacker });
+      }
+      if (!isNight || inBase) {
+        const doorAdj = getAdjacentWalkableTile(dr.tx, dr.tz, cur.tx, cur.tz, false);
+        if (doorAdj) return ret({ type: 'goto', target: { tx: doorAdj.tx, tz: doorAdj.tz, buildingId: homeBase.id, label: 'defend perimeter' } });
+      }
     }
   }
 
-  if (survivor.health < 74 && (inv.bandage || 0) > 0) return { type: 'eat', target: { item: 'bandage' } };
+  // Self-care & equip crafted armour
+  if (survivor.health < 74 && (inv.bandage || 0) > 0) return ret({ type: 'eat', target: { item: 'bandage' } });
   if (survivor.pendingEquipArmorTier > survivor.armorTier) {
-    return { type: 'equip', target: { item: `armor_t${survivor.pendingEquipArmorTier}`, tier: survivor.pendingEquipArmorTier } };
+    return ret({ type: 'equip', target: { item: `armor_t${survivor.pendingEquipArmorTier}`, tier: survivor.pendingEquipArmorTier } });
   }
-  if (survivor.thirst < 58 && inv.water > 0) return { type: 'drink', target: { item: 'water' } };
-  if (survivor.hunger < 58 && inv.food > 0) return { type: 'eat', target: { item: 'food' } };
+  if (survivor.thirst < 58 && inv.water > 0) return ret({ type: 'drink', target: { item: 'water' } });
+  if (survivor.hunger < 58 && inv.food > 0) return ret({ type: 'eat', target: { item: 'food' } });
 
   if ((inv.bandage || 0) > 0) {
     const patient = findTeammateNeedingHeal(survivor);
     if (patient && !hasGrudgeAgainst(survivor, patient.name)) {
       const pt = worldToTile(patient.x, patient.z);
-      return { type: 'goto', target: { tx: pt.tx, tz: pt.tz, buildingId: homeBase ? homeBase.id : -1, healTargetId: patient.id, healItem: 'bandage', label: patient.name } };
+      return ret({ type: 'goto', target: { tx: pt.tx, tz: pt.tz, buildingId: homeBase ? homeBase.id : -1, healTargetId: patient.id, healItem: 'bandage', label: patient.name } });
     }
-  }
-
-  // Craft Wood Armour (Tier 1) or Steel Armour (Tier 3) directly without Workbench!
-  const cur = worldToTile(survivor.x, survivor.z);
-  if (survivor.armorTier < 3 && hasResources(survivor, ARMOR_TIERS[3].cost)) {
-    return { type: 'craft', target: { item: 'armor_t3', tier: 3, tx: cur.tx, tz: cur.tz, buildingId: -1 } };
-  }
-  if (survivor.armorTier < 1 && hasResources(survivor, ARMOR_TIERS[1].cost)) {
-    return { type: 'craft', target: { item: 'armor_t1', tier: 1, tx: cur.tx, tz: cur.tz, buildingId: -1 } };
   }
 
   if (!homeBase) {
     const starter = buildings.find((b) => b.name === STARTER_BASE_NAME) || buildings[0];
     const dest = pick(starter.interiorTiles);
-    return { type: 'goto', target: { tx: dest.tx, tz: dest.tz, buildingId: starter.id, claimBase: true, label: starter.name } };
+    return ret({ type: 'goto', target: { tx: dest.tx, tz: dest.tz, buildingId: starter.id, claimBase: true, label: starter.name } });
   }
 
+  // === FIX_V099_5_RULE_BRAIN_NIGHT_SAFETY === (Distance-aware return-before-dusk ABOVE all loot/axe/chop branches! Nobody stays out after 20:00!)
+  const hbPos = tileToWorld(homeBase.centerTile.tx, homeBase.centerTile.tz);
+  const distToBase = Math.hypot(survivor.x - hbPos.x, survivor.z - hbPos.z);
+  const hoursToBase = distToBase / 34;
+  const mustHeadHomeForDusk = !inBase && (((hour + hoursToBase) >= 17.5 && hour < 22.0) || hour >= 18.0 || hour < 5.5);
+  const stayIndoorsNight = hour >= 18.5 || hour < 5.5;
+
+  if (mustHeadHomeForDusk) {
+    const dest = baseCrateTile && survivorHasSurplusForBase(survivor)
+      ? { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, depositStash: true, label: 'Base Crate' }
+      : { ...pick(homeBase.interiorTiles), buildingId: homeBase.id, label: homeBase.name };
+    return ret({ type: 'goto', target: dest });
+  }
+
+  // Base Crate pickup when needed
   const stashNeed = survivorNeedsFromBaseStash(survivor);
   if (stashNeed && baseCrateTile && (inBase || isDusk || survivor.hunger < 45 || survivor.thirst < 45 || survivor.health < 60)) {
-    return { type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, takeStash: stashNeed, label: 'Base Crate' } };
+    return ret({ type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, takeStash: stashNeed, label: 'Base Crate' } });
   }
 
-  if ((isNight && survivor.energy < 45 && !inConversation) || (survivor.energy < 24 && !inConversation)) {
+  // Deposit surplus when inside base
+  if (inBase && survivorHasSurplusForBase(survivor) && baseCrateTile) {
+    return ret({ type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, depositStash: true, label: 'Base Crate' } });
+  }
+
+  // Night / low-energy sleep indoors
+  if ((isNight && survivor.energy < 60) || survivor.energy < 24) {
     if (!inBase) {
       const dest = pick(homeBase.interiorTiles);
-      return { type: 'goto', target: { tx: dest.tx, tz: dest.tz, buildingId: homeBase.id, label: homeBase.name } };
-    }
-    if (survivorHasSurplusForBase(survivor) && baseCrateTile) {
-      return { type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, depositStash: true, label: 'Base Crate' } };
+      return ret({ type: 'goto', target: { tx: dest.tx, tz: dest.tz, buildingId: homeBase.id, label: homeBase.name } });
     }
     if (survivor.sleepCooldown <= 0 && !findZombieInsideBuilding(homeBase.id)) {
-      const bed = findBestAvailableBed(survivor);
-      if (bed) return { type: 'sleep', target: bed };
+      const bed = findBestAvailableBed(survivor, true);
+      if (bed) return ret({ type: 'sleep', target: bed });
     }
     const dest = pick(homeBase.interiorTiles);
-    return { type: 'hide', target: { tx: dest.tx, tz: dest.tz, buildingId: homeBase.id } };
+    return ret({ type: 'hide', target: { tx: dest.tx, tz: dest.tz, buildingId: homeBase.id } });
   }
 
+  // Pre-dusk Day 1+ Maple House door/window barricading (use existing barricade action before 19:00 / dusk!)
+  if (inBase && hasResources(survivor, { wood: 1 })) {
+    const openDoor = homeBase.doors.find((d) => !d.barricade || d.barricade.hp < d.barricade.maxHp * 0.7);
+    if (openDoor && (dayCount === 1 || hour >= 16.0 || isNight)) {
+      return ret({ type: 'barricade', target: { kind: 'door', obj: openDoor } });
+    }
+  }
+
+  // === FIX_V099_4_RULE_BRAIN_AXE_AND_WOOD === (Repair damaged structures, rebuild destroyed gates/walls, upgrade, craft armour!)
   const damaged = findDamagedStructure();
-  if (damaged && inBase && hasResources(survivor, { wood: 1 })) {
-    return { type: 'repair', target: { structureId: damaged.id, buildingId: homeBase.id } };
+  if (damaged && (inBase || distToBase < 18) && hasResources(survivor, { wood: 1 })) {
+    return ret({ type: 'repair', target: { structureId: damaged.id, buildingId: homeBase.id } });
   }
 
   const nextBp = findNextBlueprintToBuild();
-  if (nextBp && hasResources(survivor, nextBp.cost)) return { type: 'build', target: { ...nextBp } };
+  if (nextBp && (inBase || !stayIndoorsNight) && hasResources(survivor, nextBp.cost)) {
+    return ret({ type: 'build', target: { ...nextBp } });
+  }
 
   const upg = findUpgradeableStructure(survivor);
-  if (upg && inBase) return { type: 'upgrade', target: { structureId: upg.st.id, cost: upg.cost, buildingId: homeBase.id } };
+  if (upg && inBase) return ret({ type: 'upgrade', target: { structureId: upg.st.id, cost: upg.cost, buildingId: homeBase.id } });
+
+  if (survivor.armorTier < 3 && hasResources(survivor, ARMOR_TIERS[3].cost)) {
+    return ret({ type: 'craft', target: { item: 'armor_t3', tier: 3, tx: cur.tx, tz: cur.tz, buildingId: -1 } });
+  }
+  if (survivor.armorTier < 1 && hasResources(survivor, ARMOR_TIERS[1].cost)) {
+    return ret({ type: 'craft', target: { item: 'armor_t1', tier: 1, tx: cur.tx, tz: cur.tz, buildingId: -1 } });
+  }
+
+  // At night/late dusk: stay safely inside Maple House — never venture out for loot/chopping!
+  if (stayIndoorsNight) {
+    if (inBase && survivor.sleepCooldown <= 0 && survivor.energy < 85 && !findZombieInsideBuilding(homeBase.id)) {
+      const bed = findBestAvailableBed(survivor, true);
+      if (bed) return ret({ type: 'sleep', target: bed });
+    }
+    const dest = pick(homeBase.interiorTiles);
+    return ret({ type: 'goto', target: { tx: dest.tx, tz: dest.tz, buildingId: homeBase.id, label: homeBase.name } });
+  }
+
+  // Daytime base perimeter sweep: clear zombies lingering near Maple House (< 18m) so they don't pile up!
+  if (survivor.health > 55 && hour >= 6.0 && hour < 17.5) {
+    const baseThreat = findNearestZombie(hbPos.x, hbPos.z, 18, false);
+    if (baseThreat && Math.hypot(baseThreat.zombie.x - survivor.x, baseThreat.zombie.z - survivor.z) < 22) {
+      if (hasLineOfSight(survivor.x, survivor.z, baseThreat.zombie.x, baseThreat.zombie.z, false)) {
+        return ret({ type: 'shoot', target: baseThreat.zombie });
+      }
+      const zt = worldToTile(baseThreat.zombie.x, baseThreat.zombie.z);
+      const zAdj = getAdjacentWalkableTile(zt.tx, zt.tz, cur.tx, cur.tz, false) || zt;
+      if (!isTargetKeyBlacklisted(survivor, `goto:${zAdj.tx},${zAdj.tz}`, nowGH)) {
+        return ret({ type: 'goto', target: { tx: zAdj.tx, tz: zAdj.tz, buildingId: -1, label: 'clear nearby zombie' } });
+      }
+    }
+  }
+
+  // Deposit if bag full
+  const carryCount = getInventoryCount(survivor);
+  if (carryCount >= survivor.capacity && survivorHasSurplusForBase(survivor) && baseCrateTile) {
+    return ret({ type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, depositStash: true, label: 'Base Crate' } });
+  }
+
+  // === FIX_V099_4_RULE_BRAIN_AXE_AND_WOOD === (Day 1 afternoon / Day 2+ daytime: send 1 survivor to grab a Fire Axe if nobody has one, then chop trees when wood < 6!)
+  const teamHasAxe = survivors.some((o) => !o.dead && !o.extracted && o.weapons && o.weapons.includes('axe'));
+  const someoneLootingAxe = survivors.some((o) => !o.dead && o.id !== survivor.id && o.action && o.action.type === 'loot' && o.action.target?.type === 'axe');
+  if (!teamHasAxe && !someoneLootingAxe && (dayCount >= 2 || hour >= 12.0)) {
+    const axeItem = findNearestSupply(survivor, ['axe'], ['hardware', 'barn', 'mall', 'farmhouse']);
+    if (axeItem) return ret({ type: 'loot', target: axeItem });
+  }
+
+  const totalWood = (inv.wood || 0) + (baseStash.wood || 0);
+  if (survivor.weapons.includes('axe') && totalWood < 6) {
+    const tree = findNearestChoppableTree(survivor);
+    if (tree && !isTargetKeyBlacklisted(survivor, `tree:${tree.tx},${tree.tz}`, nowGH)) {
+      const adj = getAdjacentWalkableTile(tree.tx, tree.tz, cur.tx, cur.tz, false);
+      if (adj) return ret({ type: 'chop_tree', target: { tx: adj.tx, tz: adj.tz, tree, buildingId: -1 } });
+    }
+  }
+
+  // === FIX_V099_3_RULE_BRAIN_SUPPLY_RUNS === (Proactive daytime food & water stockpile run before thirst/hunger go critical!)
+  if (carryCount < survivor.capacity) {
+    const needWaterStock = (baseStash.water || 0) < 2 || (inv.water || 0) === 0;
+    const needFoodStock = (baseStash.food || 0) < 2 || (inv.food || 0) === 0;
+    if (needWaterStock || needFoodStock) {
+      const stockWant = [];
+      if (needWaterStock) stockWant.push('water');
+      if (needFoodStock) stockWant.push('food');
+      const stockItem = findNearestSupply(survivor, stockWant, ['grocery', 'farmhouse', 'mall', 'house']);
+      if (stockItem) return ret({ type: 'loot', target: stockItem });
+      if (needWaterStock && survivor.thirst < 75 && !isTargetKeyBlacklisted(survivor, 'pump', nowGH)) {
+        const pAdj = getAdjacentWalkableTile(farmWaterPumpTile.tx, farmWaterPumpTile.tz, cur.tx, cur.tz, false);
+        if (pAdj) return ret({ type: 'drink_pump', target: { tx: pAdj.tx, tz: pAdj.tz, buildingId: -1 } });
+      }
+    }
+  }
 
   const nextRoadDest = findNextSafeRoadTarget();
   if (nextRoadDest && dayCount >= 2 && hasResources(survivor, { wood: 3 })) {
     const dr = homeBase.doors[0] || homeBase.centerTile;
-    return { type: 'secureRoad', target: { fromId: homeBase.id, toId: nextRoadDest.id, tx: dr.tx, tz: dr.tz, buildingId: homeBase.id, cost: { wood: 3 } } };
+    return ret({ type: 'secureRoad', target: { fromId: homeBase.id, toId: nextRoadDest.id, tx: dr.tx, tz: dr.tz, buildingId: homeBase.id, cost: { wood: 3 } } });
   }
 
-  if (POLICE_ARMOURY_DOOR && POLICE_ARMOURY_DOOR.locked && !isDusk && survivor.health > 70) {
-    return { type: 'break_in', target: POLICE_ARMOURY_DOOR };
-  }
-
-  // If holding a Fire Axe and low on Wood -> chop a nearby tree!
-  if (!isDusk && survivor.weapons.includes('axe') && (inv.wood || 0) + (baseStash.wood || 0) < 6) {
-    const tree = findNearestChoppableTree(survivor);
-    if (tree) {
-      const adj = getAdjacentWalkableTile(tree.tx, tree.tz, cur.tx, cur.tz, false);
-      if (adj) return { type: 'chop_tree', target: { tx: adj.tx, tz: adj.tz, tree, buildingId: -1 } };
-    }
-  }
-
-  if (isDusk && !inBase) {
-    const dest = baseCrateTile && survivorHasSurplusForBase(survivor)
-      ? { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, depositStash: true, label: 'Base Crate' }
-      : { ...pick(homeBase.interiorTiles), buildingId: homeBase.id, label: homeBase.name };
-    return { type: 'goto', target: dest };
-  }
-
-  const carryCount = getInventoryCount(survivor);
-  if (carryCount >= survivor.capacity && survivorHasSurplusForBase(survivor) && baseCrateTile) {
-    return { type: 'goto', target: { tx: baseCrateTile.tx, tz: baseCrateTile.tz, buildingId: homeBase.id, depositStash: true, label: 'Base Crate' } };
+  if (POLICE_ARMOURY_DOOR && POLICE_ARMOURY_DOOR.locked && survivor.health > 70) {
+    return ret({ type: 'break_in', target: POLICE_ARMOURY_DOOR });
   }
 
   if (!survivor.hasBackpack) {
     const bp = findNearestSupply(survivor, ['backpack'], ['mall', 'house', 'hotel']);
-    if (bp) return { type: 'loot', target: bp };
+    if (bp) return ret({ type: 'loot', target: bp });
   }
 
   if (carryCount < survivor.capacity) {
@@ -989,14 +1093,14 @@ function chooseRuleAction(survivor, worldState) {
     const pickItem = findNearestSupply(survivor, desired, ['grocery', 'police', 'hardware', 'mall', 'pharmacy']);
     if (pickItem) {
       if (MATERIAL_KEYS.includes(pickItem.type)) {
-        return { type: 'gather', target: { material: pickItem.type, item: pickItem, buildingId: pickItem.buildingId } };
+        return ret({ type: 'gather', target: { material: pickItem.type, item: pickItem, buildingId: pickItem.buildingId } });
       }
-      return { type: 'loot', target: pickItem };
+      return ret({ type: 'loot', target: pickItem });
     }
   }
 
   const dest = pick(homeBase.interiorTiles);
-  return { type: 'goto', target: { tx: dest.tx, tz: dest.tz, buildingId: homeBase.id, label: homeBase.name } };
+  return ret({ type: 'goto', target: { tx: dest.tx, tz: dest.tz, buildingId: homeBase.id, label: homeBase.name } });
 }
 
 function chooseAction(survivor, worldState) {
@@ -1010,7 +1114,7 @@ function chooseAction(survivor, worldState) {
       return null;
     }
     const reflex = choosePureReflexAction(survivor, worldState);
-    if (reflex) return reflex;
+    if (reflex) { incStat('fallbackBrainActions', survivor.name); return reflex; }
     enqueueSurvivorThink(survivor, worldState, false, 'ready for next decision');
     survivor.idleTimer = 1.2;
     return null;
@@ -1086,12 +1190,40 @@ function assignActionPath(s, act) {
     return true;
   }
 
-  if (!goal) return false;
+  // === FIX_V099_1_UNREACHABLE_TARGET_BLACKLIST === (Remember failed loot/gather/chop/pump/goto targets for 6 game hours!)
+  const blacklistAct = () => {
+    if (!s.badTargets) s.badTargets = new Map();
+    const expGH = dayCount * 24 + timeOfDaySec / 3600 + 6;
+    if (act.type === 'loot' && act.target) {
+      act.target.reservedBy = -1;
+      s.badTargets.set(`item:${act.target.id}`, expGH);
+      s.badTargets.set(`tile:${act.target.tx},${act.target.tz}`, expGH);
+      incStat('unreachableTargetSkips', s.name);
+    } else if (act.type === 'gather' && act.target?.item) {
+      act.target.item.reservedBy = -1;
+      s.badTargets.set(`item:${act.target.item.id}`, expGH);
+      s.badTargets.set(`tile:${act.target.item.tx},${act.target.item.tz}`, expGH);
+      incStat('unreachableTargetSkips', s.name);
+    } else if (act.type === 'chop_tree' && act.target?.tree) {
+      s.badTargets.set(`tree:${act.target.tree.tx},${act.target.tree.tz}`, expGH);
+      incStat('unreachableTargetSkips', s.name);
+    } else if (act.type === 'drink_pump') {
+      s.badTargets.set('pump', expGH);
+      incStat('unreachableTargetSkips', s.name);
+    } else if (act.type === 'goto' && act.target && act.target.tx !== undefined) {
+      s.badTargets.set(`goto:${act.target.tx},${act.target.tz}`, expGH);
+      incStat('unreachableTargetSkips', s.name);
+    }
+  };
+
+  if (!goal) {
+    blacklistAct();
+    return false;
+  }
   // === FIX_V096_EDGE_CASES === (9000-node budget so cross-map Army Base & Farm paths never time out!)
   const path = findPath(cur.tx, cur.tz, goal.tx, goal.tz, false, 9000);
   if (!path) {
-    if (act.type === 'loot') act.target.reservedBy = -1;
-    if (act.type === 'gather' && act.target.item) act.target.item.reservedBy = -1;
+    blacklistAct();
     return false;
   }
   s.action = act;

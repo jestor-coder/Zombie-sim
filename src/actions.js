@@ -3,7 +3,7 @@ import { playSound } from './engine.js';
 import { DISTRICTS, POLICE_ARMOURY_DOOR, buildingGrid, buildings, doors, farmWaterPumpTile, treeSpots } from './world.js';
 import { ITEM_META, supplies } from './supplies.js';
 import { ARMOR_TIERS, baseBlueprints, baseCrateTile, baseStash, getAdjacentWalkableTile, hasLineOfSight, hasResources, homeBase, isWalkable, securedRoutes, structures } from './base.js';
-import { findBestAvailableBed, findNearestZombie, hurtSurvivor, survivors } from './survivors.js';
+import { findBestAvailableBed, findNearestZombie, hurtSurvivor, isItemBlacklisted, survivors } from './survivors.js';
 import { WEAPONS, getBestAvailableWeapon, syncSurvivorWeaponVisual } from './weapons.js';
 import { dayCount, timeOfDaySec } from './environment.js';
 import { formatTimestamp, logEvent } from './ui.js';
@@ -575,7 +575,9 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     const b = findBuildingByQuery(place);
     if (!b) return { status: 'invalid', reason: `Unknown place "${place}" — use scout(north|east|northeast|...) to discover new places` };
     if (verb === 'search') {
-      const itemInB = supplies.find((it) => !it.taken && it.buildingId === b.id && (it.reservedBy === -1 || it.reservedBy === s.id));
+      // === FIX_V099_1_UNREACHABLE_TARGET_BLACKLIST === (Skip blacklisted or locked-armoury items in live AI search!)
+      const nowGH = (worldState.dayCount || dayCount) * 24 + (worldState.hour || 8);
+      const itemInB = supplies.find((it) => !it.taken && it.buildingId === b.id && (it.reservedBy === -1 || it.reservedBy === s.id) && !isItemBlacklisted(s, it, nowGH));
       if (itemInB) return { status: 'action', action: { type: 'loot', target: itemInB } };
       markPlaceLooted(s, b.name, worldState.dayCount);
       return { status: 'invalid', reason: `${b.name} has nothing left (marked looted day ${worldState.dayCount})` };
@@ -592,10 +594,12 @@ function executeVerbAction(s, verbObj, worldState, onHeardInterruptFn) {
     const curBId = buildingGrid[curT.tz][curT.tx];
     let bestLocal = null;
     let bestD = Infinity;
+    const nowGH = (worldState.dayCount || dayCount) * 24 + (worldState.hour || 8);
     for (const item of supplies) {
       if (item.taken) continue;
       if (item.reservedBy !== -1 && item.reservedBy !== s.id) continue;
       if (!list.includes(item.type)) continue;
+      if (isItemBlacklisted(s, item, nowGH)) continue;
       const d = Math.hypot(item.wx - s.x, item.wz - s.z);
       const inSameB = curBId >= 0 && item.buildingId === curBId;
       if (!inSameB && d > 28) continue;

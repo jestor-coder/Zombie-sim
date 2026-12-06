@@ -15,6 +15,7 @@ import { initDiariesDrawerUI, updateOpinionIcons } from './memory.js';
 import { updateInfections } from './infection.js';
 import { checkEpisodeEnd, isEpisodeEnded, showEpisodeDawnCard } from './overlay.js';
 import { checkRandomDayEvent, getActiveEventSummary, getRescueChopperState, updateEvents } from './events.js';
+import { initTelemetryExportButton, updateTelemetryFrame } from './telemetry.js';
 
 // === SPEED_CONTROL === (1x / 2x / 4x simulation speed toggle)
 const SPEED_STEPS = [1, 2, 4];
@@ -145,14 +146,17 @@ function animate(nowMs) {
     updateMaterialsBar(activeFollow);
   }
 
+  // === FIX_V099_8_TELEMETRY ===
+  updateTelemetryFrame(frameDt, dayCount, timeOfDaySec / 3600, userSpeedMul, survivors, zombies, getTotalZombieKills(), baseStash);
   renderer.render(scene, camera);
 }
 
 async function startSimulation() {
   document.body.classList.add('story-mode');
   initDiariesDrawerUI();
+  initTelemetryExportButton();
   updateAIStatusHUD();
-  logEvent(`Zombie Survival Sim v0.9.8 — Pure AI Sandbox (seed ${SEED}, Day ${START_DAY}).`);
+  logEvent(`Zombie Survival Sim v0.9.9 — Pure AI Sandbox (seed ${SEED}, Day ${START_DAY}).`);
   logEvent('Goal: Survive until Day 30 Rescue Helicopter! Wood → Concrete → Steel.', 'build');
 
   await preloadAllModels();

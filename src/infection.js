@@ -5,6 +5,8 @@ import { hasLineOfSight } from './base.js';
 import { logEvent } from './ui.js';
 import { reportDirectorEvent, triggerSlowMo } from './cinematics.js';
 import { emitNoise } from './noise.js';
+import { dayCount, timeOfDaySec } from './environment.js';
+import { incStat, recordDeathStat } from './telemetry.js';
 
 // === INFECTION_SYSTEM ===
 // Bite infection chance: 30% no armour, reduced by armour tier.
@@ -73,6 +75,7 @@ function cureInfectionWithAntibiotics(s) {
   if (!s || s.dead) return false;
   if ((s.inventory.antibiotics || 0) <= 0) return false;
   s.inventory.antibiotics--;
+  incStat('antibioticsUsed', s.name);
   if (s.infected) {
     s.infected = false;
     s.infectionGameSec = 0;
@@ -84,6 +87,7 @@ function cureInfectionWithAntibiotics(s) {
     if (s.rig && s.rig.jellyMat && s.def) {
       s.rig.jellyMat.color.setHex(s.def.pastel);
     }
+    incStat('infectionsCured', s.name);
     logEvent(`${s.name} took Antibiotics and CURED their infection!`, 'loot');
     reportDirectorEvent('armor_equip', 80, { subject: s, captionTitle: s.name, captionSub: 'took antibiotics — infection cured!' });
     playSound('upgrade');
@@ -186,6 +190,8 @@ function updateInfections(dt, allSurvivors, spawnTurnedZombieFn, onTurnedFn) {
         spawnTurnedZombieFn(tx, tz, 'fast', `${s.name} (Turned)`);
       }
       if (onTurnedFn) onTurnedFn(s);
+      incStat('infectionsTurned', s.name);
+      recordDeathStat(s.name, dayCount, timeOfDaySec / 3600, 'infection', `(${Math.round(tx)},${Math.round(tz)})`);
       logEvent(`HORROR: ${s.name} TURNED INTO A ZOMBIE!`, 'warn');
       reportDirectorEvent('death', 100, { targetPos: { x: tx, z: tz }, captionTitle: `${s.name} TURNED!`, captionSub: 'The infection took over — a new zombie rises!' });
       triggerSlowMo(1.8);

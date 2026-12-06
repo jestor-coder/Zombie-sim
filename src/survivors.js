@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { HIGH_QUALITY, MAP_SIZE, clamp, pick, rng, tileToWorld, worldToTile } from './config.js';
 import { playSound, scene } from './engine.js';
-import { bedSpots, buildingGrid, buildings, chopTreeAt, farmWaterPumpTile, makeContactShadow } from './world.js';
+import { POLICE_ARMOURY_DOOR, bedSpots, buildingGrid, buildings, chopTreeAt, farmWaterPumpTile, makeContactShadow } from './world.js';
 import { ITEM_META, supplies, takeSupplyItem } from './supplies.js';
 import { WEAPONS, computeWeaponShot, consumeWeaponAmmo, getAmmoForWeapon, getBestAvailableWeapon, getCombatRange, getEquippedWeapon, getTotalAmmo, isGunWeapon, syncSurvivorWeaponVisual } from './weapons.js';
 import { ARMOR_TIERS, baseStash, breakInDoor, buildBarricade, buildFarmAndWater, buildGate, buildSafeRoad, buildSpikeTrap, buildTyreWall, buildWatchtower, buildWorkbench, claimHomeBase, consumeResources, createOrRepairBarricade, getAdjacentWalkableTile, getIndoorAdjacentWalkableTile, hasLineOfSight, hasResources, homeBase, isWalkable, raycastWalls, repairStructure, spawnArmorDebris, spawnImpactSpark, structures, syncSurvivorArmorVisual, upgradeHomeBase, upgradeStructure } from './base.js';
@@ -11,10 +11,11 @@ import { discoverNearbyPlaces, hasGrudgeAgainst, initSurvivorMemory, markPlaceLo
 import { cureInfectionWithAntibiotics, getInfectionSpeedMultiplier, initInfectionState } from './infection.js';
 import { emitNoise } from './noise.js';
 import { alertZombiesToNoise, damageZombie, zombies } from './zombies.js';
-import { camState } from './environment.js';
+import { camState, dayCount, timeOfDaySec } from './environment.js';
 import { logEvent } from './ui.js';
 import { playEntityClip } from './modelLoader.js';
 import { directorState, reportDirectorEvent, storyMode, triggerSlowMo } from './cinematics.js';
+import { incStat, recordDeathStat, recordSleepNight } from './telemetry.js';
 
 // === SURVIVORS ===
 const projectiles = [];
@@ -675,6 +676,9 @@ function createSurvivorFromDef(def, idx) {
   s.dangerReflexCd = 0;
   s.recentGiveLog = [];
   s.recentGivePairs = [];
+  s.badTargets = new Map();
+  s.noActionRealSec = 0;
+  s.lastSleepLogNight = -1;
   initSurvivorMemory(s);
   initInfectionState(s);
   syncSurvivorWeaponVisual(s);
@@ -765,6 +769,12 @@ function hurtSurvivor(s, rawDamage, sourceLabel = 'damage') {
     s.rig.headlampLight.intensity = 0;
     s.rig.zzzSprite.visible = false;
     setBlobExpression(s, 'dead');
+    // === FIX_V099_8_TELEMETRY ===
+    const dtTile = worldToTile(s.x, s.z);
+    const dBId = buildingGrid[dtTile.tz][dtTile.tx];
+    const dLoc = dBId >= 0 ? buildings[dBId].name : `outdoors (${Math.round(s.x)},${Math.round(s.z)})`;
+    if (s.infected) incStat('infectionsTurned', s.name);
+    recordDeathStat(s.name, dayCount, timeOfDaySec / 3600, sourceLabel, dLoc);
     logEvent(`${s.name} melted after ${sourceLabel}!`, 'warn');
     reportDirectorEvent('death', 100, { subject: s, captionTitle: s.name, captionSub: `fell to ${sourceLabel}` });
     triggerSlowMo(1.8);
@@ -786,15 +796,39 @@ function getTargetedBuildingIds(excludeSurvivorId) {
   return used;
 }
 
+// === FIX_V099_1_UNREACHABLE_TARGET_BLACKLIST === (Skip unreachable blacklisted targets & locked armoury shelves!)
+function getNowGameHours() {
+  return dayCount * 24 + timeOfDaySec / 3600;
+}
+
+function isTargetKeyBlacklisted(s, key, nowGH = getNowGameHours()) {
+  if (!s || !s.badTargets || !key) return false;
+  const exp = s.badTargets.get(key);
+  if (exp === undefined) return false;
+  if (nowGH >= exp) {
+    s.badTargets.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function isItemBlacklisted(s, item, nowGH = getNowGameHours()) {
+  if (!item) return true;
+  if (item.roomTag === 'armoury' && POLICE_ARMOURY_DOOR && POLICE_ARMOURY_DOOR.locked) return true;
+  return isTargetKeyBlacklisted(s, `item:${item.id}`, nowGH) || isTargetKeyBlacklisted(s, `tile:${item.tx},${item.tz}`, nowGH);
+}
+
 // Role-aware & anti-clumping supply search: prefers role buildings and avoids crowding teammates!
 function findNearestSupply(s, allowedTypes, preferBuildingTypes = []) {
   const takenBuildings = getTargetedBuildingIds(s.id);
+  const nowGH = getNowGameHours();
   let best = null;
   let bestScore = Infinity;
   for (const item of supplies) {
     if (item.taken) continue;
     if (item.reservedBy !== -1 && item.reservedBy !== s.id) continue;
     if (!allowedTypes.includes(item.type)) continue;
+    if (isItemBlacklisted(s, item, nowGH)) continue;
     const b = item.buildingId >= 0 ? buildings[item.buildingId] : null;
     const d = Math.hypot(item.wx - s.x, item.wz - s.z);
     let score = d;
@@ -1154,6 +1188,8 @@ function updateSurvivors(dt, worldState) {
         s.collapsedAsleep = true;
         clearSurvivorAction(s);
         s.actionQueue = [];
+        const cNight = hour < 12 ? Math.max(1, dayCount - 1) : dayCount;
+        recordSleepNight(s.name, cNight, false);
         logEvent(`${s.name} collapsed asleep on the spot from 0% energy (vulnerable)!`, 'warn');
         recordMemoryEvent(s, 'Passed out on the ground from 0% energy! Must find a bed indoors.');
         animateSurvivorRig(s, 'sleep', dt);
@@ -1345,10 +1381,31 @@ function updateSurvivors(dt, worldState) {
     }
 
     if (!s.action) {
+      // === FIX_V099_1_UNREACHABLE_TARGET_BLACKLIST === (Retry immediately on newly blacklisted targets + 10s idle safety net!)
+      s.noActionRealSec = (s.noActionRealSec || 0) + dt;
       s.idleTimer -= dt;
       if (s.idleTimer <= 0) {
-        const nextAct = chooseAction(s, worldState);
-        if (!nextAct || !assignActionPath(s, nextAct)) s.idleTimer = 0.9;
+        let assigned = false;
+        for (let tries = 0; tries < 3; tries++) {
+          const nextAct = chooseAction(s, worldState);
+          if (!nextAct) break;
+          if (assignActionPath(s, nextAct)) {
+            assigned = true;
+            break;
+          }
+        }
+        if (!assigned) s.idleTimer = 0.9;
+      }
+      if (!s.action && s.noActionRealSec > 10) {
+        s.noActionRealSec = 0;
+        if (s.badTargets) s.badTargets.clear();
+        if (homeBase && !inBase) {
+          const dest = pick(homeBase.interiorTiles) || homeBase.centerTile;
+          assignActionPath(s, { type: 'goto', target: { tx: dest.tx, tz: dest.tz, buildingId: homeBase.id, label: homeBase.name } });
+        } else {
+          const retryAct = chooseAction(s, worldState);
+          if (retryAct) assignActionPath(s, retryAct);
+        }
       }
       if (s.conversationAwakeTimer > 0) {
         let nearOther = null;
@@ -1370,6 +1427,8 @@ function updateSurvivors(dt, worldState) {
       animateSurvivorRig(s, 'idle', dt);
       continue;
     }
+
+    s.noActionRealSec = 0;
 
     // Travel along A* path
     if (s.pathIndex < s.path.length) {
@@ -1459,6 +1518,18 @@ function updateSurvivors(dt, worldState) {
               recordMemoryEvent(other, `Saw ${s.name} take ${tookLabel} from the Base Crate.`);
             }
           }
+        }
+      }
+      // === FIX_V099_6_RULE_BRAIN_DEFENSE_AND_INFECTION === (Hand over antibiotics to infected teammate on arrival!)
+      if (act.target.giveTargetId !== undefined) {
+        const gItem = act.target.giveItem || 'antibiotics';
+        const rec = survivors[act.target.giveTargetId];
+        if (rec && !rec.dead && !rec.extracted && (s.inventory[gItem] || 0) > 0) {
+          s.inventory[gItem]--;
+          rec.inventory[gItem] = (rec.inventory[gItem] || 0) + 1;
+          logEvent(`${s.name} gave ${ITEM_META[gItem]?.label || gItem} to ${rec.name}!`, 'loot');
+          recordMemoryEvent(rec, `${s.name} gave me ${gItem}!`);
+          playSound('loot');
         }
       }
       if (act.target.healTargetId !== undefined) {
@@ -1575,6 +1646,7 @@ function updateSurvivors(dt, worldState) {
             logEvent(`${s.name} grabbed a flashlight at ${bName} (battery 100%).`, 'loot');
           } else {
             s.inventory[item.type] = (s.inventory[item.type] || 0) + 1;
+            if (item.type === 'wood') incStat('woodGathered', s.name, 1);
             const verb = act.type === 'gather' ? 'gathered' : 'looted';
             logEvent(`${s.name} ${verb} ${ITEM_META[item.type].label} at ${bName}.`, 'loot');
           }
@@ -1615,6 +1687,7 @@ function updateSurvivors(dt, worldState) {
           else if (t.structureType === 'tyrewall') built = buildTyreWall(t.tx, t.tz, t.rotY || 0, t.buildingId);
           else if (t.structureType === 'farm') built = buildFarmAndWater(t.tx, t.tz, t.buildingId);
           if (built) {
+            incStat('structuresBuilt', s.name);
             logEvent(`${s.name} built ${built.name}!`, 'build');
             const bwPos = tileToWorld(built.tx, built.tz);
             reportDirectorEvent('build_done', 74, { subject: s, targetPos: bwPos, captionTitle: `${s.name} BUILDING`, captionSub: `Built ${built.name}` });
@@ -1752,6 +1825,8 @@ function updateSurvivors(dt, worldState) {
         if (s.workTimer >= 3.8) {
           if (chopTreeAt(tree)) {
             s.inventory.wood = (s.inventory.wood || 0) + 3;
+            incStat('chops', s.name, 1);
+            incStat('woodGathered', s.name, 3);
             spawnArmorDebris(tree.wx, tree.wz, 0x8a6139, 5);
             logEvent(`${s.name} chopped down a tree (+3 Wood)!`, 'loot');
             recordMemoryEvent(s, 'Chopped down a tree with Fire Axe (+3 wood).');
@@ -1799,6 +1874,7 @@ function updateSurvivors(dt, worldState) {
           consumeResources(s, { wood: 1 });
           const bonus = homeBase ? (homeBase.baseLevel - 1) * 40 : 0;
           createOrRepairBarricade(act.target.obj, act.target.kind, bonus);
+          incStat('structuresBuilt', s.name);
           const bName = buildings[act.target.obj.buildingId].name;
           logEvent(`${s.name} barricaded a ${act.target.kind} at ${bName}.`, 'build');
           playSound('hammer');
@@ -1864,24 +1940,30 @@ function updateSurvivors(dt, worldState) {
           }
           continue;
         }
+        // === FIX_V099_7_SLEEP_LOOP === (Log sleep once per night & record bed telemetry!)
         bed.occupantId = s.id;
         s.sleepingBed = bed;
         s.conversationAwakeTimer = 0;
-        logEvent(`${s.name} went to sleep indoors at ${buildings[bed.buildingId].name} (${bed.quality} bed).`);
+        const sleepNightNum = hour < 12 ? Math.max(1, dayCount - 1) : dayCount;
+        recordSleepNight(s.name, sleepNightNum, true);
+        if (s.lastSleepLogNight !== sleepNightNum) {
+          s.lastSleepLogNight = sleepNightNum;
+          logEvent(`${s.name} went to sleep indoors at ${buildings[bed.buildingId].name} (${bed.quality} bed).`);
+        }
       }
       s.rig.root.position.set(bPos.x, 0.56, bPos.z + 0.55);
       s.rig.root.rotation.y = 0;
       animateSurvivorRig(s, 'sleep', dt);
 
-      const recoverRate = bed.quality === 'hotel' ? 6.8 : 3.8;
+      const recoverRate = bed.quality === 'hotel' ? 6.8 : 4.2;
       const healRate = bed.quality === 'hotel' ? 2.2 : 1.0;
       s.energy = clamp(s.energy + dt * recoverRate, 0, 100);
       if (s.hunger > 25 && s.thirst > 25) s.health = clamp(s.health + dt * healRate, 0, 100);
 
-      // === FIX_V097_1_SLEEP_REFLEX === (Sleep in bed until energy >= 70 unless an intruder is inside, base is breached while rested, or starving/dehydrating!)
+      // === FIX_V099_7_SLEEP_LOOP === (Stay asleep until energy >= 75/dawn — never bounce at 50 energy from outside gate banging!)
       const intruder = findZombieInsideBuilding(bed.buildingId);
-      const baseAttacked = Boolean(homeBase && bed.buildingId === homeBase.id && s.energy >= 50 && findZombieAttackingBase());
-      const restedForDay = !isNight && s.energy >= 70;
+      const baseAttacked = Boolean(homeBase && bed.buildingId === homeBase.id && s.energy >= 75 && findZombieAttackingBase());
+      const restedForDay = !isNight && s.energy >= 75;
       const fullyRestedNight = isNight && s.energy >= 95;
       const urgentNeed = s.hunger < 12 || s.thirst < 12;
       const wakeUp = Boolean(intruder || baseAttacked || restedForDay || fullyRestedNight || urgentNeed);
@@ -2008,4 +2090,4 @@ function updateSurvivors(dt, worldState) {
   }
 }
 
-export { damp, spawnStrangerSurvivor, findBestAvailableBed, findNearestSupply, findNearestZombie, findTeammateNeedingHeal, findZombieAttackingBase, findZombieInsideBuilding, getInventoryCount, hurtSurvivor, isSurvivorInSafeBase, survivorHasSurplusForBase, survivorNeedsFromBaseStash, survivors, updateProjectiles, updateSurvivors };
+export { damp, spawnStrangerSurvivor, findBestAvailableBed, findNearestSupply, findNearestZombie, findTeammateNeedingHeal, findZombieAttackingBase, findZombieInsideBuilding, getInventoryCount, hurtSurvivor, isItemBlacklisted, isSurvivorInSafeBase, isTargetKeyBlacklisted, survivorHasSurplusForBase, survivorNeedsFromBaseStash, survivors, updateProjectiles, updateSurvivors };
