@@ -36,8 +36,14 @@ function initSurvivorMemory(s) {
     events: [],          // rolling last ~30 routine event strings
     keyEvents: [],       // PERMANENT major events (betrayals, thefts, attacks, saves, witnesses) — never overwritten!
     recentHeard: [],     // { speaker, text, gameSec, stamp } — auto-expires after 2 in-game hours!
+    // === FIX_V0914_1_KNOWN_TOWN_LANDMARKS === (Survivors know core landmarks of their own town from Day 1; outer districts like Fort Echo Army Base stay hidden for scouting!)
     knownPlaces: {
-      'Maple House': 'Our starter shelter & Base Crate in Maple Suburb.'
+      'Maple House': 'Our starter shelter & Base Crate in Maple Suburb.',
+      'Grocery Store': 'Downtown (north) — food and water shelves.',
+      'Hardware Store': 'Downtown (northeast) — Fire Axes (chop trees for wood!), concrete bags & loose wood.',
+      'Pharmacy': 'Downtown (northeast) — bandages, flares & occasional antibiotics.',
+      'Police Station': 'North of Maple Suburb — pistols, ammo, Police Vests & locked steel armoury.',
+      'St. Jude Hospital': 'Northwest of town — ANTIBIOTICS (only infection cure!) & bandages (zombies inside).'
     },
     discoveredBuildingIds: new Set(),
     exploredDirs: new Set(),

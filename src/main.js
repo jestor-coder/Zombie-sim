@@ -177,7 +177,7 @@ async function startSimulation() {
   });
   initTelemetryExportButton();
   updateAIStatusHUD();
-  logEvent(`Zombie Survival Sim v0.9.13 — Pure AI Sandbox (seed ${SEED}, Day ${START_DAY}).`);
+  logEvent(`Zombie Survival Sim v0.9.14 — Pure AI Sandbox (seed ${SEED}, Day ${START_DAY}).`);
   logEvent('Goal: Survive until Day 30 Rescue Helicopter! Wood → Concrete → Steel.', 'build');
 
   await preloadAllModels();

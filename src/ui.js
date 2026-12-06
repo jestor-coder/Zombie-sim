@@ -94,6 +94,15 @@ function makeDefaultAISettings() {
       xai: '',
       deepseek: ''
     },
+    // === FIX_V0914_3_AI_MODEL_UI_FIX === (Store per-provider default models so switching Section 1 provider never loses a saved model!)
+    providerModels: {
+      gemini: AI_PROVIDERS.gemini.defaultModel,
+      groq: AI_PROVIDERS.groq.defaultModel,
+      openrouter: AI_PROVIDERS.openrouter.defaultModel,
+      openai: AI_PROVIDERS.openai.defaultModel,
+      xai: AI_PROVIDERS.xai.defaultModel,
+      deepseek: AI_PROVIDERS.deepseek.defaultModel
+    },
     survivorAI: {
       Rex:       { provider: 'default', model: '' },
       Maya:      { provider: 'default', model: '' },
@@ -129,13 +138,17 @@ function loadAISettings() {
         }
       }
     }
+    const provModels = { ...def.providerModels, ...(parsed.providerModels || {}) };
+    const topModel = typeof parsed.model === 'string' && parsed.model.trim() ? parsed.model.trim() : provModels[provider];
+    provModels[provider] = topModel;
     const cooldownSec = Math.max(6, Math.min(120, Number(parsed.cooldownSec) || AI_DEFAULT_COOLDOWN_SEC));
     return {
       enabled: Boolean(parsed.enabled),
       provider,
-      model: typeof parsed.model === 'string' && parsed.model.trim() ? parsed.model.trim() : AI_PROVIDERS[provider].defaultModel,
+      model: topModel,
       apiKey: keys[provider] || '',
       providerKeys: keys,
+      providerModels: provModels,
       survivorAI: survAI,
       cooldownSec
     };
@@ -180,9 +193,11 @@ function getSurvivorAIConfig(survivorName) {
   }
 
   const pMeta = AI_PROVIDERS[prov] || AI_PROVIDERS.gemini;
-  const model = (assign.provider === prov && assign.model)
+  // === FIX_V0914_3_AI_MODEL_UI_FIX === (Honor survivor model box for both explicit provider and 'default', plus per-provider saved defaults!)
+  const assignMatchesProv = assign.provider === prov || assign.provider === 'default';
+  const model = (assignMatchesProv && assign.model)
     ? assign.model
-    : (prov === cfg.provider && cfg.model ? cfg.model : pMeta.defaultModel);
+    : ((cfg.providerModels && cfg.providerModels[prov]) || (prov === cfg.provider && cfg.model) || pMeta.defaultModel);
 
   return {
     enabled: Boolean(cfg.enabled && apiKey.length >= 8),
@@ -201,15 +216,19 @@ function saveAISettings(next) {
   for (const k of Object.keys(keys)) {
     keys[k] = typeof keys[k] === 'string' ? keys[k].trim() : '';
   }
+  const provModels = { ...def.providerModels, ...(cachedAISettings.providerModels || {}), ...(next.providerModels || {}) };
+  const cleanModel = (next.model || '').trim() || provModels[provider] || AI_PROVIDERS[provider].defaultModel;
+  provModels[provider] = cleanModel;
   const survAI = { ...def.survivorAI, ...(next.survivorAI || {}) };
   const anyKey = Object.values(keys).some((v) => v.length >= 8);
 
   cachedAISettings = {
     enabled: anyKey ? Boolean(next.enabled) : false,
     provider,
-    model: (next.model || '').trim() || AI_PROVIDERS[provider].defaultModel,
+    model: cleanModel,
     apiKey: keys[provider] || '',
     providerKeys: keys,
+    providerModels: provModels,
     survivorAI: survAI,
     cooldownSec: Math.max(6, Math.min(120, Number(next.cooldownSec) || AI_DEFAULT_COOLDOWN_SEC))
   };
@@ -248,6 +267,7 @@ const aiClearBtnEl = document.getElementById('ai-clear-btn');
 
 // Working draft of keys while modal is open so switching providers in dropdown saves each key cleanly!
 let modalDraftKeys = { ...cachedAISettings.providerKeys };
+let modalDraftModels = { ...(cachedAISettings.providerModels || {}) };
 
 function renderSavedKeyBadges() {
   if (!aiSavedBadgesEl) return;
@@ -287,8 +307,10 @@ function openAIModal() {
   ensureAudio();
   const cfg = cachedAISettings;
   modalDraftKeys = { ...cfg.providerKeys };
+  modalDraftModels = { ...(cfg.providerModels || {}) };
+  lastSelectedProvider = cfg.provider;
   if (aiProviderEl) aiProviderEl.value = cfg.provider;
-  if (aiModelEl) aiModelEl.value = cfg.model;
+  if (aiModelEl) aiModelEl.value = modalDraftModels[cfg.provider] || cfg.model;
   if (aiKeyInputEl) {
     aiKeyInputEl.value = modalDraftKeys[cfg.provider] || '';
     aiKeyInputEl.type = 'password';
@@ -328,13 +350,14 @@ if (aiBackdropEl) {
 let lastSelectedProvider = cachedAISettings.provider;
 if (aiProviderEl) {
   aiProviderEl.addEventListener('change', () => {
-    // Save whatever was typed for the previous provider into modalDraftKeys before switching!
-    if (aiKeyInputEl && lastSelectedProvider) {
-      modalDraftKeys[lastSelectedProvider] = aiKeyInputEl.value.trim();
+    // Save whatever was typed for the previous provider into modalDraftKeys & modalDraftModels before switching!
+    if (lastSelectedProvider) {
+      if (aiKeyInputEl) modalDraftKeys[lastSelectedProvider] = aiKeyInputEl.value.trim();
+      if (aiModelEl && aiModelEl.value.trim()) modalDraftModels[lastSelectedProvider] = aiModelEl.value.trim();
     }
     const nextProv = aiProviderEl.value;
     lastSelectedProvider = nextProv;
-    if (aiModelEl && AI_PROVIDERS[nextProv]) aiModelEl.value = AI_PROVIDERS[nextProv].defaultModel;
+    if (aiModelEl && AI_PROVIDERS[nextProv]) aiModelEl.value = modalDraftModels[nextProv] || AI_PROVIDERS[nextProv].defaultModel;
     if (aiKeyInputEl) aiKeyInputEl.value = modalDraftKeys[nextProv] || '';
     renderSavedKeyBadges();
   });
@@ -348,14 +371,20 @@ if (aiKeyInputEl) {
   });
 }
 
-// Auto-fill default model when changing a survivor's assigned provider
+// === FIX_V0914_3_AI_MODEL_UI_FIX === (Only auto-fill survivor model if box is empty or holds a different provider's default — never wipe custom models!)
+const ALL_PROVIDER_DEFAULTS = new Set(Object.values(AI_PROVIDERS).map((p) => p.defaultModel));
 for (const slot of SURVIVOR_SLOTS) {
   const pEl = document.getElementById(`ai-surv-prov-${slot}`);
   const mEl = document.getElementById(`ai-surv-mod-${slot}`);
   if (pEl && mEl) {
     pEl.addEventListener('change', () => {
       const p = pEl.value;
-      mEl.value = p === 'default' ? '' : (AI_PROVIDERS[p]?.defaultModel || '');
+      const cur = mEl.value.trim();
+      if (p === 'default') {
+        if (ALL_PROVIDER_DEFAULTS.has(cur)) mEl.value = '';
+      } else if (!cur || ALL_PROVIDER_DEFAULTS.has(cur)) {
+        mEl.value = modalDraftModels[p] || AI_PROVIDERS[p]?.defaultModel || '';
+      }
     });
   }
 }
@@ -383,20 +412,27 @@ if (aiSaveBtnEl) {
       };
     }
 
+    if (aiModelEl && aiModelEl.value.trim()) modalDraftModels[prov] = aiModelEl.value.trim();
     const anyKey = Object.values(modalDraftKeys).some((v) => v.length >= 8);
     saveAISettings({
       provider: prov,
       model: aiModelEl ? aiModelEl.value : AI_PROVIDERS[prov].defaultModel,
       providerKeys: modalDraftKeys,
+      providerModels: modalDraftModels,
       survivorAI,
       cooldownSec: aiCooldownEl ? Number(aiCooldownEl.value) : AI_DEFAULT_COOLDOWN_SEC,
       enabled: anyKey ? Boolean(aiEnabledEl && aiEnabledEl.checked) : false
     });
     renderSavedKeyBadges();
     if (aiTestMsgEl) {
-      aiTestMsgEl.textContent = anyKey
-        ? 'Saved locally to this phone! Multi-AI brains ready.'
-        : 'Saved (enter at least 1 API key to enable Live AI).';
+      if (anyKey) {
+        const r = getSurvivorAIConfig('Rex');
+        const m = getSurvivorAIConfig('Maya');
+        const c = getSurvivorAIConfig('Cole');
+        aiTestMsgEl.textContent = `Saved! Rex:${r.model} · Maya:${m.model} · Cole:${c.model}`;
+      } else {
+        aiTestMsgEl.textContent = 'Saved (enter at least 1 API key to enable Live AI).';
+      }
     }
     playSound('loot');
   });

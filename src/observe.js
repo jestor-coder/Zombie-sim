@@ -108,8 +108,12 @@ function buildPriorityWeightsLine(s, worldState, visZ, closestZ, closestZD, chop
     if ((s.inventory.antibiotics || 0) > 0) {
       pressures.push({ w: 99, text: `CRITICAL (99): YOU ARE INFECTED — antibiotics in bag NOT used yet! Call use("antibiotics") NOW!` });
     } else {
-      const infW = remH < 6 ? 97 : remH < 12 ? 86 : 72;
-      pressures.push({ w: infW, text: `${infW >= 90 ? 'CRITICAL' : 'HIGH'} (${infW}): INFECTED (${remH.toFixed(0)}h until turning) — find antibiotics at St. Jude Hospital!` });
+      // === FIX_V0914_2_INFECTION_OVERRIDES_DUSK === (Infection always outranks dusk/chores — send them straight to Base Crate or St. Jude Hospital!)
+      const infW = remH < 8 ? 99 : 98;
+      const abHint = (baseStash.antibiotics || 0) > 0
+        ? 'Base Crate has antibiotics — take_stash("antibiotics") & use("antibiotics") NOW!'
+        : 'move_to("St. Jude Hospital") -> search("St. Jude Hospital") -> use("antibiotics") NOW (overrides dusk)!';
+      pressures.push({ w: infW, text: `CRITICAL (${infW}): INFECTED (${remH.toFixed(0)}h left) — ${abHint}` });
     }
   }
 
@@ -171,7 +175,8 @@ function buildPriorityWeightsLine(s, worldState, visZ, closestZ, closestZD, chop
   // === FIX_V098_1_RETURN_BEFORE_DUSK === (Real distance-aware departure timer: hoursToBase = dist / 34 tiles/h!)
   const curT = worldToTile(s.x, s.z);
   const inHomeBase = Boolean(homeBase && buildingGrid[curT.tz][curT.tx] === homeBase.id);
-  if (homeBase && !inHomeBase) {
+  // === FIX_V0914_2_INFECTION_OVERRIDES_DUSK === (Never pull an infected survivor away from getting antibiotics at dusk!)
+  if (homeBase && !inHomeBase && !s.infected) {
     const bPos = tileToWorld(homeBase.centerTile.tx, homeBase.centerTile.tz);
     const distToBase = Math.hypot(s.x - bPos.x, s.z - bPos.z);
     const hoursToBase = distToBase / 34;

@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <link rel="manifest" href="./manifest.json" />
 <link rel="stylesheet" href="./styles/main.css" />
-<title>Zombie Survival Sim v0.9.13 — Pure AI Sandbox</title>
+<title>Zombie Survival Sim v0.9.14 — Pure AI Sandbox</title>
 <script type="importmap">
 {
   "imports": {
@@ -132,7 +132,17 @@
       </select>
 
       <label class="aim-label" for="ai-model">Default Model for Selected Provider</label>
-      <input id="ai-model" class="aim-input" type="text" value="gemini-flash-lite-latest" autocomplete="off" spellcheck="false" />
+      <input id="ai-model" class="aim-input" type="text" list="ai-model-presets" value="gemini-flash-lite-latest" autocomplete="off" spellcheck="false" />
+      <!-- === FIX_V0914_3_AI_MODEL_UI_FIX === (Tap-to-pick model presets on mobile — no manual typing!) -->
+      <datalist id="ai-model-presets">
+        <option value="gemini-flash-lite-latest"></option>
+        <option value="gemini-2.5-flash"></option>
+        <option value="gemini-3.5-flash-lite"></option>
+        <option value="llama-3.3-70b-versatile"></option>
+        <option value="llama-3.1-8b-instant"></option>
+        <option value="openai/gpt-oss-120b"></option>
+        <option value="openai/gpt-oss-20b"></option>
+      </datalist>
 
       <label class="aim-label" for="ai-key-input">API Key for Selected Provider</label>
       <div class="aim-key-row">
@@ -142,10 +152,10 @@
 
       <div class="aim-divider">2. Assign Different AI Per Survivor (Optional)</div>
       <div class="aim-surv-grid">
-        <div class="aim-surv-row"><span class="aim-s-name" style="color:#ff7a8a;">Rex</span><select id="ai-surv-prov-Rex" class="aim-mini-sel"><option value="default">Default</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option><option value="openai">OpenAI</option><option value="xai">Grok</option><option value="deepseek">DeepSeek</option></select><input id="ai-surv-mod-Rex" class="aim-mini-in" type="text" placeholder="model (auto)" spellcheck="false" /></div>
-        <div class="aim-surv-row"><span class="aim-s-name" style="color:#68e8b8;">Maya</span><select id="ai-surv-prov-Maya" class="aim-mini-sel"><option value="default">Default</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option><option value="openai">OpenAI</option><option value="xai">Grok</option><option value="deepseek">DeepSeek</option></select><input id="ai-surv-mod-Maya" class="aim-mini-in" type="text" placeholder="model (auto)" spellcheck="false" /></div>
-        <div class="aim-surv-row"><span class="aim-s-name" style="color:#ffd966;">Cole</span><select id="ai-surv-prov-Cole" class="aim-mini-sel"><option value="default">Default</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option><option value="openai">OpenAI</option><option value="xai">Grok</option><option value="deepseek">DeepSeek</option></select><input id="ai-surv-mod-Cole" class="aim-mini-in" type="text" placeholder="model (auto)" spellcheck="false" /></div>
-        <div class="aim-surv-row"><span class="aim-s-name" style="color:#c59cff;">Others</span><select id="ai-surv-prov-Strangers" class="aim-mini-sel"><option value="default">Default</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option><option value="openai">OpenAI</option><option value="xai">Grok</option><option value="deepseek">DeepSeek</option></select><input id="ai-surv-mod-Strangers" class="aim-mini-in" type="text" placeholder="model (auto)" spellcheck="false" /></div>
+        <div class="aim-surv-row"><span class="aim-s-name" style="color:#ff7a8a;">Rex</span><select id="ai-surv-prov-Rex" class="aim-mini-sel"><option value="default">Default</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option><option value="openai">OpenAI</option><option value="xai">Grok</option><option value="deepseek">DeepSeek</option></select><input id="ai-surv-mod-Rex" class="aim-mini-in" type="text" list="ai-model-presets" placeholder="model (auto)" spellcheck="false" /></div>
+        <div class="aim-surv-row"><span class="aim-s-name" style="color:#68e8b8;">Maya</span><select id="ai-surv-prov-Maya" class="aim-mini-sel"><option value="default">Default</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option><option value="openai">OpenAI</option><option value="xai">Grok</option><option value="deepseek">DeepSeek</option></select><input id="ai-surv-mod-Maya" class="aim-mini-in" type="text" list="ai-model-presets" placeholder="model (auto)" spellcheck="false" /></div>
+        <div class="aim-surv-row"><span class="aim-s-name" style="color:#ffd966;">Cole</span><select id="ai-surv-prov-Cole" class="aim-mini-sel"><option value="default">Default</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option><option value="openai">OpenAI</option><option value="xai">Grok</option><option value="deepseek">DeepSeek</option></select><input id="ai-surv-mod-Cole" class="aim-mini-in" type="text" list="ai-model-presets" placeholder="model (auto)" spellcheck="false" /></div>
+        <div class="aim-surv-row"><span class="aim-s-name" style="color:#c59cff;">Others</span><select id="ai-surv-prov-Strangers" class="aim-mini-sel"><option value="default">Default</option><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option><option value="openai">OpenAI</option><option value="xai">Grok</option><option value="deepseek">DeepSeek</option></select><input id="ai-surv-mod-Strangers" class="aim-mini-in" type="text" list="ai-model-presets" placeholder="model (auto)" spellcheck="false" /></div>
       </div>
 
       <div class="aim-two-col">

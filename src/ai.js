@@ -874,8 +874,8 @@ function choosePureReflexAction(s, worldState = null) {
         return { type: 'sleep', target: bed };
       }
     }
-    // === FIX_V098_1_RETURN_BEFORE_DUSK & FIX_V097_4_BASE_DEFENSE_AND_REPAIR === (If hour>=16.5 & >40 tiles from base, or 19:00+ dusk, default idle action to goto Maple House!)
-    if (homeBase && !isSurvivorInSafeBase(s) && !findNearestZombie(s.x, s.z, 8, false)) {
+    // === FIX_V098_1_RETURN_BEFORE_DUSK & FIX_V0914_2_INFECTION_OVERRIDES_DUSK === (Skip dusk return reflex if infected!)
+    if (homeBase && !s.infected && !isSurvivorInSafeBase(s) && !findNearestZombie(s.x, s.z, 8, false)) {
       const bPos = tileToWorld(homeBase.centerTile.tx, homeBase.centerTile.tz);
       const distBase = Math.hypot(s.x - bPos.x, s.z - bPos.z);
       if ((h >= 16.5 && h < 21 && distBase > 40) || (h >= 19 && h < 21)) {
@@ -971,7 +971,8 @@ function tickAIBrain(_dt, worldState) {
     }
 
     // 3. Hard plan-breaker: dusk (~17:30) while outdoors away from Maple House (once per day!)
-    if (aiActive && homeBase && !isSurvivorInSafeBase(s) && hNow >= 17.5 && hNow < 19.5 && s.lastDuskBreakDay !== dayCount) {
+    // === FIX_V0914_2_INFECTION_OVERRIDES_DUSK === (Never abort an infected survivor's hospital run at dusk!)
+    if (aiActive && homeBase && !s.infected && !isSurvivorInSafeBase(s) && hNow >= 17.5 && hNow < 19.5 && s.lastDuskBreakDay !== dayCount) {
       s.lastDuskBreakDay = dayCount;
       interruptSurvivorAI(s, 'dusk approaching (17:30) — plan return to Maple House!', { keepPath: false, hardBreak: true });
     }

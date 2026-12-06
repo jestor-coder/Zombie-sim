@@ -20,7 +20,7 @@ let _camWallLastLogMs = 0;
 let _lastSimGameSec = -1;
 
 const simStats = {
-  version: 'v0.9.13',
+  version: 'v0.9.14',
   day: 1,
   gameHour: 8,
   realSeconds: 0,
