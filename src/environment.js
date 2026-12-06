@@ -7,7 +7,7 @@ import { baseStash, homeBase } from './base.js';
 import { damp, getInventoryCount, survivors } from './survivors.js';
 import { zombies } from './zombies.js';
 import { clockTextEl, countsPillEl, logEvent, phaseDotEl } from './ui.js';
-import { formatSurvivorTag, reportDirectorEvent, resolveCameraObstruction, showDayTitleCard, storyMode } from './cinematics.js';
+import { clampCameraOutOfWalls, formatSurvivorTag, reportDirectorEvent, resolveCameraObstruction, showDayTitleCard, storyMode } from './cinematics.js';
 
 // === DAY/NIGHT ===
 const hemiLight = new THREE.HemisphereLight(0xbbe0ff, 0x3b4a33, 0.75);
@@ -283,9 +283,12 @@ function updateCamera(dt) {
   const desiredCamZ = camState.target.z + Math.cos(camState.curFollowYaw) * horiz;
 
   const safePos = resolveCameraObstruction(camState.target.x, headY, camState.target.z, clamp(desiredCamX, -84, 84), Math.max(1.8, camY), clamp(desiredCamZ, -84, 84));
-  camera.position.x = damp(camera.position.x, safePos.x, 10, dt);
-  camera.position.y = damp(camera.position.y, safePos.y, 10, dt);
-  camera.position.z = damp(camera.position.z, safePos.z, 10, dt);
+  const nextX = damp(camera.position.x, safePos.x, 10, dt);
+  const nextY = damp(camera.position.y, safePos.y, 10, dt);
+  const nextZ = damp(camera.position.z, safePos.z, 10, dt);
+  // === FIX_V0911_2_CAMERA_WALL === (Re-clamp post-damp camera so Follow Cam never drags through wall tiles!)
+  const finalCam = clampCameraOutOfWalls(camState.target.x, headY, camState.target.z, nextX, nextY, nextZ, false);
+  camera.position.set(finalCam.x, finalCam.y, finalCam.z);
   camera.up.set(0, 1, 0);
   camera.lookAt(camState.lookTarget);
 

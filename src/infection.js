@@ -146,7 +146,7 @@ function updateInfections(dt, allSurvivors, spawnTurnedZombieFn, onTurnedFn) {
       s.antibioticsHoldGameSec = (s.antibioticsHoldGameSec || 0) + dt * GAME_SECONDS_PER_REAL_SEC;
       if (s.antibioticsHoldGameSec >= 3600) {
         // === FIX_V0910_10_ACTION_OWNER_LADDER === (Antibiotics reflex uses action owner ladder!)
-        if (s.sleepingBed) setSurvivorAction(s, null, ACTION_PRIORITY.REFLEX, 'antibiotics_reflex', { preserveQueue: true });
+        if (s.sleepingBed) setSurvivorAction(s, null, ACTION_PRIORITY.REFLEX, 'antibiotics_reflex', { pausePlan: true });
         cureInfectionWithAntibiotics(s);
         continue;
       }

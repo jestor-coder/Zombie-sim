@@ -659,6 +659,9 @@ function createSurvivorFromDef(def, idx) {
     statsRedrawTimer: 0
   };
   s.actionQueue = [];
+  s.pausedPlan = [];
+  s.currentQueueVerb = null;
+  s.lastDuskBreakDay = -1;
   s.aiNeedsThink = false;
   s.aiInterruptedReason = '';
   s.lastAICallMs = 0;
@@ -1367,7 +1370,7 @@ function updateSurvivors(dt, worldState) {
 
         // === FIX_V0910_10_ACTION_OWNER_LADDER === (Route DANGER_REFLEX through setSurvivorAction at REFLEX priority!)
         if (fleeDest) {
-          escaped = setSurvivorAction(s, { type: 'hide', target: fleeDest }, ACTION_PRIORITY.REFLEX, 'danger_flee');
+          escaped = setSurvivorAction(s, { type: 'hide', target: fleeDest }, ACTION_PRIORITY.REFLEX, 'danger_flee', { pausePlan: true });
         }
         if (escaped) {
           s.dangerReflexCd = 2.0;
@@ -1376,12 +1379,13 @@ function updateSurvivors(dt, worldState) {
           const nowMs = Date.now();
           if (nowMs - (s.lastZombieIntMs || 0) >= 30000) {
             s.lastZombieIntMs = nowMs;
-            interruptSurvivorAI(s, `fleeing ${near8Count} zombie(s) (${Math.round(s.health)} HP) — decide next move!`, { keepPath: true, hardBreak: true });
+            // === FIX_V0911_4_LIVE_AI_PLANS === (DANGER_REFLEX pauses plan & resumes after fleeing unless actually hurt!)
+            recordMemoryEvent(s, `Reflex fled from ${near8Count} zombie(s) (${Math.round(closest6D)}m away); plan paused.`);
           }
         } else if (!isUnarmed && s.shootCooldown <= 0 && s.jamTimer <= 0) {
           // Cornered (or holding indoors at night) and armed -> fight back immediately!
           s.dangerReflexCd = 1.0;
-          setSurvivorAction(s, { type: 'shoot', target: closest6 }, ACTION_PRIORITY.REFLEX, 'danger_fight_cornered', { direct: true, path: [], workTimer: 0 });
+          setSurvivorAction(s, { type: 'shoot', target: closest6 }, ACTION_PRIORITY.REFLEX, 'danger_fight_cornered', { direct: true, path: [], workTimer: 0, pausePlan: true });
         }
       }
     }
@@ -1391,9 +1395,9 @@ function updateSurvivors(dt, worldState) {
       const combatRange = getCombatRange(s, 0);
       const nearby = findNearestZombie(s.x, s.z, Math.max(combatRange, 5.5));
       if (nearby && nearby.dist <= combatRange && s.shootCooldown <= 0 && s.jamTimer <= 0) {
-        setSurvivorAction(s, { type: 'shoot', target: nearby.zombie }, ACTION_PRIORITY.REFLEX, 'self_defense_shoot', { direct: true, path: [], workTimer: 0 });
+        setSurvivorAction(s, { type: 'shoot', target: nearby.zombie }, ACTION_PRIORITY.REFLEX, 'self_defense_shoot', { direct: true, path: [], workTimer: 0, pausePlan: true });
       } else if (nearby && nearby.dist < 4.5 && !isGunWeapon(getBestAvailableWeapon(s, nearby.dist)) && s.action.type !== 'hide') {
-        setSurvivorAction(s, { type: 'shoot', target: nearby.zombie }, ACTION_PRIORITY.REFLEX, 'self_defense_melee', { direct: true, path: [], workTimer: 0 });
+        setSurvivorAction(s, { type: 'shoot', target: nearby.zombie }, ACTION_PRIORITY.REFLEX, 'self_defense_melee', { direct: true, path: [], workTimer: 0, pausePlan: true });
       }
     }
 
@@ -1965,9 +1969,8 @@ function updateSurvivors(dt, worldState) {
           }
           continue;
         }
-        // === FIX_V099_7_SLEEP_LOOP === (Log sleep once per night & record bed telemetry!)
-        bed.occupantId = s.id;
-        s.sleepingBed = bed;
+        // === FIX_V099_7_SLEEP_LOOP & FIX_V0911_5_ACTION_OWNER === (Enter bed via single action owner!)
+        setSurvivorAction(s, s.action, s.actionPriority || ACTION_PRIORITY.REFLEX, 'enter_bed', { enterBed: bed });
         s.conversationAwakeTimer = 0;
         const sleepNightNum = hour < 12 ? Math.max(1, dayCount - 1) : dayCount;
         recordSleepNight(s.name, sleepNightNum, true);

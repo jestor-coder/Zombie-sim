@@ -1,6 +1,7 @@
 import { AI_DEFAULT_COOLDOWN_SEC, AI_PROVIDERS } from './config.js';
 import { ensureAudio, playSound, toggleMuted } from './engine.js';
 import { dayCount, timeOfDaySec } from './environment.js';
+import { recordEventLogLine } from './telemetry.js';
 
 // === UI LOG ===
 const clockTextEl = document.getElementById('clock-text');
@@ -63,9 +64,12 @@ function logEvent(msg, styleClass = '') {
   recentLogTimes.set(msg, nowSec);
   if (recentLogTimes.size > 80) recentLogTimes.clear();
 
+  const stamp = formatTimestamp();
+  // === FIX_V0911_3_LOG_EXPORT === (Archive every event line in memory for one-tap Download Log!)
+  recordEventLogLine(stamp, msg, styleClass);
   const row = document.createElement('div');
   row.className = styleClass ? `log-item ${styleClass}` : 'log-item';
-  row.innerHTML = `<span class="log-time">${formatTimestamp()}&nbsp;&nbsp;</span>${msg}`;
+  row.innerHTML = `<span class="log-time">${stamp}&nbsp;&nbsp;</span>${msg}`;
   eventLogEl.prepend(row);
   while (eventLogEl.children.length > 4) {
     eventLogEl.removeChild(eventLogEl.lastChild);

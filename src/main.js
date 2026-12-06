@@ -1,13 +1,14 @@
-import { DEBUG_MODE, FIXED_DT, SEED, START_DAY } from './config.js';
+import { DEBUG_MODE, FIXED_DT, SEED, START_DAY, worldToTile } from './config.js';
 import { camera, ensureAudio, playSound, renderer, scene } from './engine.js';
-import { STARTER_BASE_NAME, buildings, doors, updateBuildingRoofs, updateDistrictChunks, updateGasCanopyFade } from './world.js';
+import { STARTER_BASE_NAME, TILE_OBSTACLE, TILE_WALL, buildings, doors, mapGrid, updateBuildingRoofs, updateDistrictChunks, updateGasCanopyFade } from './world.js';
+import { TILE_WATER } from './map.js';
 import { supplies } from './supplies.js';
-import { activeFlares, barricades, baseStash, claimHomeBase, homeBase, safeRoadGrid, setBaseSignVisible, structures, updateArmorDebris, updateFlares, updateSparks, updateStructures } from './base.js';
+import { activeFlares, barricades, baseStash, claimHomeBase, homeBase, safeRoadGrid, setBaseSignVisible, structureGrid, structures, updateArmorDebris, updateFlares, updateSparks, updateStructures } from './base.js';
 import { survivors, updateProjectiles, updateSurvivors } from './survivors.js';
 import { clearSurvivorAction, summarizeNightAllSurvivors, tickAIBrain, updateAIStatusHUD } from './ai.js';
 import { getTotalZombieKills, performDawnCleanup, spawnDistrictGarrisons, spawnZombieAtEdge, spawnZombieAtWorld, updateZombies, zombies } from './zombies.js';
 import { camState, currentLampPower, dayCount, setOnDawnCallback, timeOfDaySec, updateCamera, updateDayNight } from './environment.js';
-import { logEvent } from './ui.js';
+import { getAISettings, getSurvivorAIConfig, logEvent } from './ui.js';
 import { preloadAllModels, updateModelMixers } from './modelLoader.js';
 import { directorState, showDayTitleCard, simTimeScale, slowMoTimer, startRollingClipBuffer, storyMode, updateRecordingComposite, updateStoryDirector } from './cinematics.js';
 import { updateSpeechBubbles } from './bubbles.js';
@@ -15,7 +16,7 @@ import { initDiariesDrawerUI, updateOpinionIcons } from './memory.js';
 import { updateInfections } from './infection.js';
 import { checkEpisodeEnd, isEpisodeEnded, showEpisodeDawnCard } from './overlay.js';
 import { checkRandomDayEvent, getActiveEventSummary, getRescueChopperState, updateEvents } from './events.js';
-import { initTelemetryExportButton, updateTelemetryFrame } from './telemetry.js';
+import { initTelemetryExportButton, registerLogContext, updateTelemetryFrame } from './telemetry.js';
 
 // === SPEED_CONTROL === (1x / 2x / 4x simulation speed toggle)
 const SPEED_STEPS = [1, 2, 4];
@@ -158,9 +159,24 @@ function animate(nowMs) {
 async function startSimulation() {
   document.body.classList.add('story-mode');
   initDiariesDrawerUI();
+  // === FIX_V0911_3_LOG_EXPORT === (Register log/detector context before boot log & wire Download Log buttons!)
+  registerLogContext({
+    seed: SEED,
+    getAISettings,
+    getSurvivorAIConfig,
+    getCameraPos: () => camera.position,
+    mapGrid,
+    structureGrid,
+    TILE_WALL,
+    TILE_OBSTACLE,
+    TILE_WATER,
+    worldToTile,
+    survivors,
+    zombies
+  });
   initTelemetryExportButton();
   updateAIStatusHUD();
-  logEvent(`Zombie Survival Sim v0.9.10 — Pure AI Sandbox (seed ${SEED}, Day ${START_DAY}).`);
+  logEvent(`Zombie Survival Sim v0.9.11 — Pure AI Sandbox (seed ${SEED}, Day ${START_DAY}).`);
   logEvent('Goal: Survive until Day 30 Rescue Helicopter! Wood → Concrete → Steel.', 'build');
 
   await preloadAllModels();

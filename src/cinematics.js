@@ -197,7 +197,7 @@ function resolveCameraObstruction(tx, ty, tz, desiredX, desiredY, desiredZ, keep
       sx = tx + ux * pullD;
       sz = tz + uz * pullD;
     }
-    return { x: sx, y: Math.max(desiredY, 5.8), z: sz };
+    return nudgeOutOfWallTile(tx, tz, sx, Math.max(desiredY, 5.8), sz, targetBId);
   }
 
   // Outdoors (including keepOutdoorLow 1.3m fight cam!): raycast from subject to camera and pull forward before any wall/building!
@@ -229,7 +229,54 @@ function resolveCameraObstruction(tx, ty, tz, desiredX, desiredY, desiredZ, keep
       }
     }
   }
-  return { x: safeX, y: safeY, z: safeZ };
+  // === FIX_V0911_2_CAMERA_WALL === (Guarantee final camera tile is NEVER TILE_WALL — nudge toward target or nearest open neighbor!)
+  return nudgeOutOfWallTile(tx, tz, safeX, safeY, safeZ, indoors ? targetBId : -1);
+}
+
+// === FIX_V0911_2_CAMERA_WALL === (Post-lerp wall clamp so smooth damping NEVER drags camera onto a wall tile or inside a building!)
+function nudgeOutOfWallTile(lookX, lookZ, camX, camY, camZ, ignoreBId = -1) {
+  const ct = worldToTile(camX, camZ);
+  if (mapGrid[ct.tz]?.[ct.tx] !== TILE_WALL && (ignoreBId >= 0 || buildingGrid[ct.tz]?.[ct.tx] < 0)) {
+    return { x: camX, y: camY, z: camZ };
+  }
+  const dx = camX - lookX;
+  const dz = camZ - lookZ;
+  const dist = Math.hypot(dx, dz);
+  if (dist > 0.3) {
+    const ux = dx / dist;
+    const uz = dz / dist;
+    for (let step = 0.55; step < dist - 0.5; step += 0.45) {
+      const nx = camX - ux * step;
+      const nz = camZ - uz * step;
+      const nt = worldToTile(nx, nz);
+      if (mapGrid[nt.tz]?.[nt.tx] !== TILE_WALL && (ignoreBId >= 0 || buildingGrid[nt.tz]?.[nt.tx] < 0)) {
+        return { x: nx, y: camY, z: nz };
+      }
+    }
+  }
+  // Fallback: step to nearest cardinal/diagonal non-wall neighbor tile center
+  const offsets = [[1,0],[-1,0],[0,1],[0,-1],[1,1],[-1,1],[1,-1],[-1,-1]];
+  let best = null;
+  let bestD = Infinity;
+  for (const [ox, oz] of offsets) {
+    const ntx = ct.tx + ox;
+    const ntz = ct.tz + oz;
+    if (ntx < 1 || ntz < 1 || ntx >= mapGrid[0].length - 1 || ntz >= mapGrid.length - 1) continue;
+    if (mapGrid[ntz][ntx] === TILE_WALL) continue;
+    if (ignoreBId < 0 && buildingGrid[ntz][ntx] >= 0) continue;
+    const wp = tileToWorld(ntx, ntz);
+    const d = Math.hypot(wp.x - camX, wp.z - camZ);
+    if (d < bestD) { bestD = d; best = wp; }
+  }
+  if (best) return { x: best.x, y: camY, z: best.z };
+  return { x: camX, y: Math.max(camY, 5.8), z: camZ };
+}
+
+function clampCameraOutOfWalls(lookX, lookY, lookZ, camX, camY, camZ, keepOutdoorLow = false) {
+  const res = resolveCameraObstruction(lookX, lookY, lookZ, camX, camY, camZ, keepOutdoorLow);
+  const tTile = worldToTile(lookX, lookZ);
+  const tBId = buildingGrid[tTile.tz]?.[tTile.tx] ?? -1;
+  return nudgeOutOfWallTile(lookX, lookZ, res.x, res.y, res.z, tBId);
 }
 
 // === STORY_MODE_CAMERA_RULES ===
@@ -751,6 +798,11 @@ function updateStoryDirector(dt) {
     ds.curPos.y += (safe.y - ds.curPos.y) * Math.min(1, dt * 3.4);
     ds.curPos.z += (safe.z - ds.curPos.z) * ease;
     ds.curLook.lerp(desired.look, Math.min(1, dt * 5.2));
+    // === FIX_V0911_2_CAMERA_WALL === (Re-clamp post-lerp position so smooth damping never drags camera through a wall tile!)
+    if (ds.shotType !== 'helicopter') {
+      const clamped = clampCameraOutOfWalls(ds.curLook.x, ds.curLook.y, ds.curLook.z, ds.curPos.x, ds.curPos.y, ds.curPos.z, keepOutdoorLow);
+      ds.curPos.set(clamped.x, clamped.y, clamped.z);
+    }
   }
 
   camera.position.copy(ds.curPos);
@@ -1274,7 +1326,7 @@ if (dlAllClipsBtn) {
 }
 
 export {
-  directorState, finalizeRecordingsOnEpisodeEnd, formatSurvivorTag, getLatestSavedClip, hasUnsavedClips,
+  clampCameraOutOfWalls, directorState, finalizeRecordingsOnEpisodeEnd, formatSurvivorTag, getLatestSavedClip, hasUnsavedClips,
   reportDirectorEvent, resolveCameraObstruction, setLiveThoughtFor, showDayTitleCard, simTimeScale,
   slowMoTimer, startRollingClipBuffer, storyMode, triggerClipDownload, triggerSlowMo,
   updateRecordingComposite, updateStoryDirector

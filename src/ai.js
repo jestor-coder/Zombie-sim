@@ -15,7 +15,7 @@ import { addDiaryEntry, hasGrudgeAgainst, recordMemoryEvent, setSurvivorOpinion,
 import { onNoiseEmitted } from './noise.js';
 import { setLiveThoughtFor } from './cinematics.js';
 import { RESCUE_LZ_TILE, getRescueChopperState } from './events.js';
-import { incStat } from './telemetry.js';
+import { incStat, recordAIDebugLine, recordDetectorLine } from './telemetry.js';
 
 // === PURE_SANDBOX_AI_BRAIN ===
 function buildSystemPrompt(name) {
@@ -33,15 +33,16 @@ function buildSystemPrompt(name) {
   );
 }
 
+// === FIX_V0911_4_LIVE_AI_PLANS === (Each Live AI call returns a 3-6 step chained plan executed sequentially with zero extra calls until done or hard-broken!)
 const VERB_SCHEMA_HINT =
   `VERBS: scout(direction:north|east|northeast|northwest|southeast|south|west), move_to(place|survivor|x,z), ` +
   `search(building), pick_up(item), chop_tree, stash(item?), take_stash(item), say(text,to?), shout(text), follow(survivor), ` +
   `inspect(survivor), give(item,to), trade(offer,with), steal(item,from), use(item,target?), eat, drink, heal(self|name), ` +
   `equip(item), attack(target), build(wall|gate|watchtower|spiketrap), upgrade(wall|gate|watchtower), build_road(place), ` +
-  `barricade, repair, craft(wood_armor|steel_armor), break_in(door), flee(where), sleep, drop(item), set_plan(text), write_diary(text), set_opinion(survivor,text,mood), wait.
-` +
-  `Reply ONLY strict JSON (max 3 actions): ` +
-  `{"thought":"your private honest thought","say":"what you say aloud or null","actions":[{"verb":"...","args":{}}],"plan":"short","opinions":{"Name":{"text":"...","mood":"trust|ally|grudge|fear|neutral"}}}`;
+  `barricade, repair, craft(wood_armor|steel_armor), break_in(door), flee(where), sleep, drop(item), set_plan(text), write_diary(text), set_opinion(survivor,text,mood), wait.\n` +
+  `CHAIN 3-6 ACTIONS into a full multi-step plan (example: move_to Red Barn -> search Red Barn -> chop_tree -> chop_tree -> move_to Maple House -> stash). Code executes every step in order without calling you again unless a step fails or an emergency hits.\n` +
+  `Reply ONLY strict JSON (3-6 chained actions): ` +
+  `{"thought":"your private honest thought","say":"what you say aloud or null","diary":"optional short diary line or null","actions":[{"verb":"...","args":{}}],"plan":"short","opinions":{"Name":{"text":"...","mood":"trust|ally|grudge|fear|neutral"}}}`;
 
 // === MULTI_PROVIDER_RATE_LIMITER ===
 let aiCallCount = 0;
@@ -212,6 +213,8 @@ function updateAIStatusHUD() {
 }
 
 function appendDebugLog(title, body) {
+  // === FIX_V0911_3_LOG_EXPORT === (Always record SENT/REPLY/QUEUED/429/FALLBACK/PLAN lines for Download Log!)
+  recordAIDebugLine(title, body);
   if (!DEBUG_MODE) return;
   const panel = document.getElementById('ai-debug-log');
   if (!panel) return;
@@ -250,7 +253,7 @@ async function callProviderOnce(provider, model, apiKey, systemPrompt, userPromp
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: systemPrompt }] },
         contents: [{ parts: [{ text: userPrompt }] }],
-        generationConfig: { maxOutputTokens: 320, temperature: 0.72, responseMimeType: 'application/json' }
+        generationConfig: { maxOutputTokens: 480, temperature: 0.72, responseMimeType: 'application/json' }
       })
     });
     if (!res.ok) {
@@ -276,7 +279,7 @@ async function callProviderOnce(provider, model, apiKey, systemPrompt, userPromp
   }
   const payload = {
     model,
-    max_tokens: provider === 'groq' ? 700 : 320,
+    max_tokens: provider === 'groq' ? 900 : 480,
     temperature: 0.72,
     messages: [
       { role: 'system', content: systemPrompt },
@@ -467,16 +470,25 @@ function processAllProviderQueues(worldState) {
               setSurvivorOpinion(s, k, v);
             }
           }
+          // === FIX_V0911_4_LIVE_AI_PLANS & FIX_V0911_5_ACTION_OWNER === (Optional inline diary + 3-6 chained actions via setSurvivorAction + PLAN debug log!)
+          if (parsed.diary && typeof parsed.diary === 'string' && parsed.diary.trim().toLowerCase() !== 'null') {
+            addDiaryEntry(s, worldState.dayCount || dayCount, parsed.diary);
+          }
           if (parsed.say && typeof parsed.say === 'string' && parsed.say.trim().toLowerCase() !== 'null') {
             deliverSpeech(s, parsed.say, false, null, (listener, reason, opts) => interruptSurvivorAI(listener, reason, opts), s.lastThought);
           }
           if (Array.isArray(parsed.actions) && parsed.actions.length > 0) {
-            const filtered = parsed.actions.slice(0, 3);
-            const hasSubstantiveAction = filtered.some((a) => a && a.verb && !['say', 'shout', 'wait', 'set_plan', 'set_opinion'].includes(String(a.verb).toLowerCase()));
-            if (s.action && hasSubstantiveAction && s.action.type !== 'shoot' && s.action.type !== 'approach_verb') {
-              clearSurvivorAction(s);
+            const filtered = parsed.actions.filter((a) => a && typeof a.verb === 'string').slice(0, 6);
+            if (filtered.length > 0) {
+              const planSummary = filtered.map((a) => {
+                const argVal = a.args ? (a.args.place || a.args.building || a.args.item || a.args.target || a.args.type || a.args.direction || '') : '';
+                return argVal ? `${a.verb}(${argVal})` : a.verb;
+              }).join(' -> ');
+              appendDebugLog(`PLAN → ${s.name} [${sCfg.shortLabel}] (${filtered.length} steps)`, planSummary);
+              const hasSubstantiveAction = filtered.some((a) => !['say', 'shout', 'wait', 'set_plan', 'set_opinion', 'write_diary'].includes(String(a.verb).toLowerCase()));
+              const keepActive = !hasSubstantiveAction || Boolean(s.action && (s.action.type === 'shoot' || s.action.type === 'approach_verb'));
+              setSurvivorAction(s, null, ACTION_PRIORITY.BRAIN, 'ai_plan_received', { setQueue: filtered, keepActive });
             }
-            s.actionQueue = filtered;
           }
         })
         .catch((err) => {
@@ -528,7 +540,9 @@ function processAllProviderQueues(worldState) {
   }
 }
 
-// === FIX_V0910_10_ACTION_OWNER_LADDER === (Single owner for s.action / s.path / s.actionQueue / s.sleepingBed with strict priority ladder: REFLEX > QUEUE > BRAIN!)
+// === FIX_V0910_10_ACTION_OWNER_LADDER & FIX_V0911_5_ACTION_OWNER ===
+// SINGLE owner of s.action / s.path / s.actionQueue / s.sleepingBed / s.pausedPlan!
+// Strict ladder: REFLEX (3, can pause/override) > QUEUE (2, active multi-step plan) > BRAIN (1, new plan)
 const ACTION_PRIORITY = {
   BRAIN: 1,
   QUEUE: 2,
@@ -551,10 +565,68 @@ function releaseActionReservations(s) {
 
 function setSurvivorAction(s, act, priority = ACTION_PRIORITY.BRAIN, reason = '', opts = {}) {
   if (!s) return false;
+
+  // 1. Bed-entry transition (owned exclusively here so no other module writes s.sleepingBed!)
+  if (opts.enterBed) {
+    opts.enterBed.occupantId = s.id;
+    s.sleepingBed = opts.enterBed;
+    return true;
+  }
+
+  // 2. Setting a new multi-step plan queue from Live AI
+  if (Array.isArray(opts.setQueue)) {
+    if (!opts.keepActive && s.action) {
+      releaseActionReservations(s);
+      if (s.sleepingBed) {
+        s.sleepingBed.occupantId = -1;
+        s.sleepingBed = null;
+        if (s.rig?.zzzSprite) s.rig.zzzSprite.visible = false;
+        if (s.rig?.root) s.rig.root.position.set(s.x, 0.06, s.z);
+      }
+      s.action = null;
+      s.actionPriority = 0;
+      s.currentQueueVerb = null;
+      s.targetBuildingId = -1;
+      s.path = [];
+      s.pathIndex = 0;
+      s.workTimer = 0;
+    }
+    s.actionQueue = opts.setQueue.slice(0, 6);
+    s.pausedPlan = [];
+    return true;
+  }
+
+  // 3. Resuming a reflex-paused plan
+  if (opts.resumePlan) {
+    if (!s.pausedPlan || s.pausedPlan.length === 0) return false;
+    s.actionQueue = s.pausedPlan.slice(0, 6);
+    s.pausedPlan = [];
+    recordMemoryEvent(s, `Resumed paused plan (${s.actionQueue.length} step(s) left).`);
+    return true;
+  }
+
   const curPrio = s.action ? (s.actionPriority || ACTION_PRIORITY.BRAIN) : 0;
 
-  // Clearing action (act === null)
+  // Helper: stash remaining plan when a reflex pauses it (instead of wiping!)
+  const stashPlanIfRequested = () => {
+    if (!opts.pausePlan) return;
+    const saved = [];
+    if (s.currentQueueVerb && s.action && s.actionPriority === ACTION_PRIORITY.QUEUE) {
+      saved.push(s.currentQueueVerb);
+    }
+    if (Array.isArray(s.actionQueue) && s.actionQueue.length > 0) {
+      for (const qv of s.actionQueue) saved.push(qv);
+    }
+    if (saved.length > 0) {
+      s.pausedPlan = saved.slice(0, 6);
+      s.actionQueue = [];
+      s.currentQueueVerb = null;
+    }
+  };
+
+  // 4. Clearing action (act === null)
   if (!act) {
+    stashPlanIfRequested();
     releaseActionReservations(s);
     if (s.sleepingBed) {
       s.sleepingBed.occupantId = -1;
@@ -564,8 +636,10 @@ function setSurvivorAction(s, act, priority = ACTION_PRIORITY.BRAIN, reason = ''
       if (opts.sleepCooldown) s.sleepCooldown = opts.sleepCooldown;
     }
     if (opts.clearQueue) s.actionQueue = [];
+    if (opts.clearPausedPlan || opts.hardBreak) s.pausedPlan = [];
     s.action = null;
     s.actionPriority = 0;
+    s.currentQueueVerb = null;
     s.targetBuildingId = -1;
     s.path = [];
     s.pathIndex = 0;
@@ -573,12 +647,26 @@ function setSurvivorAction(s, act, priority = ACTION_PRIORITY.BRAIN, reason = ''
     return true;
   }
 
-  // Respect priority ladder: lower priority never clobbers a higher-priority active action unless forced
+  // 5. Respect priority ladder: lower priority never clobbers a higher-priority active action unless forced
   if (s.action && !opts.force && priority < curPrio) {
     return false;
   }
 
-  // If overriding an active action, release old reservations & bed cleanly
+  // 6. Compute path BEFORE mutating active state (except direct instant/combat actions)
+  let resolvedPath = [];
+  let resolvedWorkTimer = 0;
+  if (opts.direct) {
+    resolvedPath = Array.isArray(opts.path) ? opts.path : [];
+    resolvedWorkTimer = opts.workTimer !== undefined ? opts.workTimer : (act.type === 'shoot' ? 0 : 0.55);
+  } else {
+    const nav = computeActionGoalAndPath(s, act);
+    if (!nav.ok) return false;
+    resolvedPath = nav.path;
+    resolvedWorkTimer = nav.workTimer;
+  }
+
+  // 7. Commit transition cleanly
+  stashPlanIfRequested();
   if (s.action && s.action !== act) {
     releaseActionReservations(s);
     if (s.sleepingBed && act.type !== 'sleep') {
@@ -590,22 +678,21 @@ function setSurvivorAction(s, act, priority = ACTION_PRIORITY.BRAIN, reason = ''
     }
   }
   if (opts.clearQueue) s.actionQueue = [];
+  if (opts.clearPausedPlan || opts.hardBreak) s.pausedPlan = [];
 
-  if (opts.direct) {
-    s.action = act;
-    s.actionPriority = priority;
-    s.targetBuildingId = act.target && act.target.buildingId !== undefined ? act.target.buildingId : -1;
-    s.path = Array.isArray(opts.path) ? opts.path : [];
-    s.pathIndex = 0;
-    s.workTimer = opts.workTimer !== undefined ? opts.workTimer : (act.type === 'shoot' ? 0 : 0.55);
-    return true;
-  }
-
-  const ok = assignActionPathInternal(s, act, priority);
-  return ok;
+  s.action = act;
+  s.actionPriority = priority;
+  s.currentQueueVerb = opts.queueVerb || (priority === ACTION_PRIORITY.QUEUE ? s.currentQueueVerb : null);
+  s.targetBuildingId = act.target && act.target.buildingId !== undefined ? act.target.buildingId : -1;
+  s.path = resolvedPath;
+  s.pathIndex = 0;
+  s.workTimer = resolvedWorkTimer;
+  return true;
 }
 
-// === FIX_V096_SLEEP_KICK & FIX_V0910_10_ACTION_OWNER_LADDER === (Tired sleepers sleep through quiet talk; active multi-step queues survive minor interrupts!)
+// === FIX_V096_SLEEP_KICK & FIX_V0911_4_LIVE_AI_PLANS & FIX_V0911_5_ACTION_OWNER ===
+// Only HARD plan-breakers (damage, infection, dusk, extraction, critical HP) clear an active plan!
+// Minor noises, distant zombies, and chatter are logged to memory and fed into the next AI call.
 function interruptSurvivorAI(s, reason, opts = {}) {
   if (!s || s.dead || s.extracted) return;
   const hardBreak = Boolean(opts.hardBreak);
@@ -613,13 +700,16 @@ function interruptSurvivorAI(s, reason, opts = {}) {
     recordMemoryEvent(s, `Slept through nearby talk: ${reason}`);
     return;
   }
-  recordMemoryEvent(s, `Interrupted: ${reason}`);
+  recordMemoryEvent(s, `${hardBreak ? 'Plan interrupted' : 'Noted'}: ${reason}`);
 
-  // If a multi-step plan queue is active and this is NOT a hard plan-breaker (damage/infection/dusk/extraction),
-  // log to memory instead of wiping the survivor's queued plan!
-  if (!hardBreak && s.actionQueue && s.actionQueue.length > 0) {
+  const hasActivePlan = Boolean(
+    (s.actionQueue && s.actionQueue.length > 0) ||
+    (s.pausedPlan && s.pausedPlan.length > 0) ||
+    (s.action && s.actionPriority === ACTION_PRIORITY.QUEUE)
+  );
+  if (!hardBreak && hasActivePlan) {
     if (opts.keepPath) {
-      s.conversationAwakeTimer = Math.max(s.conversationAwakeTimer || 0, 18);
+      s.conversationAwakeTimer = Math.max(s.conversationAwakeTimer || 0, 14);
     }
     return;
   }
@@ -631,16 +721,19 @@ function interruptSurvivorAI(s, reason, opts = {}) {
   }
 
   if (s.sleepingBed) {
-    setSurvivorAction(s, null, ACTION_PRIORITY.REFLEX, reason, { clearQueue: true, sleepCooldown: 8.0 });
+    setSurvivorAction(s, null, ACTION_PRIORITY.REFLEX, reason, { clearQueue: hardBreak, clearPausedPlan: hardBreak, pausePlan: !hardBreak, sleepCooldown: 8.0 });
     return;
   }
 
   if (!opts.keepPath && s.action && s.action.type !== 'shoot' && s.action.type !== 'approach_verb') {
-    setSurvivorAction(s, null, ACTION_PRIORITY.REFLEX, reason, { clearQueue: hardBreak });
+    setSurvivorAction(s, null, ACTION_PRIORITY.REFLEX, reason, { clearQueue: hardBreak, clearPausedPlan: hardBreak, hardBreak });
+  } else if (hardBreak) {
+    // Even if keepPath is true (e.g. fleeing after taking damage), wipe old plan so LLM replans fresh!
+    setSurvivorAction(s, null, ACTION_PRIORITY.BRAIN, reason, { setQueue: [], keepActive: true });
   }
 }
 
-// === FIX_V099_7_SLEEP_LOOP & FIX_V0910_10_ACTION_OWNER_LADDER === (Outside noises log to memory without wiping active multi-step plans or waking sleepers!)
+// === FIX_V099_7_SLEEP_LOOP & FIX_V0911_4_LIVE_AI_PLANS === (Minor noises NEVER wipe active plans or wake sleepers — logged to memory for next call!)
 onNoiseEmitted((noise) => {
   if (noise.radius < 22) return;
   const cfg = getAISettings();
@@ -650,9 +743,13 @@ onNoiseEmitted((noise) => {
     if (noise.sourceId === s.id) continue;
     const d = Math.hypot(s.x - noise.x, s.z - noise.z);
     if (d <= 30 && d > 1.5) {
-      const hasPlan = Boolean(s.actionQueue && s.actionQueue.length > 0);
+      const hasPlan = Boolean(
+        (s.actionQueue && s.actionQueue.length > 0) ||
+        (s.pausedPlan && s.pausedPlan.length > 0) ||
+        (s.action && s.actionPriority === ACTION_PRIORITY.QUEUE)
+      );
       if (hasPlan) {
-        recordMemoryEvent(s, `Heard ${noise.label} (${Math.round(d)}m away) while on plan.`);
+        recordMemoryEvent(s, `Heard ${noise.label} (${Math.round(d)}m away) while executing plan.`);
       } else {
         interruptSurvivorAI(s, `heard ${noise.label} (${Math.round(d)}m away)`, { keepPath: true, hardBreak: false });
       }
@@ -722,10 +819,10 @@ function applyReflexIfWaiting(s) {
   const act = choosePureReflexAction(s);
   if (!act) return false;
   if (act.type === 'shoot') {
-    return setSurvivorAction(s, act, ACTION_PRIORITY.REFLEX, 'waiting_shoot_reflex', { direct: true, path: [], workTimer: 0 });
+    return setSurvivorAction(s, act, ACTION_PRIORITY.REFLEX, 'waiting_shoot_reflex', { direct: true, path: [], workTimer: 0, pausePlan: true });
   }
   if (act.type === 'hide') {
-    return setSurvivorAction(s, act, ACTION_PRIORITY.REFLEX, 'waiting_hide_reflex', { direct: true, path: [{ tx: act.target.tx, tz: act.target.tz }], workTimer: 0 });
+    return setSurvivorAction(s, act, ACTION_PRIORITY.REFLEX, 'waiting_hide_reflex', { direct: true, path: [{ tx: act.target.tx, tz: act.target.tz }], workTimer: 0, pausePlan: true });
   }
   return false;
 }
@@ -755,26 +852,34 @@ function tickAIBrain(_dt, worldState) {
   updateAIStatusHUD();
   const cfg = getAISettings();
   const aiActive = cfg.enabled && hasAnySavedAIKey(cfg);
+  const hNow = worldState.hour;
 
   for (const s of survivors) {
     if (s.dead || s.extracted) continue;
 
+    // 1. Passing zombies check: outside ~8m ignored; inside 8m while on a plan logs to memory (DANGER_REFLEX handles real close danger via pause/resume!)
     const closeVisZ = findNearestZombie(s.x, s.z, 8, true);
     if (closeVisZ && !s.sawCloseZombie) {
       s.sawCloseZombie = true;
-      // === FIX_V098_4_AI_FALLBACK_AND_SPACING & FIX_V0910_10_ACTION_OWNER_LADDER === (Throttle 8m sight interrupts; never wipe active flee/plan unless very close!)
       const nowMs = Date.now();
-      if (aiActive && nowMs - (s.lastZombieIntMs || 0) >= 30000) {
-        s.lastZombieIntMs = nowMs;
-        const alreadyFleeing = Boolean(s.action && s.action.type === 'hide');
-        interruptSurvivorAI(s, `zombie spotted ${Math.round(closeVisZ.dist)}m away!`, {
-          keepPath: alreadyFleeing || closeVisZ.dist > 5.0,
-          hardBreak: closeVisZ.dist <= 4.5
-        });
+      if (aiActive) {
+        const hasPlan = Boolean((s.actionQueue && s.actionQueue.length > 0) || (s.action && s.actionPriority === ACTION_PRIORITY.QUEUE));
+        if (hasPlan && closeVisZ.dist > 4.5) {
+          recordMemoryEvent(s, `Spotted ${closeVisZ.zombie.zType} zombie ${Math.round(closeVisZ.dist)}m away while on plan.`);
+        } else if (nowMs - (s.lastZombieIntMs || 0) >= 30000) {
+          s.lastZombieIntMs = nowMs;
+          const alreadyFleeing = Boolean(s.action && s.action.type === 'hide');
+          interruptSurvivorAI(s, `zombie spotted ${Math.round(closeVisZ.dist)}m away!`, {
+            keepPath: alreadyFleeing || closeVisZ.dist > 4.5,
+            hardBreak: false
+          });
+        }
       }
     } else if (!closeVisZ) {
       s.sawCloseZombie = false;
     }
+
+    // 2. Hard plan-breaker: critically wounded (HP < 30)
     if (s.health < 30 && !s.lowHpInterrupted) {
       s.lowHpInterrupted = true;
       if (aiActive) interruptSurvivorAI(s, `critically wounded (${Math.round(s.health)} HP)!`, { keepPath: false, hardBreak: true });
@@ -782,11 +887,25 @@ function tickAIBrain(_dt, worldState) {
       s.lowHpInterrupted = false;
     }
 
+    // 3. Hard plan-breaker: dusk (~17:30) while outdoors away from Maple House (once per day!)
+    if (aiActive && homeBase && !isSurvivorInSafeBase(s) && hNow >= 17.5 && hNow < 19.5 && s.lastDuskBreakDay !== dayCount) {
+      s.lastDuskBreakDay = dayCount;
+      interruptSurvivorAI(s, 'dusk approaching (17:30) — plan return to Maple House!', { keepPath: false, hardBreak: true });
+    }
+
     if (isSurvivorWaitingOnAI(s.id)) {
       applyReflexIfWaiting(s);
       continue;
     }
 
+    // 4. Resume a reflex-paused multi-step plan once the reflex action finished and immediate threat passed!
+    if (!s.action && !s.sleepingBed && !s.collapsedAsleep && (!s.actionQueue || s.actionQueue.length === 0) && s.pausedPlan && s.pausedPlan.length > 0) {
+      if (!findNearestZombie(s.x, s.z, 7.5, false)) {
+        setSurvivorAction(s, null, ACTION_PRIORITY.QUEUE, 'resume_paused_plan', { resumePlan: true });
+      }
+    }
+
+    // 5. Execute active multi-step plan queue step by step (NO new API call until plan ends or a step genuinely fails!)
     if (s.actionQueue && s.actionQueue.length > 0) {
       while (s.actionQueue.length > 0) {
         const peek = s.actionQueue[0];
@@ -797,11 +916,18 @@ function tickAIBrain(_dt, worldState) {
         const res = executeVerbAction(s, nextVerb, worldState, (listener, reason, opts) => interruptSurvivorAI(listener, reason, opts));
         if (res.status === 'invalid') {
           s.lastActionError = `${nextVerb.verb}: ${res.reason}`;
-          recordMemoryEvent(s, `Failed ${nextVerb.verb}: ${res.reason}`);
+          recordMemoryEvent(s, `Plan step failed (${nextVerb.verb}): ${res.reason}`);
+          // Step genuinely failed -> stop remaining dependent steps and ask AI to replan
+          setSurvivorAction(s, null, ACTION_PRIORITY.BRAIN, 'plan_step_invalid', { clearQueue: true, clearPausedPlan: true });
+          s.aiNeedsThink = true;
+          break;
         } else if (res.status === 'action' && res.action) {
-          const ok = setSurvivorAction(s, res.action, ACTION_PRIORITY.QUEUE, `queue:${nextVerb.verb}`);
+          const ok = setSurvivorAction(s, res.action, ACTION_PRIORITY.QUEUE, `queue:${nextVerb.verb}`, { queueVerb: nextVerb });
           if (!ok) {
             s.lastActionError = `${nextVerb.verb}: no valid path`;
+            recordMemoryEvent(s, `Plan step unreachable (${nextVerb.verb}) — replanning.`);
+            setSurvivorAction(s, null, ACTION_PRIORITY.BRAIN, 'plan_step_no_path', { clearQueue: true, clearPausedPlan: true });
+            s.aiNeedsThink = true;
           }
           break;
         }
@@ -812,8 +938,7 @@ function tickAIBrain(_dt, worldState) {
     if (s.sleepingBed && !s.aiNeedsThink) continue;
     if (s.collapsedAsleep) continue;
 
-    // === FIX_V097_1_SLEEP_REFLEX & FIX_V099_7_SLEEP_LOOP & FIX_V0910_10_ACTION_OWNER_LADDER ===
-    const hNow = worldState.hour;
+    // 6. Sleep reflex (PAUSES active plan instead of wiping it so survivor can resume after waking!)
     const mustSleepNow = ((hNow >= 21 || hNow < 5) && s.energy < 60) || s.energy < 15;
     if (mustSleepNow && s.sleepCooldown <= 0 && !s.sleepingBed && !(s.action && (s.action.type === 'sleep' || s.action.type === 'shoot'))) {
       if (!findNearestZombie(s.x, s.z, 8, false)) {
@@ -821,13 +946,15 @@ function tickAIBrain(_dt, worldState) {
         if (bed) {
           s.conversationAwakeTimer = 0;
           s.aiNeedsThink = false;
-          setSurvivorAction(s, { type: 'sleep', target: bed }, ACTION_PRIORITY.REFLEX, 'sleep_reflex', { clearQueue: true });
+          setSurvivorAction(s, { type: 'sleep', target: bed }, ACTION_PRIORITY.REFLEX, 'sleep_reflex', { pausePlan: true });
           continue;
         }
       }
     }
 
-    if (aiActive && (!s.action || s.aiNeedsThink) && (!s.actionQueue || s.actionQueue.length === 0)) {
+    // 7. Ask Live AI ONLY when plan is completely done (or hard-broken / step failed)
+    const noPendingPlan = (!s.actionQueue || s.actionQueue.length === 0) && (!s.pausedPlan || s.pausedPlan.length === 0);
+    if (aiActive && (!s.action || s.aiNeedsThink) && noPendingPlan) {
       const isUrgent = Boolean(s.aiInterruptedReason);
       const reason = s.aiInterruptedReason || '';
       if (enqueueSurvivorThink(s, worldState, isUrgent, reason)) {
@@ -1268,8 +1395,8 @@ function assignActionPath(s, act, priority = ACTION_PRIORITY.BRAIN) {
   return setSurvivorAction(s, act, priority, 'assignActionPath');
 }
 
-function assignActionPathInternal(s, act, priority = ACTION_PRIORITY.BRAIN) {
-  if (!act) return false;
+function computeActionGoalAndPath(s, act) {
+  if (!act) return { ok: false, path: [], workTimer: 0 };
   if (act.type === 'hide' && act.target.dropFlare && s.inventory.flare > 0) {
     s.inventory.flare--;
     s.flareCooldown = 30;
@@ -1283,7 +1410,7 @@ function assignActionPathInternal(s, act, priority = ACTION_PRIORITY.BRAIN) {
     // === FIX_V0910_6_TREE_CHOP_VALIDATE === (Validate live unchopped tree & reserve strictly for one chopper!)
     const tr = act.target?.tree;
     if (!tr || tr.chopped || mapGrid[tr.tz]?.[tr.tx] !== TILE_OBSTACLE || (tr.reservedBy !== -1 && tr.reservedBy !== s.id)) {
-      return false;
+      return { ok: false, path: [], workTimer: 0 };
     }
     tr.reservedBy = s.id;
     goal = { tx: act.target.tx, tz: act.target.tz };
@@ -1314,21 +1441,17 @@ function assignActionPathInternal(s, act, priority = ACTION_PRIORITY.BRAIN) {
     goal = getAdjacentWalkableTile(act.target.tx, act.target.tz, cur.tx, cur.tz, false) || { tx: act.target.tx, tz: act.target.tz };
   } else if (act.type === 'repair' || (act.type === 'upgrade' && act.target.structureId !== undefined)) {
     const st = structures[act.target.structureId];
-    if (!st || st.hp <= 0) return false;
+    if (!st || st.hp <= 0) return { ok: false, path: [], workTimer: 0 };
     goal = getAdjacentWalkableTile(st.tx, st.tz, cur.tx, cur.tz, false) || { tx: st.tx, tz: st.tz };
   } else if (act.type === 'upgrade' && act.target.kind === 'base') {
     goal = pick(act.target.building.interiorTiles);
   } else {
-    s.action = act;
-    s.actionPriority = priority;
-    s.path = [];
-    s.pathIndex = 0;
-    s.workTimer = act.type === 'shoot' ? 0 : 0.55;
-    return true;
+    return { ok: true, path: [], workTimer: act.type === 'shoot' ? 0 : 0.55 };
   }
 
-  // === FIX_V099_1_UNREACHABLE_TARGET_BLACKLIST === (Remember failed loot/gather/chop/pump/goto targets for 6 game hours!)
-  const blacklistAct = () => {
+  // === FIX_V099_1_UNREACHABLE_TARGET_BLACKLIST & FIX_V0911_3_LOG_EXPORT ===
+  const blacklistAct = (failDetail) => {
+    recordDetectorLine('PATH_FAIL', `${s.name} from (${cur.tx},${cur.tz}) action=${act.type} ${failDetail}`);
     if (!s.badTargets) s.badTargets = new Map();
     const expGH = dayCount * 24 + timeOfDaySec / 3600 + 6;
     if (act.type === 'loot' && act.target) {
@@ -1355,22 +1478,16 @@ function assignActionPathInternal(s, act, priority = ACTION_PRIORITY.BRAIN) {
   };
 
   if (!goal) {
-    blacklistAct();
-    return false;
+    blacklistAct('goal=null');
+    return { ok: false, path: [], workTimer: 0 };
   }
   // === FIX_V096_EDGE_CASES === (9000-node budget so cross-map Army Base & Farm paths never time out!)
   const path = findPath(cur.tx, cur.tz, goal.tx, goal.tz, false, 9000);
   if (!path) {
-    blacklistAct();
-    return false;
+    blacklistAct(`target=(${goal.tx},${goal.tz}) findPath=null`);
+    return { ok: false, path: [], workTimer: 0 };
   }
-  s.action = act;
-  s.actionPriority = priority;
-  s.targetBuildingId = act.target && act.target.buildingId !== undefined ? act.target.buildingId : -1;
-  s.path = path;
-  s.pathIndex = 0;
-  s.workTimer = 0;
-  return true;
+  return { ok: true, path, workTimer: 0 };
 }
 
 export {

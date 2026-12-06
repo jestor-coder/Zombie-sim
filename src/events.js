@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { pick, randInt, rng, tileToWorld } from './config.js';
+import { MIGRATION_MIN_DAY, pick, randInt, rng, tileToWorld } from './config.js';
 import { playSound } from './engine.js';
 import { worldGroup } from './world.js';
 import { spawnSupplyDropAt } from './supplies.js';
@@ -215,17 +215,23 @@ function triggerStrangerArrives() {
   reportDirectorEvent('social_chat', 84, { subject: stranger, captionTitle: 'STRANGER ARRIVES', captionSub: `${stranger.name} enters Maple Suburb!` });
 }
 
-function triggerHordeMigration() {
+// === FIX_V0911_1_MIGRATION_GATE === (Horde Migration only from Day 6+, scaled by day number, leftovers cleaned up at dawn!)
+function triggerHordeMigration(dayNum = MIGRATION_MIN_DAY) {
   const startTx = rng() < 0.5 ? 10 : 148;
   const startTz = 78;
+  const waveCount = Math.min(14, Math.max(5, Math.round(4 + Math.max(1, dayNum - MIGRATION_MIN_DAY + 1) * 0.75)));
   let spawned = 0;
-  for (let i = 0; i < 11; i++) {
+  for (let i = 0; i < waveCount; i++) {
     const pos = tileToWorld(startTx + randInt(-3, 3), startTz + randInt(-4, 4));
     const z = spawnZombieAtWorld(pos.x, pos.z, i % 4 === 0 ? 'brute' : 'fast');
-    if (z) spawned++;
+    if (z) {
+      z.isGarrison = false;
+      z.homeGuardPos = null;
+      spawned++;
+    }
   }
   const dirStr = startTx < 50 ? 'west' : 'east';
-  const msg = `Horde Migration: ${spawned} roaming zombies are marching through town from the ${dirStr}!`;
+  const msg = `Horde Migration (Day ${dayNum}): ${spawned} roaming zombies are marching through town from the ${dirStr}!`;
   broadcastEventToAllSurvivors(msg);
   logEvent(`EVENT: ${msg}`, 'warn');
   playSound('groan');
@@ -240,11 +246,13 @@ function checkRandomDayEvent(dayNum) {
   }
   if (dayNum < nextEventDay) return;
   nextEventDay = dayNum + randInt(2, 4);
-  const roll = randInt(0, 3);
+  // === FIX_V0911_1_MIGRATION_GATE === (Days 1-5 stay calm in daytime: roll only non-horde events until Day 6+!)
+  const maxRoll = dayNum >= MIGRATION_MIN_DAY ? 3 : 2;
+  const roll = randInt(0, maxRoll);
   if (roll === 0) triggerSupplyAirdrop();
   else if (roll === 1) triggerRadioMessage();
   else if (roll === 2) triggerStrangerArrives();
-  else triggerHordeMigration();
+  else triggerHordeMigration(dayNum);
 }
 
 function updateEvents(dt, dayNum = 1, hour = 8) {
